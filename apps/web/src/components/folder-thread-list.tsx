@@ -4,7 +4,9 @@ import { type CSSProperties, useRef } from "react";
 import { rpc, unwrap } from "@/lib/api.ts";
 import {
   type FolderRow,
+  isReadOnly,
   type MessageLabel,
+  mailboxesQuery,
   type ThreadRow,
   threadLabelsQuery,
 } from "@/lib/queries.ts";
@@ -52,10 +54,14 @@ export function FolderThreadList({
   const vItems = virtualizer.getVirtualItems();
   const remeasure = (i: number, el: HTMLLIElement) => virtualizer.resizeItem(i, el.offsetHeight);
 
-  const [from, to] = visibleBlock(virtualizer, threads.length);
+  const [from, to] = visibleBlock(vItems, threads.length);
   const visibleIds = threads.slice(from, to).map((t) => t.id);
   const { data: labelsData } = useQuery(threadLabelsQuery(visibleIds));
   const labelsByThread: Record<string, MessageLabel[]> | undefined = labelsData?.labels;
+  const { data: mailboxesData } = useQuery(mailboxesQuery);
+  const readOnlyIds = new Set(
+    (mailboxesData?.mailboxes ?? []).filter((m) => isReadOnly(m)).map((m) => m.id),
+  );
   return (
     <TooltipProvider delay={400}>
       <div className="flex h-full flex-col bg-card">
@@ -66,7 +72,7 @@ export function FolderThreadList({
           />
           <span className="truncate font-semibold text-[13px]">{folder?.name ?? "Folder"}</span>
           <span className="ml-auto pr-1 text-[11px] text-muted-foreground tabular-nums">
-            {threads.length}
+            {folder?.total ?? threads.length}
           </span>
         </div>
         {loading ? (
@@ -94,6 +100,7 @@ export function FolderThreadList({
                     thread={t}
                     labels={labelsByThread?.[t.id]}
                     active={t.id === selectedThreadId}
+                    readOnly={readOnlyIds.has(t.mailboxId)}
                   />
                 );
               })}
@@ -126,6 +133,7 @@ function FolderRowItem({
   thread,
   labels,
   active,
+  readOnly,
   rowRef,
   remeasure,
   style,
@@ -135,6 +143,7 @@ function FolderRowItem({
   thread: ThreadRow;
   labels?: MessageLabel[];
   active: boolean;
+  readOnly: boolean;
   rowRef: (el: HTMLLIElement | null) => void;
   remeasure: (index: number, el: HTMLLIElement) => void;
   style: CSSProperties;
@@ -150,23 +159,28 @@ function FolderRowItem({
       unwrap(rpc.threads[":id"].$patch({ param: { id: thread.id }, json: { read } })),
   });
 
-  const menuActions: RowAction[] = [
-    {
-      icon: unread ? MailOpen : Mail,
-      label: unread ? "Mark as read" : "Mark as unread",
-      onClick: () => setRead.mutate(unread),
-    },
-  ];
+  // Filing is the reader's own; read state and labels are the mailbox's.
+  const menuActions: RowAction[] = readOnly
+    ? []
+    : [
+        {
+          icon: unread ? MailOpen : Mail,
+          label: unread ? "Mark as read" : "Mark as unread",
+          onClick: () => setRead.mutate(unread),
+        },
+      ];
 
   return (
     <RowContextMenu
       leading={
         <>
-          <LabelsSubmenu
-            mailboxId={thread.mailboxId}
-            threadId={thread.id}
-            applied={new Set((labels ?? []).map((l) => l.id))}
-          />
+          {!readOnly && (
+            <LabelsSubmenu
+              mailboxId={thread.mailboxId}
+              threadId={thread.id}
+              applied={new Set((labels ?? []).map((l) => l.id))}
+            />
+          )}
           <FolderSubmenu
             mailboxId={thread.mailboxId}
             threadId={thread.id}
@@ -188,14 +202,16 @@ function FolderRowItem({
         dataIndex={dataIndex}
         actions={
           <>
-            <IconButton
-              icon={unread ? MailOpen : Mail}
-              label={unread ? "Mark as read" : "Mark as unread"}
-              size="icon-sm"
-              className="h-6 w-6 hover:text-foreground"
-              disabled={setRead.isPending}
-              onClick={() => setRead.mutate(unread)}
-            />
+            {!readOnly && (
+              <IconButton
+                icon={unread ? MailOpen : Mail}
+                label={unread ? "Mark as read" : "Mark as unread"}
+                size="icon-sm"
+                className="h-6 w-6 hover:text-foreground"
+                disabled={setRead.isPending}
+                onClick={() => setRead.mutate(unread)}
+              />
+            )}
             <IconButton
               icon={FolderInput}
               label="Remove from folder"

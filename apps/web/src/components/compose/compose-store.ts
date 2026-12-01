@@ -107,12 +107,22 @@ export function composeWindowUrl(s: Partial<ComposeState>): string {
   return mailto === "mailto:" ? "/compose" : `/compose?mailto=${encodeURIComponent(mailto)}`;
 }
 
-// Remount key for a seeded (mailto) compose: clicking a second mailto link
-// while the dock is already open has to re-initialize the form, but a plain
-// "new message" must not wipe what's already typed.
-export function composeSeedKey(s: ComposeState): string {
+function hash(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(36);
+}
+
+// Remount key for the dock's form. A new target or intent (reply vs reply-all
+// vs forward on the same message, a fresh smart-reply or mailto seed) has to
+// re-initialize it, but a plain "new message" must not wipe what's typed.
+export function composeKey(s: ComposeState): string {
+  if (s.draft) return `draft:${s.draft.id}`;
+  if (s.replyToMessage)
+    return `reply:${s.replyToMessage.id}:${s.replyAll ? "all" : "one"}:${hash(s.initialBody ?? "")}`;
+  if (s.forwardMessage) return `fwd:${s.forwardMessage.id}`;
   const mailto = seedMailto(s);
-  return mailto === "mailto:" ? "new" : mailto;
+  return mailto === "mailto:" ? "new" : `seed:${hash(mailto)}`;
 }
 
 // Open the composer for a `mailto:` URL. Returns false if it isn't one.

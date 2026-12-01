@@ -35,8 +35,11 @@ self.addEventListener("fetch", (event) => {
         .then((res) => {
           // Clone *before* returning `res` — once it's streamed to the page the
           // body is consumed and a later clone throws.
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(SHELL, copy));
+          // Only a real page may become the offline shell, never an outage's error page.
+          if (res.ok && !res.redirected && res.headers.get("content-type")?.includes("text/html")) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put(SHELL, copy));
+          }
           return res;
         })
         .catch(() => caches.match(SHELL).then((r) => r || Response.error())),

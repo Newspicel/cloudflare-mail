@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/select.tsx";
 import { ToggleGroup, ToggleItem } from "@/components/ui/toggle-group.tsx";
 import { canDownscale } from "@/lib/resize-image.ts";
+import { canStripMetadata } from "@/lib/strip-image-metadata.ts";
 import type { useAttachments } from "./use-attachments.ts";
 
 // The attach-vs-inline choice for dropped/picked images, with metadata
@@ -35,6 +36,15 @@ export function ImageChoiceDialog({ attach }: { attach: ReturnType<typeof useAtt
     setResizeMax,
     commitPendingImages,
   } = attach;
+  // Formats metadata can't be removed from losslessly (GIF, HEIC, AVIF…) go as
+  // they are, so the dialog must not promise otherwise.
+  const keepsMeta = [
+    ...new Set(
+      pendingImages
+        .filter((f) => !canStripMetadata(f.type))
+        .map((f) => f.type.replace(/^image\//, "").toUpperCase() || f.name),
+    ),
+  ];
   return (
     <Dialog
       open={pendingImages.length > 0}
@@ -67,10 +77,17 @@ export function ImageChoiceDialog({ attach }: { attach: ReturnType<typeof useAtt
               As attachment
             </ToggleItem>
           </ToggleGroup>
-          <Label className="flex cursor-pointer items-center gap-2 text-[13px]">
-            <Checkbox checked={stripMeta} onCheckedChange={(v) => setStripMeta(v === true)} />
-            Remove image metadata (EXIF, GPS)
-          </Label>
+          {pendingImages.some((f) => canStripMetadata(f.type)) && (
+            <Label className="flex cursor-pointer items-center gap-2 text-[13px]">
+              <Checkbox checked={stripMeta} onCheckedChange={(v) => setStripMeta(v === true)} />
+              Remove image metadata (EXIF, GPS)
+            </Label>
+          )}
+          {keepsMeta.length > 0 && (
+            <p className="text-[12px] text-muted-foreground">
+              Metadata can't be removed from {keepsMeta.join(", ")} images; they are sent as is.
+            </p>
+          )}
           {pendingImages.some((f) => canDownscale(f.type)) && (
             <div className="flex items-center justify-between gap-2 text-[13px]">
               <span>Scale down</span>

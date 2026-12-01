@@ -41,14 +41,14 @@ function PdfView({ src, filename }: { src: string; filename: string }) {
   useEffect(() => {
     let objectUrl: string | null = null;
     let cancelled = false;
-    setUrl(null);
-    setFailed(false);
+    const abort = new AbortController();
     (async () => {
       try {
-        const res = await fetch(src, { credentials: "same-origin" });
+        const res = await fetch(src, { credentials: "same-origin", signal: abort.signal });
         if (!res.ok) throw new Error(`${res.status}`);
-        objectUrl = URL.createObjectURL(new Blob([await res.arrayBuffer()], { type: PDF_TYPE }));
+        const blob = new Blob([await res.arrayBuffer()], { type: PDF_TYPE });
         if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
         setUrl(objectUrl);
       } catch {
         if (!cancelled) setFailed(true);
@@ -56,6 +56,7 @@ function PdfView({ src, filename }: { src: string; filename: string }) {
     })();
     return () => {
       cancelled = true;
+      abort.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [src]);
@@ -165,7 +166,11 @@ export function AttachmentPreview({
             </a>
           </header>
           {baseType(current.contentType) === PDF_TYPE ? (
-            <PdfView src={attachmentUrl(messageId, current.id)} filename={current.filename} />
+            <PdfView
+              key={current.id}
+              src={attachmentUrl(messageId, current.id)}
+              filename={current.filename}
+            />
           ) : (
             <div className="grid min-h-0 flex-1 place-items-center overflow-auto rounded-lg bg-muted/40">
               <img

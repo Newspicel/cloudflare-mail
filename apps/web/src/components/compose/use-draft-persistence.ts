@@ -5,8 +5,10 @@ import { keys } from "@/lib/query-keys.ts";
 import type { BodyFormat, UploadedAttachment } from "./compose-utils.ts";
 
 export interface DraftSnapshot {
+  // The sending mailbox; changing it moves the draft row.
+  mailboxId: string;
   // Plus-alias sender override (e.g. "hi+tag@"), or null for the mailbox's own
-  // address. Pairs with the snapshot's mailbox (tracked separately).
+  // address.
   fromAddress: string | null;
   to: { name?: string; address: string }[];
   cc: { name?: string; address: string }[];
@@ -28,8 +30,14 @@ interface DraftFlush {
   keepalive?: boolean;
 }
 
+// Browsers reject a keepalive request whose body is over 64 KiB.
+const KEEPALIVE_MAX_BYTES = 60_000;
+const fitsKeepalive = (body: unknown) =>
+  new Blob([JSON.stringify(body)]).size <= KEEPALIVE_MAX_BYTES;
+
 interface Options {
   initialDraftId: string | null;
+  initialMailboxId: string | null;
   mailboxId: string;
   inReplyTo: string | undefined;
   references: string[] | undefined;
@@ -43,6 +51,7 @@ interface Options {
 // operations the send/schedule/pop-out paths need.
 export function useDraftPersistence({
   initialDraftId,
+  initialMailboxId,
   mailboxId,
   inReplyTo,
   references,
@@ -50,9 +59,14 @@ export function useDraftPersistence({
   currentSnapshot,
 }: Options) {
   const qc = useQueryClient();
-  const [savedHint, setSavedHint] = useState(false);
+  // Outcome of the latest save, for the footer: a failed autosave must not
+  // keep claiming "Draft saved".
+  const [saveState, setSaveState] = useState<"saved" | "error" | null>(null);
 
   const draftIdRef = useRef<string | null>(initialDraftId);
+  // The mailbox the server-side row currently lives in.
+  const rowMailboxRef = useRef<string | null>(initialMailboxId);
+  const lastFailedRef = useRef(false);
   const initialKeyRef = useRef<string | null>(null);
   // Key of the snapshot last persisted (or the initial, untouched state). Lets
   // the close/unload handlers tell whether there's an unsaved edit to flush.
@@ -60,64 +74,80 @@ export function useDraftPersistence({
   // The most recent snapshot, kept current so close/unmount can flush the last
   // <700ms of typing that the debounce timer would otherwise drop.
   const latestRef = useRef<DraftFlush | null>(null);
+  // Sent, scheduled or discarded: nothing may save this draft again — queued
+  // saves are dropped and a pending close-flush is skipped.
+  const closedRef = useRef(false);
   const saveRef = useRef<{
-    saving: boolean;
+    running: Promise<void> | null;
     queued: DraftFlush | null;
   }>({
-    saving: false,
+    running: null,
     queued: null,
   });
 
-  // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds `deleteDraft`/`flush` deps (autosave), which exhaustive-deps requires
-  const invalidateDrafts = useCallback(() => {
-    if (!mailboxId) return;
-    qc.invalidateQueries({ queryKey: keys.drafts(mailboxId) });
-    // Refresh the Drafts badge count (keyed under the threads prefix).
-    qc.invalidateQueries({ queryKey: keys.folderCounts(mailboxId) });
-  }, [qc, mailboxId]);
+  // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds `removeDraft`/`flush` deps (autosave), which exhaustive-deps requires
+  const invalidate = useCallback(
+    (ids: (string | null)[]) => {
+      for (const id of new Set(ids)) {
+        if (!id) continue;
+        qc.invalidateQueries({ queryKey: keys.drafts(id) });
+        // Refresh the Drafts badge count (keyed under the threads prefix).
+        qc.invalidateQueries({ queryKey: keys.folderCounts(id) });
+      }
+    },
+    [qc],
+  );
+  const invalidateDrafts = () => invalidate([mailboxId, rowMailboxRef.current]);
 
   // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds `flush` deps (autosave), which exhaustive-deps requires
-  const deleteDraft = useCallback(
+  const removeDraft = useCallback(
     async (keepalive?: boolean) => {
       const id = draftIdRef.current;
       if (!id) return;
       draftIdRef.current = null;
       await unwrap(rpc.drafts[":id"].$delete({ param: { id } }, { init: { keepalive } }));
-      invalidateDrafts();
+      invalidate([rowMailboxRef.current]);
     },
-    [invalidateDrafts],
+    [invalidate],
+  );
+
+  // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds the pagehide-flush effect's exhaustive-deps
+  // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds `flush` and the unload effect
+  const payloadFor = useCallback(
+    (snap: DraftSnapshot) => ({ ...snap, inReplyTo, references, quote: quoteRef }),
+    [inReplyTo, references, quoteRef],
   );
 
   // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds the pagehide-flush effect's exhaustive-deps
   const flush = useCallback(
-    async (first: DraftFlush) => {
+    (first: DraftFlush): Promise<void> => {
       const st = saveRef.current;
-      if (st.saving) {
+      if (closedRef.current) return Promise.resolve();
+      if (st.running) {
         st.queued = first;
-        return;
+        return st.running;
       }
-      st.saving = true;
-      let data: DraftFlush | null = first;
-      try {
+      const run = async () => {
+        let data: DraftFlush | null = first;
         // Serial on purpose: a save queued behind a running one must land after it.
-        while (data) {
+        while (data && !closedRef.current) {
+          const { snap, key } = data;
           try {
             if (data.isEmpty) {
               // oxlint-disable-next-line no-await-in-loop
-              await deleteDraft(data.keepalive);
-            } else {
-              const payload = {
-                ...data.snap,
-                inReplyTo,
-                references,
-                quote: quoteRef,
-              };
+              await removeDraft(data.keepalive);
+            } else if (snap.mailboxId) {
+              const payload = payloadFor(snap);
+              // A body too big for keepalive goes as a normal request: it may not
+              // outlive the page, but a keepalive one would fail outright.
+              const keepalive = data.keepalive && fitsKeepalive(payload);
+              const prevMailbox = rowMailboxRef.current;
               if (draftIdRef.current) {
                 // oxlint-disable-next-line no-await-in-loop
                 await unwrap(
                   rpc.drafts[":id"].$patch(
                     { param: { id: draftIdRef.current }, json: payload },
-                    { init: { keepalive: data.keepalive } },
+                    { init: { keepalive } },
                   ),
                 );
               } else {
@@ -126,33 +156,35 @@ export function useDraftPersistence({
                 // oxlint-disable-next-line no-await-in-loop
                 const res = await unwrap(
                   rpc.drafts.$post(
-                    {
-                      json: {
-                        mailboxId,
-                        ...payload,
-                        fromAddress: payload.fromAddress ?? undefined,
-                      },
-                    },
-                    { init: { keepalive: data.keepalive } },
+                    { json: { ...payload, fromAddress: payload.fromAddress ?? undefined } },
+                    { init: { keepalive } },
                   ),
                 );
                 draftIdRef.current = res.draft.id;
               }
-              setSavedHint(true);
-              invalidateDrafts();
+              rowMailboxRef.current = snap.mailboxId;
+              setSaveState("saved");
+              invalidate([prevMailbox, snap.mailboxId]);
             }
-            savedKeyRef.current = data.key;
+            savedKeyRef.current = key;
+            lastFailedRef.current = false;
           } catch {
-            // Autosave is best-effort; surface nothing on transient failures.
+            // Leave the snapshot unsaved so the next edit or the close-flush
+            // retries it, and say so in the footer.
+            if (savedKeyRef.current === key) savedKeyRef.current = null;
+            lastFailedRef.current = true;
+            setSaveState("error");
           }
           data = st.queued;
           st.queued = null;
         }
-      } finally {
-        st.saving = false;
-      }
+      };
+      st.running = run().finally(() => {
+        st.running = null;
+      });
+      return st.running;
     },
-    [mailboxId, inReplyTo, references, quoteRef, deleteDraft, invalidateDrafts],
+    [payloadFor, removeDraft, invalidate],
   );
 
   // Latest-`flush` shim so the debounce effect below doesn't re-subscribe (and
@@ -180,17 +212,29 @@ export function useDraftPersistence({
   useEffect(() => {
     const flushPending = (keepalive: boolean) => {
       const latest = latestRef.current;
-      if (!latest || latest.key === savedKeyRef.current) return;
+      if (!latest || closedRef.current || latest.key === savedKeyRef.current) return;
       savedKeyRef.current = latest.key;
       void flush({ ...latest, keepalive });
     };
+    // pagehide can carry a small last edit on a keepalive request. One too big
+    // for keepalive, or stuck behind a save still in flight, can't outlive the
+    // page: ask before leaving, and start saving while the prompt is up.
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const latest = latestRef.current;
+      if (!latest || closedRef.current || latest.key === savedKeyRef.current) return;
+      if (!saveRef.current.running && fitsKeepalive(payloadFor(latest.snap))) return;
+      e.preventDefault();
+      flushPending(false);
+    };
     const onUnload = () => flushPending(true);
+    window.addEventListener("beforeunload", onBeforeUnload);
     window.addEventListener("pagehide", onUnload);
     return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
       window.removeEventListener("pagehide", onUnload);
       flushPending(false);
     };
-  }, [flush]);
+  }, [flush, payloadFor]);
 
   // Persist the current state and resolve the draft id — used by the pop-out so
   // the new window can rehydrate from the server-saved draft. Returns null only
@@ -201,14 +245,24 @@ export function useDraftPersistence({
     const key = JSON.stringify(snap);
     savedKeyRef.current = key;
     await flush({ snap, isEmpty: false, key });
+    if (lastFailedRef.current) throw new Error("Couldn't save the draft");
     return draftIdRef.current;
   };
 
-  // The draft is sent/scheduled/discarded — don't let the close-flush
-  // resurrect it on unmount.
+  // The draft is sent/scheduled/discarded — don't let the close-flush or a
+  // queued autosave resurrect it.
   const suppressCloseFlush = () => {
+    closedRef.current = true;
     latestRef.current = null;
   };
 
-  return { savedHint, invalidateDrafts, deleteDraft, ensureDraftSaved, suppressCloseFlush };
+  // Delete the server-side draft for good. Waits out a save in flight first, so
+  // a first POST still running can't leave an orphan row behind.
+  const deleteDraft = async () => {
+    suppressCloseFlush();
+    await saveRef.current.running;
+    await removeDraft();
+  };
+
+  return { saveState, invalidateDrafts, deleteDraft, ensureDraftSaved, suppressCloseFlush };
 }

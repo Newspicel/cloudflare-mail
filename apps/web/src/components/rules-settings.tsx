@@ -6,7 +6,13 @@ import type {
   RuleField,
   RuleOp,
 } from "@cfmail/shared";
-import { RULE_ACTION_TYPES, RULE_CONDITION_MODES, RULE_FIELDS, RULE_OPS } from "@cfmail/shared";
+import {
+  isValidRegex,
+  RULE_ACTION_TYPES,
+  RULE_CONDITION_MODES,
+  RULE_FIELDS,
+  RULE_OPS,
+} from "@cfmail/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Copy, Pencil, Plus, Trash2, X } from "lucide-react";
 import { useState } from "react";
@@ -153,17 +159,25 @@ function RulesList({
 
   // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- onSuccess refreshes the target mailbox's rules cache via invalidate()
   const clone = useMutation({
-    mutationFn: ({ id, targetId }: { id: string; targetId: string }) =>
-      unwrap(rpc.rules[":id"].clone.$post({ param: { id }, json: { mailboxId: targetId } })),
+    mutationFn: async ({ rule, targetId }: { rule: RuleRow; targetId: string }) => {
+      const { rules: taken } = await qc.fetchQuery({ ...rulesQuery(targetId), staleTime: 0 });
+      const name = copyName(rule.name, new Set(taken.map((t) => t.name)));
+      return unwrap(
+        rpc.rules[":id"].clone.$post({
+          param: { id: rule.id },
+          json: { mailboxId: targetId, name },
+        }),
+      );
+    },
     onSuccess: (res, vars) => {
       invalidate(vars.targetId);
-      if (res.strippedLabels.length) {
-        toast.warning(
-          `Cloned without labels not in the target mailbox: ${res.strippedLabels.join(", ")}`,
-        );
-      } else {
-        toast.success("Rule cloned");
-      }
+      const dropped = [
+        res.strippedLabels.length &&
+          `labels not in the target mailbox (${res.strippedLabels.join(", ")})`,
+        res.strippedFolder && "the move to another member's folder",
+      ].filter(Boolean);
+      if (dropped.length) toast.warning(`Cloned without ${dropped.join(" and ")}`);
+      else toast.success("Rule cloned");
     },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
   });
@@ -265,7 +279,7 @@ function RulesList({
                     <DropdownMenuContent align="end">
                       <DropdownMenuLabel>Clone to…</DropdownMenuLabel>
                       <DropdownMenuItem
-                        onClick={() => clone.mutate({ id: r.id, targetId: mailboxId })}
+                        onClick={() => clone.mutate({ rule: r, targetId: mailboxId })}
                       >
                         This mailbox (duplicate)
                       </DropdownMenuItem>
@@ -277,7 +291,7 @@ function RulesList({
                           ? [
                               <DropdownMenuItem
                                 key={m.id}
-                                onClick={() => clone.mutate({ id: r.id, targetId: m.id })}
+                                onClick={() => clone.mutate({ rule: r, targetId: m.id })}
                               >
                                 {m.displayName ?? m.address}
                               </DropdownMenuItem>,
@@ -330,6 +344,20 @@ function summarize(r: RuleRow): string {
 // by add/remove); it's stripped before the rule is saved.
 const uid = () => crypto.randomUUID();
 type CondDraft = RuleCondition & { rowId: string };
+
+const RULE_NAME_MAX = 100;
+
+/** First of "X (copy)", "X (copy 2)", … not already taken, shortening X to fit the name cap. */
+export function copyName(name: string, taken: ReadonlySet<string>): string {
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? " (copy)" : ` (copy ${n})`;
+    const candidate = `${name.slice(0, RULE_NAME_MAX - suffix.length).trimEnd()}${suffix}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+const badRegex = (c: RuleCondition) =>
+  c.op === "regex" && c.value.trim().length > 0 && !isValidRegex(c.value.trim());
 type ActionDraft = {
   rowId: string;
   type: RuleActionType;
@@ -355,6 +383,14 @@ function RuleEditor({
   const { data: foldersData } = useQuery(foldersQuery);
   const labels = labelsData?.labels ?? [];
   const folders = foldersData?.folders ?? [];
+  // A moveFolder target set by another member isn't in my folders; keep it
+  // selectable under a placeholder name so it survives an unrelated edit.
+  const folderItems = (current?: string) => [
+    ...folders.map((f) => ({ value: f.id, label: f.name })),
+    ...(current && foldersData && !folders.some((f) => f.id === current)
+      ? [{ value: current, label: "Folder of another member" }]
+      : []),
+  ];
 
   const [name, setName] = useState(rule?.name ?? "");
   const [mode, setMode] = useState<RuleConditionMode>(rule?.conditionMode ?? "all");
@@ -381,7 +417,7 @@ function RuleEditor({
   const valid =
     name.trim().length > 0 &&
     conditions.length > 0 &&
-    conditions.every((c) => c.value.trim().length > 0) &&
+    conditions.every((c) => c.value.trim().length > 0 && !badRegex(c)) &&
     actions.length > 0 &&
     actions.every(
       (a) =>
@@ -479,55 +515,63 @@ function RuleEditor({
             </div>
             <div className="space-y-2">
               {conditions.map((c, i) => (
-                <div key={c.rowId} className="flex items-center gap-1.5">
-                  <Select
-                    items={RULE_FIELDS.map((f) => ({ value: f, label: FIELD_LABELS[f] }))}
-                    value={c.field}
-                    onValueChange={(v) => setCondition(i, { field: v as RuleField })}
-                  >
-                    <SelectTrigger className="h-8 w-28 shrink-0">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {RULE_FIELDS.map((f) => (
-                        <SelectItem key={f} value={f}>
-                          {FIELD_LABELS[f]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Select
-                    items={RULE_OPS.map((o) => ({ value: o, label: OP_LABELS[o] }))}
-                    value={c.op}
-                    onValueChange={(v) => setCondition(i, { op: v as RuleOp })}
-                  >
-                    <SelectTrigger className="h-8 w-36 shrink-0">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {RULE_OPS.map((o) => (
-                        <SelectItem key={o} value={o}>
-                          {OP_LABELS[o]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Input
-                    value={c.value}
-                    onChange={(e) => setCondition(i, { value: e.target.value })}
-                    placeholder="value"
-                    maxLength={512}
-                    className="min-w-0 flex-1"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Remove condition"
-                    disabled={conditions.length === 1}
-                    onClick={() => setConditions((cs) => cs.filter((_, idx) => idx !== i))}
-                    className="rounded p-1.5 text-muted-foreground transition hover:bg-muted disabled:opacity-30"
-                  >
-                    <X className="size-3.5" />
-                  </button>
+                <div key={c.rowId} className="flex flex-col gap-1">
+                  <div className="flex items-center gap-1.5">
+                    <Select
+                      items={RULE_FIELDS.map((f) => ({ value: f, label: FIELD_LABELS[f] }))}
+                      value={c.field}
+                      onValueChange={(v) => setCondition(i, { field: v as RuleField })}
+                    >
+                      <SelectTrigger className="h-8 w-28 shrink-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {RULE_FIELDS.map((f) => (
+                          <SelectItem key={f} value={f}>
+                            {FIELD_LABELS[f]}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <Select
+                      items={RULE_OPS.map((o) => ({ value: o, label: OP_LABELS[o] }))}
+                      value={c.op}
+                      onValueChange={(v) => setCondition(i, { op: v as RuleOp })}
+                    >
+                      <SelectTrigger className="h-8 w-36 shrink-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {RULE_OPS.map((o) => (
+                          <SelectItem key={o} value={o}>
+                            {OP_LABELS[o]}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      value={c.value}
+                      onChange={(e) => setCondition(i, { value: e.target.value })}
+                      placeholder="value"
+                      maxLength={512}
+                      aria-invalid={badRegex(c)}
+                      className="min-w-0 flex-1"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Remove condition"
+                      disabled={conditions.length === 1}
+                      onClick={() => setConditions((cs) => cs.filter((_, idx) => idx !== i))}
+                      className="rounded p-1.5 text-muted-foreground transition hover:bg-muted disabled:opacity-30"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+                  {badRegex(c) && (
+                    <p className="text-[11px] text-destructive">
+                      Not a valid regular expression — this condition would never match.
+                    </p>
+                  )}
                 </div>
               ))}
             </div>
@@ -586,7 +630,7 @@ function RuleEditor({
                     )}
                     {a.type === "moveFolder" && (
                       <Select
-                        items={folders.map((f) => ({ value: f.id, label: f.name }))}
+                        items={folderItems(a.folderId)}
                         value={a.folderId ?? ""}
                         onValueChange={(v) => setAction(i, { folderId: v as string })}
                       >
@@ -596,9 +640,9 @@ function RuleEditor({
                           />
                         </SelectTrigger>
                         <SelectContent>
-                          {folders.map((f) => (
-                            <SelectItem key={f.id} value={f.id}>
-                              {f.name}
+                          {folderItems(a.folderId).map((f) => (
+                            <SelectItem key={f.value} value={f.value}>
+                              {f.label}
                             </SelectItem>
                           ))}
                         </SelectContent>

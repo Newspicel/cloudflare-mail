@@ -17,7 +17,13 @@ import { type ReactNode, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 import { rpc, unwrap } from "@/lib/api.ts";
 import { cn } from "@/lib/cn.ts";
-import { ALL_MAILBOXES, foldersQuery, type MailboxSummary, mailboxesQuery } from "@/lib/queries.ts";
+import {
+  ALL_MAILBOXES,
+  foldersQuery,
+  type MailboxSummary,
+  mailboxesQuery,
+  meQuery,
+} from "@/lib/queries.ts";
 import { formatRemaining, useNow } from "@/lib/time.ts";
 import { openCompose } from "./compose-dock.tsx";
 import { FoldersNav } from "./folders-nav.tsx";
@@ -25,6 +31,7 @@ import { NewTempMailbox } from "./new-temp-mailbox.tsx";
 import { Badge } from "./ui/badge.tsx";
 import { Button } from "./ui/button.tsx";
 import { useConfirmHelpers } from "./ui/confirm.tsx";
+import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "./ui/empty.tsx";
 import { Sheet, SheetContent } from "./ui/sheet.tsx";
 import { UnreadBadge } from "./ui.tsx";
 
@@ -67,6 +74,7 @@ export function Sidebar({
 function SidebarBody({ onClose }: { onClose?: () => void }) {
   const { data } = useQuery(mailboxesQuery);
   const mailboxes = data?.mailboxes ?? [];
+  const isAdmin = useQuery(meQuery).data?.user?.role === "admin";
   // Subscribe so the gliding indicator re-measures once folders load/change.
   useQuery(foldersQuery);
   useNow(60_000);
@@ -199,6 +207,7 @@ function SidebarBody({ onClose }: { onClose?: () => void }) {
                         data-active-nav={activeId === m.id || undefined}
                         className={cn(
                           "relative z-10 flex items-center justify-between rounded-md px-2 py-1.5 text-[13px] transition-colors",
+                          canDelete && "[@media(hover:none)]:pr-8",
                           activeId === m.id
                             ? "font-medium text-sidebar-accent-foreground"
                             : "text-sidebar-foreground hover:bg-sidebar-accent/60",
@@ -210,7 +219,8 @@ function SidebarBody({ onClose }: { onClose?: () => void }) {
                         <span
                           className={cn(
                             "ml-2 flex shrink-0 items-center gap-1",
-                            canDelete && "group-hover/row:invisible",
+                            canDelete &&
+                              "group-hover/row:invisible group-has-[button:focus-visible]/row:invisible",
                           )}
                         >
                           {readOnly && (
@@ -230,7 +240,7 @@ function SidebarBody({ onClose }: { onClose?: () => void }) {
                           title="Delete temp mailbox"
                           disabled={deleteMailbox.isPending}
                           onClick={() => onDeleteTemp(m)}
-                          className="absolute inset-y-0 right-1 my-auto hidden h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive group-hover/row:flex"
+                          className="absolute inset-y-0 right-1 z-20 my-auto flex h-6 w-6 items-center justify-center rounded text-muted-foreground opacity-0 transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:opacity-100 group-hover/row:opacity-100 [@media(hover:none)]:opacity-100"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -243,11 +253,18 @@ function SidebarBody({ onClose }: { onClose?: () => void }) {
           );
         })}
 
-        {mailboxes.length === 0 && (
-          <div className="mx-2 rounded-lg border border-dashed p-3 text-[11px] text-muted-foreground">
-            <Mailbox className="mb-1.5 h-3.5 w-3.5" />
-            No mailboxes — create one from Admin.
-          </div>
+        {data && mailboxes.length === 0 && (
+          <Empty className="px-3 py-5">
+            <EmptyMedia>
+              <Mailbox />
+            </EmptyMedia>
+            <EmptyTitle>No mailboxes yet</EmptyTitle>
+            <EmptyDescription>
+              {isAdmin
+                ? "Create one from Admin to start receiving mail."
+                : "Ask your administrator for a mailbox, or for access to a shared one."}
+            </EmptyDescription>
+          </Empty>
         )}
 
         <FoldersNav onClose={onClose} />

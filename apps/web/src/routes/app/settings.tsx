@@ -43,8 +43,10 @@ function SettingsPage() {
   const editable = (mailboxesData?.mailboxes ?? []).filter(
     (m) => m.type !== "temp" && has(m.perms, Perm.MANAGE),
   );
-  // Service mailboxes can't be imported into (no owner-facing inbox).
-  const importable = editable.filter((m) => m.type !== "service");
+  // Import needs WRITE, like the server. Service mailboxes have no inbox to import into.
+  const importable = (mailboxesData?.mailboxes ?? []).filter(
+    (m) => m.type !== "temp" && m.type !== "service" && has(m.perms, Perm.WRITE),
+  );
 
   return (
     <div className="h-full overflow-y-auto">

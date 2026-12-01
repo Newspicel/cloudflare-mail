@@ -5,10 +5,14 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { CardShell, Field, PrimaryButton } from "@/components/auth-card.tsx";
 import { Button } from "@/components/ui/button.tsx";
-import { authClient, followOAuthRedirect } from "@/lib/auth-client.ts";
+import { authClient, followOAuthRedirect, nextPath } from "@/lib/auth-client.ts";
 import { bootstrapQuery } from "@/lib/queries.ts";
 
 export const Route = createFileRoute("/login")({
+  // `next`: where the auth guard bounced from. Other keys (the OAuth query) stay
+  // in the URL untouched for the auth client to read.
+  validateSearch: (search: Record<string, unknown>): { next?: string } =>
+    typeof search.next === "string" ? { next: search.next } : {},
   component: LoginPage,
 });
 
@@ -77,6 +81,7 @@ function BootstrapForm() {
 
 function SignInForm() {
   const nav = useNavigate();
+  const { next } = Route.useSearch();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -89,7 +94,7 @@ function SignInForm() {
       if (res.error) throw new Error(res.error.message ?? "sign-in failed");
       // Better Auth's twoFactor plugin redirects to /two-factor via
       // onTwoFactorRedirect when a 2FA step is required.
-      if (!followOAuthRedirect(res.data)) nav({ to: "/app" });
+      if (!followOAuthRedirect(res.data)) nav({ href: nextPath(next) });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "sign-in failed");
     } finally {
@@ -116,7 +121,7 @@ function SignInForm() {
     try {
       const res = await authClient.signIn.passkey();
       if (res?.error) throw new Error(res.error.message ?? "passkey sign-in failed");
-      if (!followOAuthRedirect(res?.data)) nav({ to: "/app" });
+      if (!followOAuthRedirect(res?.data)) nav({ href: nextPath(next) });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "passkey sign-in failed");
     } finally {

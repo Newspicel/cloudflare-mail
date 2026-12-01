@@ -411,15 +411,67 @@ export function textToHtml(s: string): string {
   return escapeHtml(s).replace(/\r?\n/g, "<br>");
 }
 
-// Best-effort HTML → plain text for the multipart/alternative text part. Block
-// elements become line breaks; everything else collapses to its text content.
+const TEXT_BLOCKS = new Set([
+  "ADDRESS",
+  "ARTICLE",
+  "ASIDE",
+  "BLOCKQUOTE",
+  "DD",
+  "DIV",
+  "DL",
+  "DT",
+  "FIGURE",
+  "FOOTER",
+  "FORM",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "HEADER",
+  "HR",
+  "LI",
+  "OL",
+  "P",
+  "PRE",
+  "SECTION",
+  "TABLE",
+  "TR",
+  "UL",
+]);
+const TEXT_SKIP = new Set(["HEAD", "SCRIPT", "STYLE", "TEMPLATE", "TITLE"]);
+
+// Best-effort HTML → plain text for the multipart/alternative text part. A block
+// starts and ends a line (contentEditable leaves the first line bare and wraps
+// each following one in <div>), <br> always breaks, list items get a bullet.
+// Parsed inertly, so nothing in the HTML loads or runs.
 export function htmlToText(html: string): string {
-  const el = document.createElement("div");
-  // react-doctor-disable-next-line dangerous-html-sink -- detached div never inserted into the DOM; used only for textContent extraction
-  el.innerHTML = html
-    .replace(/<(br|\/p|\/div|\/li|\/h[1-6])\s*>/gi, "\n")
-    .replace(/<li[^>]*>/gi, "• ");
-  return (el.textContent ?? "").replace(/\n{3,}/g, "\n\n").trim();
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let out = "";
+  const breakLine = () => {
+    if (out && !out.endsWith("\n")) out += "\n";
+  };
+  const walk = (node: Node) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        out += child.nodeValue ?? "";
+        continue;
+      }
+      if (!(child instanceof Element) || TEXT_SKIP.has(child.tagName)) continue;
+      if (child.tagName === "BR") {
+        out += "\n";
+        continue;
+      }
+      const block = TEXT_BLOCKS.has(child.tagName);
+      if (block) breakLine();
+      if (child.tagName === "LI") out += "• ";
+      walk(child);
+      if (block) breakLine();
+    }
+  };
+  walk(doc.body);
+  return out.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function escapeHtml(s: string): string {

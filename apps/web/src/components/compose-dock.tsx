@@ -1,4 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
+import { normalizeMessageId } from "@cfmail/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -20,6 +21,7 @@ import { useUserPrefs } from "@/lib/prefs.ts";
 import { contactsQuery, mailboxesQuery, meQuery, messageBodyQuery } from "@/lib/queries.ts";
 import { keys } from "@/lib/query-keys.ts";
 import { fillTemplate, type TemplateContext } from "@/lib/templates.ts";
+import { formatDateTime, resolveDateTimeFmt } from "@/lib/time.ts";
 import {
   AddressField,
   collectRecipients,
@@ -30,7 +32,7 @@ import { AttachmentList } from "./compose/attachment-list.tsx";
 import {
   type ComposeState,
   closeCompose,
-  composeSeedKey,
+  composeKey,
   composeWindowUrl,
   registerComposeQueryClient,
   useComposeState,
@@ -39,9 +41,11 @@ import {
   type BodyFormat,
   MAX_ATTACHMENTS,
   mentionsAttachment,
+  parseAddressList,
+  plusBase,
   prefixSubject,
+  replyRecipients,
   resolveInlineImages,
-  uniqueRecipients,
 } from "./compose/compose-utils.ts";
 import { FollowUpPopover, TemplatesPopover } from "./compose/footer-popovers.tsx";
 import { FromField } from "./compose/from-field.tsx";
@@ -80,14 +84,12 @@ export function ComposeDock() {
   }, [qc]);
   const s = useComposeState();
   if (!s.open) return null;
-  // Remount when the target changes so the form re-initializes cleanly.
-  return (
-    <ComposeForm
-      key={s.draft?.id ?? s.replyToMessage?.id ?? s.forwardMessage?.id ?? composeSeedKey(s)}
-      state={s}
-    />
-  );
+  // Remount when the target or intent changes so the form re-initializes cleanly.
+  return <ComposeForm key={composeKey(s)} state={s} />;
 }
+
+// Seeded recipients (mailto, `/compose?to=`) may carry display names.
+const seedList = (list: string[] | undefined) => (list ?? []).flatMap(parseAddressList);
 
 // Inline value text for a Field's control (From/Subject), aligned to the label
 // baseline and growing only on wrap. Shared by the <Field> rows below.
@@ -128,52 +130,41 @@ export function ComposeForm({
     return null;
   }, [rep, fwd, d]);
 
-  // Addresses that are "us" — excluded from reply-all recipients so we don't
-  // reply to ourselves. The reply mailbox's own address plus the envelope
-  // recipient the mail was delivered to.
+  // Base addresses that are "us" (plus-tags stripped), kept out of reply
+  // recipients: the reply mailbox's own address plus the envelope recipient
+  // the mail was delivered to.
   const selfAddrs = (() => {
     const set = new Set<string>();
-    const mbAddr = (mailboxes?.mailboxes ?? [])
-      .find((m) => m.id === rep?.mailboxId)
-      ?.address?.toLowerCase();
-    if (mbAddr) set.add(mbAddr);
-    if (rep?.deliveredTo) set.add(rep.deliveredTo.toLowerCase());
+    const mbAddr = (mailboxes?.mailboxes ?? []).find((m) => m.id === rep?.mailboxId)?.address;
+    for (const a of [mbAddr, rep?.deliveredTo]) {
+      const base = a && plusBase(a);
+      if (base) set.add(base);
+    }
     return set;
   })();
 
-  const from = useFromAddress({ draft: d, replyTo: rep, forward: fwd, sendable });
+  const from = useFromAddress({
+    draft: d,
+    replyTo: rep,
+    forward: fwd,
+    sendable,
+    loaded: mailboxes !== undefined,
+  });
   const { mailboxId, fromAddress, currentFrom } = from;
   // PGP policy of the selected sending mailbox — drives the compose indicator.
   const pgpMode = sendable.find((m) => m.id === mailboxId)?.pgpMode ?? "off";
   const [to, setTo] = useState<RecipientsValue>(() => {
     if (d) return { items: d.toAddrs ?? [], input: "" };
-    if (rep) {
-      const items = uniqueRecipients(
-        [
-          { address: rep.fromAddr, name: rep.fromName ?? undefined },
-          ...(s.replyAll ? (rep.toAddrs ?? []) : []),
-        ],
-        selfAddrs,
-      );
-      return { items, input: "" };
-    }
-    if (s.initialTo?.length)
-      return { items: s.initialTo.map((address) => ({ address })), input: "" };
-    return { items: [], input: "" };
+    if (rep) return { items: replyRecipients(rep, Boolean(s.replyAll), selfAddrs).to, input: "" };
+    return { items: seedList(s.initialTo), input: "" };
   });
   const [cc, setCc] = useState<RecipientsValue>(() => {
     if (d) return { items: d.ccAddrs ?? [], input: "" };
-    if (rep && s.replyAll) {
-      const exclude = new Set(selfAddrs);
-      for (const a of to.items) exclude.add(a.address.toLowerCase());
-      return { items: uniqueRecipients(rep.ccAddrs ?? [], exclude), input: "" };
-    }
-    if (s.initialCc?.length)
-      return { items: s.initialCc.map((address) => ({ address })), input: "" };
-    return { items: [], input: "" };
+    if (rep && s.replyAll) return { items: replyRecipients(rep, true, selfAddrs).cc, input: "" };
+    return { items: seedList(s.initialCc), input: "" };
   });
   const [bcc, setBcc] = useState<RecipientsValue>(() => ({
-    items: d?.bccAddrs ?? s.initialBcc?.map((address) => ({ address })) ?? [],
+    items: d?.bccAddrs ?? seedList(s.initialBcc),
     input: "",
   }));
   const [showCc, setShowCc] = useState(
@@ -209,18 +200,21 @@ export function ComposeForm({
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
   // A format command queued while still in plain text — applied once the editor
   // mounts after promotion to HTML.
-  const pendingCmdRef = useRef<PendingCmd | null>(null);
+  const [pendingCmd, setPendingCmd] = useState<PendingCmd | null>(null);
 
   // Attachment intake; inline images land in the HTML body, promoting a
   // plain-text draft to rich when needed.
   const attach = useAttachments({
     initial: d?.attachments ?? [],
     embedInlineHtml: (imgHtml) => {
-      if (mode === "html") {
-        editorRef.current?.insertHtml(imgHtml);
+      const editor = editorRef.current;
+      if (mode === "html" && editor) {
+        editor.insertHtml(imgHtml);
+      } else if (mode === "html") {
+        setHtml((h) => h + imgHtml);
       } else {
         setHtml(`${textToHtml(text)}${imgHtml}`);
-        pendingCmdRef.current = null;
+        setPendingCmd(null);
         setMode("html");
       }
     },
@@ -234,19 +228,19 @@ export function ComposeForm({
     ...messageBodyQuery(quoteRef?.messageId ?? ""),
     enabled: Boolean(quoteRef),
   });
+  // A forward carries the original's files (attached server-side at send).
+  const forwardedFiles =
+    quoteRef?.kind === "forward" ? (origBodyData?.attachments ?? []).filter((a) => !a.inline) : [];
   // sanitize-email pulls in DOMPurify; loaded on demand (only a reply/forward
   // has a quoted body to sanitize) so it stays out of the first-paint chunk.
-  const [quotedHtml, setQuotedHtml] = useState<string | null>(null);
+  const [quoted, setQuoted] = useState<{ raw: string; html: string } | null>(null);
+  const quotedHtml = origBodyData?.html && quoted?.raw === origBodyData.html ? quoted.html : null;
   useEffect(() => {
     const raw = origBodyData?.html;
-    if (!raw) {
-      // react-doctor-disable-next-line no-adjust-state-on-prop-change -- quoted body is sanitized via a dynamic DOMPurify import; can't derive during render
-      setQuotedHtml(null);
-      return;
-    }
+    if (!raw) return;
     let cancelled = false;
     void import("@/lib/sanitize-email.ts").then(({ sanitizeEmailHtml }) => {
-      if (!cancelled) setQuotedHtml(sanitizeEmailHtml(raw));
+      if (!cancelled) setQuoted({ raw, html: sanitizeEmailHtml(raw) });
     });
     return () => {
       cancelled = true;
@@ -262,12 +256,20 @@ export function ComposeForm({
 
   // Threading context: a reopened draft carries it; a fresh reply derives it
   // from the message being answered.
-  const inReplyTo = d?.inReplyTo ?? rep?.messageIdHdr ?? undefined;
-  const references =
-    d?.references ??
-    (rep
-      ? [...(rep.references ?? []), rep.messageIdHdr].filter((x): x is string => Boolean(x))
-      : undefined);
+  const inReplyTo = d?.inReplyTo ?? normalizeMessageId(rep?.messageIdHdr) ?? undefined;
+  // Stable identity: it feeds the autosave `flush`, whose change would flush
+  // on every render and bypass the debounce.
+  // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- see above
+  const references = useMemo(
+    () =>
+      d?.references ??
+      (rep
+        ? [...(rep.references ?? []), normalizeMessageId(rep.messageIdHdr)].filter(
+            (x): x is string => Boolean(x),
+          )
+        : undefined),
+    [d, rep],
+  );
 
   // The current form state as a draft snapshot + whether it's effectively blank.
   // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds the debounced-autosave effect's exhaustive-deps
@@ -280,6 +282,7 @@ export function ComposeForm({
     const bccList = collectRecipients(bcc);
     const body = mode === "html" ? html : text;
     const snap: DraftSnapshot = {
+      mailboxId,
       fromAddress,
       to: toList,
       cc: ccList,
@@ -298,11 +301,12 @@ export function ComposeForm({
       !bodyText.trim() &&
       attachments.length === 0;
     return { snap, isEmpty };
-  }, [fromAddress, to, cc, bcc, subject, text, html, mode, attachments]);
+  }, [mailboxId, fromAddress, to, cc, bcc, subject, text, html, mode, attachments]);
 
-  const { savedHint, invalidateDrafts, deleteDraft, ensureDraftSaved, suppressCloseFlush } =
+  const { saveState, invalidateDrafts, deleteDraft, ensureDraftSaved, suppressCloseFlush } =
     useDraftPersistence({
       initialDraftId: d?.id ?? null,
+      initialMailboxId: d?.mailboxId ?? null,
       mailboxId,
       inReplyTo,
       references,
@@ -385,9 +389,6 @@ export function ComposeForm({
       // Keep the combined "All" view's lists/counts in sync with the send.
       qc.invalidateQueries({ queryKey: keys.threadsRoot("all") });
       await deleteDraft().catch(() => {});
-      // The message is sent and the draft removed — don't let the close-flush
-      // resurrect it on unmount.
-      suppressCloseFlush();
       finish();
     },
     onError: (err: unknown) => {
@@ -411,7 +412,9 @@ export function ComposeForm({
       );
     },
     onSuccess: (_res, sendAt) => {
-      toast.success(`Send scheduled for ${new Date(sendAt).toLocaleString()}`);
+      toast.success(
+        `Send scheduled for ${formatDateTime(new Date(sendAt), resolveDateTimeFmt(prefs))}`,
+      );
       invalidateDrafts();
       // The draft now holds the scheduled payload — suppress the close-flush so
       // unmount doesn't PATCH a stale edit over it.
@@ -447,8 +450,6 @@ export function ComposeForm({
 
   function discard() {
     void deleteDraft().catch(() => {});
-    // Suppress the close-flush so unmount doesn't re-create the discarded draft.
-    suppressCloseFlush();
     finish();
   }
 
@@ -463,15 +464,16 @@ export function ComposeForm({
       return;
     }
     void (async () => {
-      let url = "/compose";
+      let id: string | null;
       try {
-        const id = await ensureDraftSaved();
-        if (id) url += `?draft=${encodeURIComponent(id)}`;
-        else url = composeWindowUrl(s);
-      } catch {
-        // Fall back to a blank composer rather than leaving a dead window.
+        id = await ensureDraftSaved();
+      } catch (err) {
+        // Keep the message here rather than open an empty window.
+        w.close();
+        toast.error(err instanceof Error ? err.message : "Couldn't save the draft");
+        return;
       }
-      w.location.replace(url);
+      w.location.replace(id ? `/compose?draft=${encodeURIComponent(id)}` : composeWindowUrl(s));
       closeCompose();
     })();
   }
@@ -493,6 +495,7 @@ export function ComposeForm({
     const composed = mode === "html" ? htmlToText(html) : text;
     if (
       attachments.length === 0 &&
+      forwardedFiles.length === 0 &&
       uploading === 0 &&
       mentionsAttachment(composed) &&
       !(await confirm({
@@ -551,14 +554,14 @@ export function ComposeForm({
       return;
     }
     setHtml(textToHtml(text));
-    pendingCmdRef.current = { cmd, value };
+    setPendingCmd({ cmd, value });
     setMode("html");
   }
 
   // Drop rich formatting back to a plain-text body.
   function exitRich() {
     setText(htmlToText(html));
-    pendingCmdRef.current = null;
+    setPendingCmd(null);
     setMode("text");
   }
 
@@ -569,7 +572,7 @@ export function ComposeForm({
       return;
     }
     if (mode === "html") setText(htmlToText(html));
-    pendingCmdRef.current = null;
+    setPendingCmd(null);
     setMode("markdown");
   }
 
@@ -763,7 +766,7 @@ export function ComposeForm({
           <RichEditor
             ref={editorRef}
             initialHtml={html}
-            pendingCmd={pendingCmdRef.current}
+            pendingCmd={pendingCmd}
             onChange={setHtml}
             placeholder="Write your message…"
           />
@@ -789,6 +792,7 @@ export function ComposeForm({
         )}
         <AttachmentList
           attachments={attachments}
+          forwarded={forwardedFiles}
           onRemove={(r2Key) =>
             attach.setAttachments((prev) => prev.filter((x) => x.r2Key !== r2Key))
           }
@@ -899,7 +903,9 @@ export function ComposeForm({
               </>
             ) : sendable.length === 0 ? (
               "No sendable mailboxes"
-            ) : savedHint ? (
+            ) : saveState === "error" ? (
+              <span className="text-destructive">Couldn't save draft</span>
+            ) : saveState === "saved" ? (
               "Draft saved"
             ) : null}
           </span>

@@ -69,7 +69,7 @@ export function FoldersSection() {
         <ul className="divide-y">
           {folders.map((f, i) => (
             <FolderRowEditor
-              key={`${f.id}:${f.name}`}
+              key={`${f.id}:${f.name}:${f.color}`}
               folder={f}
               isFirst={i === 0}
               isLast={i === folders.length - 1}
@@ -110,10 +110,12 @@ function FolderRowEditor({
 }) {
   // react-doctor-disable-next-line no-derived-useState -- editable draft seeded from the prop; re-seeded via the parent's key remount when the folder name changes
   const [name, setName] = useState(folder.name);
+  // react-doctor-disable-next-line no-derived-useState -- picker drags stay local and persist once when the popover closes; re-seeded via the key remount
+  const [color, setColor] = useState(folder.color);
 
   return (
     <li className="flex items-center gap-2 py-2">
-      <Popover>
+      <Popover onOpenChange={(open) => !open && color !== folder.color && onRecolor(color)}>
         <PopoverTrigger
           render={
             <button
@@ -121,12 +123,12 @@ function FolderRowEditor({
               disabled={busy}
               aria-label={`Color for ${folder.name}`}
               className="size-7 shrink-0 cursor-pointer rounded border disabled:opacity-50"
-              style={{ backgroundColor: folder.color }}
+              style={{ backgroundColor: color }}
             />
           }
         />
         <PopoverContent align="start" className="w-56 p-2">
-          <ColorField color={folder.color} onChange={onRecolor} />
+          <ColorField color={color} onChange={setColor} />
         </PopoverContent>
       </Popover>
       <Input

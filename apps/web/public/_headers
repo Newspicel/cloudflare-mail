@@ -1,0 +1,12 @@
+# Security headers for the app shell and every static asset. The asset layer
+# serves these without invoking the Worker, so this file is the only place they
+# are set. Everything the SPA loads is same-origin (hashed Vite modules, one
+# stylesheet, SSE/fetch to /api, the service worker and manifest, the srcdoc
+# body frame); the only non-'self' needs are inline styles (React style props,
+# base-ui), data: images/fonts, and blob: frames for the PDF preview, which the
+# app types as application/pdf itself.
+/*
+  Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY

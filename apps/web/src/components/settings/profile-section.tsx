@@ -77,7 +77,7 @@ export function ProfileSection({
     mutationFn: async () => {
       const nextName = draftName.trim();
       const nextImage = draftImage.trim();
-      const res = await authClient.updateUser({ name: nextName, image: nextImage || undefined });
+      const res = await authClient.updateUser({ name: nextName, image: nextImage || null });
       if (res.error) throw new Error(res.error.message ?? "Failed to save");
       return { name: nextName, image: nextImage || null };
     },

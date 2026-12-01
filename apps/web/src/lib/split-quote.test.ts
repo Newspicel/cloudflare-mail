@@ -41,9 +41,31 @@ describe("splitQuotedHtml", () => {
     expect(splitQuotedHtml(html)).toEqual({ main: html, quote: null });
   });
 
+  it("leaves Apple Mail forwards whole", () => {
+    const html = `<div>see below</div><blockquote type="cite"><div>Begin forwarded message:</div><div><b>From: </b>A</div><div>body</div></blockquote>`;
+    expect(splitQuotedHtml(html)).toEqual({ main: html, quote: null });
+  });
+
+  it("leaves Outlook forwards whole but folds Outlook replies", () => {
+    const fwd = `<p>see below</p><div id="appendonsend"></div><hr><div id="divRplyFwdMsg"><b>From:</b> A<br><b>Sent:</b> Monday<br><b>Subject:</b>&nbsp;FW: Report</div><div>body</div>`;
+    expect(splitQuotedHtml(fwd)).toEqual({ main: fwd, quote: null });
+    const reply = fwd.replace("FW: Report", "RE: Fwd: Report");
+    expect(splitQuotedHtml(reply).main).toBe("<p>see below</p>");
+  });
+
   it("does not fold a message that is only a quote", () => {
     const html = `<blockquote type="cite">old</blockquote>`;
     expect(splitQuotedHtml(html).quote).toBeNull();
+  });
+
+  it("keeps the mail's styles in the reply and doesn't count them as text", () => {
+    expect(
+      splitQuotedHtml(`<style>p{margin:0}</style><blockquote type="cite">old</blockquote>`).quote,
+    ).toBeNull();
+    const split = splitQuotedHtml(
+      `<style>p{margin:0}</style><p>new</p><div class="gmail_quote">old</div>`,
+    );
+    expect(split.main).toBe("<style>p{margin:0}</style><p>new</p>");
   });
 });
 
@@ -67,6 +89,12 @@ describe("splitQuotedText", () => {
     expect(quote).toContain("From: A");
   });
 
+  it("leaves an Outlook plain-text forward whole", () => {
+    const text =
+      "FYI\n\n-----Original Message-----\nFrom: A\nSent: Monday\nSubject: FW: Report\nbody";
+    expect(splitQuotedText(text).quote).toBeNull();
+  });
+
   it("leaves inline quoting alone", () => {
     const text = "> question\nanswer\n> another\nanswer two";
     expect(splitQuotedText(text).quote).toBeNull();
@@ -82,6 +110,11 @@ describe("stripQuotedSnippet", () => {
 
   it("cuts at Outlook's header block", () => {
     expect(stripQuotedSnippet("Yes. From: Alice Sent: Monday To: Bob Subject: x")).toBe("Yes.");
+  });
+
+  it("keeps an Outlook forward's header block", () => {
+    const s = "See below. From: Alice Sent: Monday To: Bob Subject: FW: Report body";
+    expect(stripQuotedSnippet(s)).toBe(s);
   });
 
   it("keeps a snippet that is only a quote", () => {

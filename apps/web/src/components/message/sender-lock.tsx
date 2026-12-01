@@ -6,9 +6,11 @@ import type { MessageRow } from "@/lib/queries.ts";
 
 // Interpret the parsed Authentication-Results summary. "fail" means the sender
 // is likely forged; "unverified" means we couldn't confirm it (no/none auth).
+// Only DMARC ties SPF/DKIM to the From domain: a forger passes both for their
+// own domain, so neither counts as a pass on its own.
 export function authStatus(auth: MessageRow["spamAuth"]): "pass" | "fail" | "unverified" | null {
   if (!auth) return null;
-  if (auth.dmarc === "pass" || (auth.spf === "pass" && auth.dkim === "pass")) return "pass";
+  if (auth.dmarc === "pass") return "pass";
   if (auth.dmarc === "fail" || (auth.spf === "fail" && auth.dkim === "fail")) return "fail";
   if (!auth.spf && !auth.dkim && !auth.dmarc) return null;
   return "unverified";

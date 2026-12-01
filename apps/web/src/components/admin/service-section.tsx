@@ -224,7 +224,15 @@ function ServiceRow({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => rotate.mutate()}
+            onClick={async () => {
+              const ok = await confirm({
+                title: `Rotate key for ${s.address}?`,
+                description: "The current key stops working immediately.",
+                confirmLabel: "Rotate",
+                destructive: true,
+              });
+              if (ok) rotate.mutate();
+            }}
             disabled={rotate.isPending}
           >
             {rotate.isPending ? "Rotating…" : "Rotate key"}

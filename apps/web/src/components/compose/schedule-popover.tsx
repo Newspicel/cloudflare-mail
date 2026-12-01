@@ -5,6 +5,8 @@ import { Calendar } from "@/components/ui/calendar.tsx";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group.tsx";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover.tsx";
 import { Separator } from "@/components/ui/separator.tsx";
+import { useDateTimeFmt } from "@/lib/prefs.ts";
+import { type DateTimeFmt, formatClock } from "@/lib/time.ts";
 
 // ── Scheduled-send time helpers ──────────────────────────────────────────────
 // Stamp a "HH:mm" wall-clock time onto a calendar day, in the user's local zone.
@@ -44,12 +46,8 @@ function schedulePresets(): { label: string; when: Date }[] {
   ];
 }
 
-function formatWhen(d: Date): string {
-  return d.toLocaleString(undefined, {
-    weekday: "short",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+function formatWhen(d: Date, fmt: DateTimeFmt): string {
+  return `${d.toLocaleDateString("en-US", { weekday: "short" })} ${formatClock(d, fmt)}`;
 }
 
 interface Props {
@@ -64,8 +62,17 @@ interface Props {
 export function SchedulePopover({ open, onOpenChange, disabled, pending, onSchedule }: Props) {
   const [customDate, setCustomDate] = useState<Date | undefined>(undefined);
   const [customTime, setCustomTime] = useState("09:00");
+  // The calendar's "today", taken when the popover opens rather than on render.
+  const [now, setNow] = useState(() => new Date());
+  const fmt = useDateTimeFmt();
   return (
-    <Popover open={open} onOpenChange={onOpenChange}>
+    <Popover
+      open={open}
+      onOpenChange={(o) => {
+        if (o) setNow(new Date());
+        onOpenChange(o);
+      }}
+    >
       <PopoverTrigger
         render={
           <Button
@@ -91,7 +98,7 @@ export function SchedulePopover({ open, onOpenChange, disabled, pending, onSched
             className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-accent"
           >
             <span>{p.label}</span>
-            <span className="text-[11px] text-muted-foreground">{formatWhen(p.when)}</span>
+            <span className="text-[11px] text-muted-foreground">{formatWhen(p.when, fmt)}</span>
           </button>
         ))}
         <Separator className="my-1.5" />
@@ -103,7 +110,7 @@ export function SchedulePopover({ open, onOpenChange, disabled, pending, onSched
             mode="single"
             selected={customDate}
             onSelect={setCustomDate}
-            disabled={{ before: new Date() }}
+            disabled={{ before: now }}
             className="p-0"
           />
           <InputGroup className="mt-1.5">

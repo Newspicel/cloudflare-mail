@@ -7,19 +7,28 @@ import { Sidebar } from "./sidebar.tsx";
 import { TopBar } from "./top-bar.tsx";
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const [navOpen, setNavOpen] = useState(false);
-  const location = useLocation();
+  const { pathname } = useLocation();
   useMailtoLinks();
 
-  // Close the mobile drawer on navigation.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: close on every path change
-  useEffect(() => setNavOpen(false), [location.pathname]); // react-doctor-disable-line no-mutable-in-deps
+  // A page restored from bfcache skips every route guard and may show whoever
+  // was signed in when it was frozen, so it starts over.
+  useEffect(() => {
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
+
+  // The mobile drawer belongs to the path it was opened on, so navigating closes it.
+  const [navOpenAt, setNavOpenAt] = useState<string | null>(null);
+  const navOpen = navOpenAt === pathname;
 
   return (
     <div className="flex h-dvh flex-col bg-background text-foreground">
-      <TopBar onMenuClick={() => setNavOpen((v) => !v)} />
+      <TopBar onMenuClick={() => setNavOpenAt(navOpen ? null : pathname)} />
       <div className="flex min-h-0 flex-1">
-        <Sidebar mobileOpen={navOpen} onClose={() => setNavOpen(false)} />
+        <Sidebar mobileOpen={navOpen} onClose={() => setNavOpenAt(null)} />
         <main className="min-w-0 flex-1 overflow-hidden bg-background">{children}</main>
       </div>
       <ComposeDock />

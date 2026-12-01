@@ -156,7 +156,9 @@ export function FolderSubmenu({
         {others.map((f) => (
           <ContextMenuItem
             key={f.id}
-            onClick={() => file.mutate({ folderId: f.id, threadIds: [threadId], mailboxId })}
+            onClick={() =>
+              file.mutate({ folderId: f.id, threadIds: [threadId], mailboxIds: [mailboxId] })
+            }
           >
             <ColorDot color={f.color} />
             {f.name}

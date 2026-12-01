@@ -25,6 +25,16 @@ export const authClient = createAuthClient({
   ],
 });
 
+// Where to land after sign-in: the app path the auth guard bounced from
+// (`?next=`), never anything off-app, else the inbox.
+export function nextPath(next: unknown): string {
+  return typeof next === "string" && /^\/(app|compose)(?=[/?#]|$)/.test(next) ? next : "/app";
+}
+
+export function loginUrl(): string {
+  return `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+}
+
 // Mid-OAuth, sign-in and consent answer with where to go next (the client's
 // redirect_uri, or the consent page). Follow it; return false when there's none.
 export function followOAuthRedirect(data: unknown): boolean {

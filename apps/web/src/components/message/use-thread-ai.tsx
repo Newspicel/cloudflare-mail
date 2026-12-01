@@ -1,6 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Loader2, MessageSquareReply, Sparkles } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { openCompose } from "@/components/compose-dock.tsx";
 import { IconButton } from "@/components/ui/icon-button.tsx";
@@ -32,13 +32,16 @@ export function useThreadAi(thread: ThreadRow, messages: MessageRow[]) {
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Couldn't draft replies"),
   });
 
+  // The view stays mounted across threads; a result belongs to the thread it was asked for.
   const reset = summarize.reset;
   const resetReply = smartReply.reset;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset on thread switch
+  const shownFor = useRef(thread.id);
   useEffect(() => {
-    // eslint-disable-next-line react-doctor/no-pass-data-to-parent -- clears local mutation state on thread switch (view stays mounted across threads); no data flows to a parent
+    if (shownFor.current === thread.id) return;
+    shownFor.current = thread.id;
+    // eslint-disable-next-line react-doctor/no-pass-data-to-parent -- clears local mutation state on thread switch; no data flows to a parent
     reset();
-    // eslint-disable-next-line react-doctor/no-pass-data-to-parent -- clears local mutation state on thread switch (view stays mounted across threads); no data flows to a parent
+    // eslint-disable-next-line react-doctor/no-pass-data-to-parent -- clears local mutation state on thread switch; no data flows to a parent
     resetReply();
   }, [thread.id, reset, resetReply]);
 

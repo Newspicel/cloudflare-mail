@@ -46,11 +46,15 @@ function emptyPending(): PendingThreadChanges {
 }
 
 function applyThreadChanges(qc: QueryClient, p: PendingThreadChanges): void {
-  const roots = new Set(p.mailboxIds);
-  // The combined "All" view caches under a separate "all" root, so a per-mailbox
-  // change has to nudge it too (no-op if that view isn't mounted).
-  if ([...p.mailboxIds].some((id) => id !== "all")) roots.add("all");
-  for (const id of roots) qc.invalidateQueries({ queryKey: keys.threadsRoot(id) });
+  // The combined "All" view caches under its own "all" root. A change made there
+  // can touch any mailbox, so it refreshes every root; a per-mailbox change only
+  // has to nudge "all" alongside its own (no-op if that view isn't mounted).
+  if (p.mailboxIds.has("all")) {
+    qc.invalidateQueries({ queryKey: ["threads"] });
+  } else {
+    for (const id of p.mailboxIds) qc.invalidateQueries({ queryKey: keys.threadsRoot(id) });
+    qc.invalidateQueries({ queryKey: keys.threadsRoot("all") });
+  }
   for (const id of p.threadIds) qc.invalidateQueries({ queryKey: keys.thread(id) });
   if (p.counts) qc.invalidateQueries({ queryKey: keys.mailboxes() });
   if (p.folders) {

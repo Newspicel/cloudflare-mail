@@ -44,10 +44,17 @@ describe("invalidateThreadChange — scope semantics", () => {
     expect(invalidatedKeys()).toContainEqual(keys.folderThreadsRoot());
   });
 
-  it("a change already scoped to the All view does not double-invalidate it", () => {
+  it("a change made in the All view refreshes every mailbox's thread root", () => {
     const { qc, invalidatedKeys } = harness();
     invalidateThreadChange(qc, { mailboxId: "all" });
-    expect(invalidatedKeys()).toEqual([keys.threadsRoot("all")]);
+    expect(invalidatedKeys()).toEqual([["threads"]]);
+  });
+
+  it("an All-view change refreshes a cached per-mailbox list", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(keys.threads("mb-1", "inbox"), { pages: [] });
+    invalidateThreadChange(qc, { mailboxId: "all" });
+    expect(qc.getQueryState(keys.threads("mb-1", "inbox"))?.isInvalidated).toBe(true);
   });
 });
 

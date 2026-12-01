@@ -125,6 +125,12 @@ function clean(s: Record<string, unknown>): SearchParams {
   return out;
 }
 
+function sansLimit(key: readonly unknown[]): string {
+  const p = new URLSearchParams(String(key[1]));
+  p.delete("limit");
+  return p.toString();
+}
+
 function SearchPage() {
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
@@ -170,8 +176,15 @@ function SearchPage() {
   // Query off the debounced URL `search` (not the live `form`) so requests fire
   // after the 300ms settle, not on every keystroke.
   const filters: SearchFilterInput = { ...search, limit };
+  const opts = searchQuery(filters);
+  // Load more only raises the limit: keep the shown rows while the longer page
+  // loads, but never carry hits over to different criteria.
   // eslint-disable-next-line react-doctor/query-destructure-result -- passed whole to <Results> which needs the full UseQueryResult.
-  const query = useQuery(searchQuery(filters));
+  const query = useQuery({
+    ...opts,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery && sansLimit(prevQuery.queryKey) === sansLimit(opts.queryKey) ? prev : undefined,
+  });
   const results = query.data?.results ?? [];
 
   function set<K extends keyof SearchParams>(key: K, value: SearchParams[K]) {
@@ -631,7 +644,7 @@ function Results({
           <ResultRow key={r.messageId} r={r} />
         ))}
       </ul>
-      {hasMore && results.length >= shownLimit && !atCap && (
+      {hasMore && (results.length >= shownLimit || query.isPlaceholderData) && !atCap && (
         <div className="flex justify-center py-3">
           <Button variant="outline" size="sm" onClick={onLoadMore} disabled={query.isFetching}>
             {query.isFetching ? "Loading…" : "Load more"}

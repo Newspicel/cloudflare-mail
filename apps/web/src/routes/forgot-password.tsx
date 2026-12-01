@@ -21,10 +21,10 @@ function ForgotPasswordPage() {
         email,
         redirectTo: `${window.location.origin}/reset-password`,
       });
-      if (res.error) throw new Error(res.error.message ?? "request failed");
+      if (res.error) throw new Error(res.error.message ?? "Something went wrong.");
       setSent(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "request failed");
+      toast.error(err instanceof Error ? err.message : "Something went wrong.");
     } finally {
       setBusy(false);
     }

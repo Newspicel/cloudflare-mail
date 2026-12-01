@@ -3,11 +3,20 @@ import { KeyRound, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { GroupLabel, Section } from "@/components/settings-ui.tsx";
+import { signOut } from "@/components/top-bar.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { useConfirmHelpers } from "@/components/ui/confirm.tsx";
 import { Input } from "@/components/ui/input.tsx";
 import { authClient } from "@/lib/auth-client.ts";
+
+// Better Auth refuses session listing and passkey registration once the session
+// is older than its freshAge (1 day); only a new sign-in clears it.
+const NOT_FRESH = "SESSION_NOT_FRESH";
+
+function authFailure(e: { code?: string; message?: string }): Error {
+  return new Error(e.code === NOT_FRESH ? NOT_FRESH : (e.message ?? "Failed"));
+}
 
 interface SessionRow {
   id: string;
@@ -97,6 +106,7 @@ export function SecuritySection() {
   const { confirm, confirmDelete } = useConfirmHelpers();
   const { data: current } = authClient.useSession();
   const currentToken = current?.session?.token;
+  const signInAgain = () => signOut(qc, { keepPush: true });
 
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -133,13 +143,18 @@ export function SecuritySection() {
       // addPasskey always resolves to a { data, error } object — it never throws,
       // even when the WebAuthn ceremony is cancelled. Inspect error explicitly.
       const res = await authClient.passkey.addPasskey();
-      if (res?.error) throw new Error(res.error.message ?? "Failed");
+      if (res?.error) throw authFailure(res.error);
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["passkeys"] });
       toast.success("Passkey added");
     },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
+    onError: (e: unknown) =>
+      e instanceof Error && e.message === NOT_FRESH
+        ? toast.error("Sign in again to add a passkey", {
+            action: { label: "Sign in", onClick: () => void signInAgain() },
+          })
+        : toast.error(e instanceof Error ? e.message : "Failed"),
   });
 
   const renamePasskey = useMutation({
@@ -162,13 +177,18 @@ export function SecuritySection() {
 
   const passkeys = passkeysData ?? [];
 
-  const { data: sessionsData, isLoading: sessionsLoading } = useQuery({
+  const {
+    data: sessionsData,
+    isLoading: sessionsLoading,
+    error: sessionsError,
+  } = useQuery({
     queryKey: ["sessions"],
     queryFn: async () => {
       const res = await authClient.listSessions();
-      if (res.error) throw new Error(res.error.message ?? "Failed");
+      if (res.error) throw authFailure(res.error);
       return (res.data ?? []) as unknown as SessionRow[];
     },
+    retry: (n, e) => e.message !== NOT_FRESH && n < 3,
   });
 
   const revoke = useMutation({
@@ -275,7 +295,7 @@ export function SecuritySection() {
       <div className="space-y-2 border-t pt-4">
         <div className="flex items-center justify-between">
           <GroupLabel>Active sessions</GroupLabel>
-          {hasOthers && (
+          {(hasOthers || sessionsError) && (
             <Button
               variant="ghost"
               size="sm"
@@ -298,6 +318,18 @@ export function SecuritySection() {
           )}
         </div>
         {sessionsLoading && <div className="text-[12px] text-muted-foreground">Loading…</div>}
+        {sessionsError && (
+          <div className="flex items-center justify-between gap-3 text-[13px] text-muted-foreground">
+            {sessionsError.message === NOT_FRESH
+              ? "Listing sessions needs a recent sign-in."
+              : `Couldn't load sessions: ${sessionsError.message}`}
+            {sessionsError.message === NOT_FRESH && (
+              <Button variant="outline" size="sm" onClick={() => void signInAgain()}>
+                Sign in again
+              </Button>
+            )}
+          </div>
+        )}
         <ul className="divide-y">
           {sessions.map((s) => {
             const isCurrent = s.token === currentToken;

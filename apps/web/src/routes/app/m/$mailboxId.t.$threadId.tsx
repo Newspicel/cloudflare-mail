@@ -3,7 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { MessageView } from "@/components/message-view.tsx";
 import { ThreadList } from "@/components/thread-list.tsx";
 import { MessageSkeleton } from "@/components/ui.tsx";
-import { mailboxesQuery, threadQuery } from "@/lib/queries.ts";
+import { isReadOnly, mailboxesQuery, threadQuery } from "@/lib/queries.ts";
 import { useThreadFeed } from "@/lib/use-feeds.ts";
 
 export const Route = createFileRoute("/app/m/$mailboxId/t/$threadId")({
@@ -22,11 +22,14 @@ function ThreadPage() {
   const { data: threadData } = useQuery(threadQuery(threadId));
   const { data: mailboxesData } = useQuery(mailboxesQuery);
   const mailbox = mailboxesData?.mailboxes.find((m) => m.id === mailboxId);
+  // On All the param is the sentinel; permissions belong to the thread's own mailbox.
+  const threadMailbox = mailboxesData?.mailboxes.find((m) => m.id === threadData?.thread.mailboxId);
 
   return (
     <div className="flex h-full">
       <aside className="hidden w-[360px] shrink-0 border-r md:block">
         <ThreadList
+          key={`${mailboxId}:${view}:${unread ? 1 : 0}`}
           mailboxId={mailboxId}
           view={view}
           unread={unread}
@@ -48,6 +51,7 @@ function ThreadPage() {
             messages={threadData.messages}
             view={view}
             unread={unread}
+            readOnly={isReadOnly(threadMailbox)}
           />
         ) : (
           <MessageSkeleton />

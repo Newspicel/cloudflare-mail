@@ -3,6 +3,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { ApiError, rpc, unwrap } from "./api.ts";
+import { loginUrl } from "./auth-client.ts";
 import {
   bumpMailboxUnread,
   bumpThreadToTop,
@@ -40,10 +41,11 @@ export function useStreamStatus(): StreamStatus {
 }
 
 // EventSource can't see the HTTP status behind a failure, so on error we probe
-// the session with a cheap authenticated request. A 401 means the session is
-// gone — bounce to login (same destination the route guard uses); anything else
-// is a transient outage and the stream keeps retrying. Throttled because the
-// browser fires onerror on every failed reconnect attempt.
+// the session. /api/me answers an expired or revoked session with
+// `{user:null}` (a 401 only if that ever changes) — either way bounce to login
+// with a full load, which also drops the cached mail; anything else is a
+// transient outage and the stream keeps retrying. Throttled because the browser
+// fires onerror on every failed reconnect attempt.
 const PROBE_MIN_INTERVAL_MS = 10_000;
 let lastProbeAt = 0;
 
@@ -52,11 +54,14 @@ async function probeSession(): Promise<void> {
   if (now - lastProbeAt < PROBE_MIN_INTERVAL_MS) return;
   lastProbeAt = now;
   try {
-    await unwrap(rpc.me.$get());
+    const me = await unwrap(rpc.me.$get());
+    if (!me.user) window.location.assign(loginUrl());
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) window.location.assign("/login");
+    if (err instanceof ApiError && err.status === 401) window.location.assign(loginUrl());
   }
 }
+
+const STALE_AFTER_MS = 60_000;
 
 const EVENT_TYPES = [
   "new_message",
@@ -75,6 +80,27 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
   const coalescer = createThreadChangeCoalescer(qc);
   let es: EventSource | null = null;
   let closed = false;
+  let everOpened = false;
+  let lastEventAt = Date.now();
+  let resyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // The hub keeps no backlog: whatever it broadcast while the stream was down is
+  // gone. After a reconnect, refetch everything events would have touched —
+  // batched so a flapping connection costs one refetch.
+  const resync = () => {
+    resyncTimer = null;
+    for (const queryKey of [
+      ["threads"],
+      ["thread"],
+      keys.mailboxes(),
+      keys.folders(),
+      keys.folderThreadsRoot(),
+      ["drafts"],
+      keys.reminders(),
+    ]) {
+      qc.invalidateQueries({ queryKey });
+    }
+  };
 
   const onEvent = (raw: MessageEvent<string>) => {
     let evt: HubEvent;
@@ -84,11 +110,16 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
       console.warn("Malformed SSE event", raw.data, err);
       return;
     }
+    lastEventAt = Date.now();
     switch (evt.type) {
       case "new_message": {
-        const nowIso = new Date().toISOString();
-        bumpThreadToTop(qc, evt.mailboxId, evt.threadId, nowIso, true);
-        bumpMailboxUnread(qc, evt.mailboxId, 1);
+        // Spam, and mail a rule already read or sent to Spam, arrives quiet: no
+        // optimistic bump or toast, only the refetch (Spam's count still moves).
+        const quiet = evt.notify === false;
+        if (!quiet) {
+          bumpThreadToTop(qc, evt.mailboxId, evt.threadId, new Date().toISOString(), true);
+          bumpMailboxUnread(qc, evt.mailboxId, 1);
+        }
         // New mail changes unread badges and can be auto-filed by rules.
         coalescer.push({
           mailboxId: evt.mailboxId,
@@ -96,7 +127,7 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
           counts: true,
           folders: true,
         });
-        notifyNewMessage(qc, evt.mailboxId, evt.threadId, navigate);
+        if (!quiet) notifyNewMessage(qc, evt.mailboxId, evt.threadId, navigate);
         break;
       }
       case "message_sent": {
@@ -113,9 +144,14 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
         break;
       }
       case "thread_updated": {
-        // In-place metadata change (e.g. AI summary landed) — refresh the list
-        // and the open thread; no counts or folder membership involved.
-        coalescer.push({ mailboxId: evt.mailboxId, threadId: evt.threadId });
+        // Metadata, trash/spam, star, label or filing changed (any device or
+        // peer): unread badges and folder views can shift with it.
+        coalescer.push({
+          mailboxId: evt.mailboxId,
+          threadId: evt.threadId,
+          counts: true,
+          folders: true,
+        });
         break;
       }
       case "thread_read": {
@@ -184,7 +220,12 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
   function open(): void {
     if (closed) return;
     es = new EventSource("/api/stream", { withCredentials: true });
-    es.addEventListener("open", () => setStreamStatus("connected"));
+    es.addEventListener("open", () => {
+      setStreamStatus("connected");
+      lastEventAt = Date.now();
+      if (everOpened) resyncTimer ??= setTimeout(resync, 1500);
+      everOpened = true;
+    });
     es.addEventListener("error", () => {
       setStreamStatus("reconnecting");
       void probeSession();
@@ -194,10 +235,12 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
 
   // EventSource retries CONNECTING failures itself but gives up for good once
   // CLOSED; regaining the network or returning to the tab is the moment to
-  // force a fresh connection either way.
+  // force a fresh connection either way. After a sleep the socket can also be
+  // dead while still reading OPEN — the hub pings every 25s, so silence past
+  // STALE_AFTER_MS means reopen.
   const onWake = () => {
     if (closed || document.visibilityState === "hidden") return;
-    if (es && es.readyState !== EventSource.OPEN) {
+    if (es && (es.readyState !== EventSource.OPEN || Date.now() - lastEventAt > STALE_AFTER_MS)) {
       es.close();
       open();
     }
@@ -212,6 +255,7 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
     window.removeEventListener("online", onWake);
     document.removeEventListener("visibilitychange", onWake);
     es?.close();
+    if (resyncTimer) clearTimeout(resyncTimer);
     coalescer.dispose();
     setStreamStatus("connected");
   };
@@ -223,10 +267,12 @@ function notifyNewMessage(
   threadId: string,
   navigate?: Navigate,
 ): void {
-  // Don't interrupt if the user is already looking at this mailbox.
-  if (window.location.pathname.includes(`/m/${mailboxId}`)) return;
   const cached = qc.getQueryData<{ mailboxes: MailboxSummary[] }>(mailboxesQuery.queryKey);
   const mailbox = cached?.mailboxes.find((m) => m.id === mailboxId);
+  // Don't interrupt if the user is already looking at this mailbox, or at an All that lists it.
+  const here = window.location.pathname;
+  if (here.includes(`/m/${mailboxId}`) || (/\/m\/all(\/|$)/.test(here) && !mailbox?.excludeFromAll))
+    return;
   const where = mailbox ? (mailbox.displayName ?? mailbox.address) : "a mailbox";
   toast(`New message in ${where}`, {
     action: navigate

@@ -6,11 +6,13 @@ import {
   removeThreadsFromFolder,
   removeThreadsFromLists,
 } from "./invalidate.ts";
+import { ALL_MAILBOXES } from "./queries.ts";
 
 interface FileInput {
   folderId: string;
   threadIds: string[];
-  mailboxId: string;
+  /** Every mailbox the threads belong to (in All Mail, possibly several). */
+  mailboxIds: string[];
 }
 
 // File conversations into a custom folder (a "move"): optimistically drop them
@@ -28,12 +30,14 @@ export function useFileThread() {
         }),
       ),
     onMutate: (v) => {
-      removeThreadsFromLists(qc, v.mailboxId, v.threadIds);
-      removeThreadsFromLists(qc, "all", v.threadIds);
+      for (const id of new Set([...v.mailboxIds, ALL_MAILBOXES]))
+        removeThreadsFromLists(qc, id, v.threadIds);
     },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed to move"),
-    onSettled: (_d, _e, v) =>
-      invalidateThreadChange(qc, { mailboxId: v.mailboxId, counts: true, folders: true }),
+    onSettled: (_d, _e, v) => {
+      for (const mailboxId of v.mailboxIds)
+        invalidateThreadChange(qc, { mailboxId, counts: true, folders: true });
+    },
   });
 }
 

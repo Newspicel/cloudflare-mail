@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { GroupLabel, Section } from "@/components/settings-ui.tsx";
+import { GroupLabel, optimisticOn, Section } from "@/components/settings-ui.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import {
   Select,
@@ -96,8 +96,14 @@ export function NotificationsSection({ mailboxes }: { mailboxes: MailboxSummary[
   const saveConfig = useMutation({
     mutationFn: ({ id, cfg }: { id: string; cfg: NotifyTiers }) =>
       unwrap(rpc.push.mailboxes[":id"].$put({ param: { id }, json: cfg })),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["push-mailboxes"] }),
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
+    ...optimisticOn(
+      qc,
+      ["push-mailboxes"],
+      (old: { configs: NotifyConfig[] }, { id, cfg }: { id: string; cfg: NotifyTiers }) => {
+        const rest = old.configs.filter((c) => c.mailboxId !== id);
+        return { ...old, configs: [...rest, { ...cfg, mailboxId: id }] };
+      },
+    ),
   });
 
   return (
@@ -130,14 +136,14 @@ export function NotificationsSection({ mailboxes }: { mailboxes: MailboxSummary[
           <ul className="divide-y">
             {receivable.map((m) => {
               const cfg = configById.get(m.id);
-              const on = !!cfg;
+              const on =
+                !!cfg && (cfg.high !== "none" || cfg.normal !== "none" || cfg.low !== "none");
               return (
                 <li key={m.id} className="py-2.5 text-[13px]">
                   <div className="flex items-center justify-between gap-4">
                     <span className="min-w-0 truncate">{m.displayName ?? m.address}</span>
                     <Switch
                       checked={on}
-                      disabled={saveConfig.isPending}
                       onCheckedChange={(checked) =>
                         saveConfig.mutate({
                           id: m.id,

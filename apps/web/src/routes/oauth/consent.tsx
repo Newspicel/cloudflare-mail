@@ -14,19 +14,19 @@ export const Route = createFileRoute("/oauth/consent")({
   component: ConsentPage,
 });
 
-// CIMD client ids are URLs; anything else (or a malformed client_uri) just
-// shows as given.
-function hostOf(value: string | undefined): string | null {
+function hostOf(value: string | null | undefined): string | null {
   if (!value) return null;
   try {
-    return new URL(value).host;
+    return new URL(value).host || null;
   } catch {
     return null;
   }
 }
 
 function ConsentPage() {
-  const clientId = new URLSearchParams(window.location.search).get("client_id") ?? "";
+  const query = new URLSearchParams(window.location.search);
+  const clientId = query.get("client_id") ?? "";
+  const redirectHost = hostOf(query.get("redirect_uri"));
   const [busy, setBusy] = useState(false);
   const { data: client, isLoading } = useQuery({
     queryKey: ["oauth-client", clientId],
@@ -62,13 +62,22 @@ function ConsentPage() {
     );
   }
 
-  const name = client.client_name ?? clientId;
-  const host = hostOf(client.client_uri) ?? hostOf(clientId) ?? clientId;
+  // A CIMD client id is a URL the server fetched the app's metadata from, so its
+  // host is the one identity that is verified. The name, homepage and logo are
+  // whatever that document claims.
+  const host = hostOf(clientId) ?? redirectHost ?? clientId;
+  const name = client.client_name && client.client_name !== host ? client.client_name : null;
   return (
-    <CardShell title={`Allow ${name}?`}>
+    <CardShell title={`Allow ${host}?`}>
       <p className="mb-3 text-sm text-muted-foreground">
-        <span className="font-medium text-foreground">{host}</span> wants access to your mail.
+        <span className="font-medium text-foreground">{host}</span>
+        {name && <> (calling itself “{name}”)</>} wants access to your mail.
       </p>
+      {redirectHost && redirectHost !== host && (
+        <p className="mb-3 text-sm text-muted-foreground">
+          Your answer goes to <span className="font-medium text-foreground">{redirectHost}</span>.
+        </p>
+      )}
       <ul className="mb-5 list-disc space-y-1 pl-5 text-sm">
         <li>Read and search mail in every mailbox you can open</li>
         <li>Mark, star, label, trash and flag threads where you may edit</li>

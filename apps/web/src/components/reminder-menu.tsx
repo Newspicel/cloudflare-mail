@@ -47,6 +47,8 @@ interface Props {
 // presets plus a custom date+time, mirroring the compose-dock scheduler.
 export function ReminderMenu({ threadId, mailboxId, messageId }: Props) {
   const [open, setOpen] = useState(false);
+  // The calendar's "today", taken when the popover opens rather than on render.
+  const [now, setNow] = useState(() => new Date());
   const [customDate, setCustomDate] = useState<Date | undefined>(undefined);
   const [customTime, setCustomTime] = useState("09:00");
   const create = useCreateReminder();
@@ -59,7 +61,13 @@ export function ReminderMenu({ threadId, mailboxId, messageId }: Props) {
   }
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(o) => {
+        if (o) setNow(new Date());
+        setOpen(o);
+      }}
+    >
       <Tooltip label="Remind me">
         <PopoverTrigger
           render={
@@ -92,7 +100,7 @@ export function ReminderMenu({ threadId, mailboxId, messageId }: Props) {
             mode="single"
             selected={customDate}
             onSelect={setCustomDate}
-            disabled={{ before: new Date() }}
+            disabled={{ before: now }}
             className="p-0"
           />
           <div className="mt-1 flex items-center gap-2 px-1">

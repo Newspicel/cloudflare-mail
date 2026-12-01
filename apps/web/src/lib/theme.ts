@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -20,28 +20,31 @@ function applyTheme(t: Theme): void {
   document.documentElement.classList.toggle("dark", isDark);
 }
 
+// One theme for the whole page: every useTheme() reads this, and the single OS
+// listener only follows the system while the choice is "system".
+let current: Theme = readStoredTheme();
+const subscribers = new Set<() => void>();
+
 export function initTheme(): void {
-  applyTheme(readStoredTheme());
+  applyTheme(current);
+  window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if (current === "system") applyTheme("system");
+  });
+}
+
+function setTheme(t: Theme): void {
+  if (t === "system") localStorage.removeItem(STORAGE_KEY);
+  else localStorage.setItem(STORAGE_KEY, t);
+  current = t;
+  applyTheme(t);
+  for (const notify of subscribers) notify();
+}
+
+function subscribe(notify: () => void): () => void {
+  subscribers.add(notify);
+  return () => subscribers.delete(notify);
 }
 
 export function useTheme(): { theme: Theme; setTheme: (t: Theme) => void } {
-  const [theme, setThemeState] = useState<Theme>(() => readStoredTheme());
-
-  useEffect(() => {
-    applyTheme(theme);
-    if (theme === "system" && window.matchMedia) {
-      const mq = window.matchMedia("(prefers-color-scheme: dark)");
-      const onChange = () => applyTheme("system");
-      mq.addEventListener("change", onChange);
-      return () => mq.removeEventListener("change", onChange);
-    }
-  }, [theme]);
-
-  const setTheme = (t: Theme) => {
-    if (t === "system") localStorage.removeItem(STORAGE_KEY);
-    else localStorage.setItem(STORAGE_KEY, t);
-    setThemeState(t);
-  };
-
-  return { theme, setTheme };
+  return { theme: useSyncExternalStore(subscribe, () => current), setTheme };
 }

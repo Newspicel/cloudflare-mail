@@ -64,7 +64,7 @@ export function NotificationBell() {
         <Button
           variant="ghost"
           size="icon-sm"
-          className="shrink-0 opacity-0 group-hover:opacity-100"
+          className="shrink-0 opacity-0 focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100"
           aria-label={fired ? "Dismiss" : "Cancel reminder"}
           onClick={() => (fired ? update.mutate({ id: r.id, status: "done" }) : del.mutate(r.id))}
         >

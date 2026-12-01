@@ -1,16 +1,14 @@
 import { X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { cn } from "@/lib/cn.ts";
 import type { Contact } from "@/lib/queries.ts";
+import { parseAddressList, type Recipient, splitAddressInput } from "./compose/compose-utils.ts";
 import { Field, fieldLabelClass } from "./ui/field.tsx";
 
-const MAX_SUGGESTIONS = 8;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export type { Recipient } from "./compose/compose-utils.ts";
 
-export interface Recipient {
-  name?: string;
-  address: string;
-}
+const MAX_SUGGESTIONS = 8;
+const EMAIL_RE = /^[^\s@<>"(),;:]+@[^\s@<>"(),;:]+\.[^\s@<>"(),;:]+$/;
 
 export interface RecipientsValue {
   items: Recipient[];
@@ -19,10 +17,8 @@ export interface RecipientsValue {
 
 export function collectRecipients(v: RecipientsValue): Recipient[] {
   const out: Recipient[] = v.items.map((i) => ({ address: i.address, name: i.name }));
-  for (const tok of v.input.split(/[\s,;]+/)) {
-    const addr = tok.trim().toLowerCase();
-    if (addr && !out.some((i) => i.address.toLowerCase() === addr)) out.push({ address: addr });
-  }
+  for (const r of parseAddressList(v.input))
+    if (!out.some((i) => i.address.toLowerCase() === r.address)) out.push(r);
   return out;
 }
 
@@ -47,10 +43,12 @@ export function AddressField({
 }) {
   const { items, input } = value;
   const [focused, setFocused] = useState(false);
-  const [highlight, setHighlight] = useState(0);
+  // The arrow-key cursor belongs to the fragment it was moved on; typing resets it.
+  const [cursor, setCursor] = useState({ f: "", i: 0 });
   const inputRef = useRef<HTMLInputElement>(null);
 
   const f = input.trim().toLowerCase();
+  const setHighlight = (i: number) => setCursor({ f, i });
 
   const used = new Set(items.map((i) => i.address.toLowerCase()));
 
@@ -66,12 +64,8 @@ export function AddressField({
     }
   }
 
-  // Highlight cursor resets when the derived filter fragment `f` (from the `value` prop) changes; an arrow-key cursor can't be derived during render.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset cursor as the typed fragment changes.
-  useEffect(() => setHighlight(0), [f]); // react-doctor-disable-line no-adjust-state-on-prop-change
-
   const open = focused && matches.length > 0;
-  const hi = highlight < matches.length ? highlight : 0;
+  const hi = cursor.f === f && cursor.i < matches.length ? cursor.i : 0;
 
   function commit(rec: Recipient) {
     const addr = rec.address.trim().toLowerCase();
@@ -80,24 +74,23 @@ export function AddressField({
     onChange({ items: next, input: "" });
   }
 
-  function commitInput() {
-    if (input.trim()) commit({ address: input });
+  function addAll(recs: Recipient[], rest: string) {
+    const next = [...items];
+    for (const r of recs)
+      if (!next.some((i) => i.address.toLowerCase() === r.address)) next.push(r);
+    onChange({ items: next, input: rest });
   }
 
-  // Splits pasted/typed separators into chips, keeping the last partial in the box.
+  function commitInput() {
+    if (input.trim()) addAll(parseAddressList(input), "");
+  }
+
+  // Turns finished entries (pasted lists, "Name <addr>") into chips, keeping
+  // the unfinished tail in the box.
   function handleInput(raw: string) {
-    if (!/[\s,;]/.test(raw)) {
-      onChange({ ...value, input: raw });
-      return;
-    }
-    const parts = raw.split(/[\s,;]+/);
-    const last = parts.pop() ?? "";
-    const next = [...items];
-    for (const p of parts) {
-      const addr = p.trim().toLowerCase();
-      if (addr && !next.some((i) => i.address.toLowerCase() === addr)) next.push({ address: addr });
-    }
-    onChange({ items: next, input: last });
+    const { done, rest } = splitAddressInput(raw);
+    if (!done.length) onChange({ ...value, input: raw });
+    else addAll(done, rest);
   }
 
   return (
@@ -157,12 +150,14 @@ export function AddressField({
                 commitInput();
               } else if (e.key === "ArrowDown" && open) {
                 e.preventDefault();
-                setHighlight((h) => (h + 1) % matches.length);
+                setHighlight((hi + 1) % matches.length);
               } else if (e.key === "ArrowUp" && open) {
                 e.preventDefault();
-                setHighlight((h) => (h - 1 + matches.length) % matches.length);
+                setHighlight((hi - 1 + matches.length) % matches.length);
               } else if (e.key === "Escape" && open) {
+                // Only the suggestions close; the composer dialog must not.
                 e.preventDefault();
+                e.stopPropagation();
                 setFocused(false);
               } else if (e.key === "Backspace" && input === "" && items.length) {
                 e.preventDefault();

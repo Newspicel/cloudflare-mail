@@ -108,10 +108,11 @@ export function MailboxSettingsForm({
   admin?: boolean;
 }) {
   const queryKey = [admin ? "admin-mailbox-settings" : "mailbox-settings", mailboxId];
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch, isFetching } = useQuery({
     queryKey,
     queryFn: () => unwrap(settingsApi(admin).$get({ param: { id: mailboxId } })),
   });
+  const failed = isError && !data;
 
   return (
     <section className={cardClass}>
@@ -123,23 +124,26 @@ export function MailboxSettingsForm({
           </Badge>
         }
       />
-      <MailboxSettingsFields
-        key={data ? "ready" : "loading"}
-        settings={data}
-        loading={isLoading}
-        mailboxId={mailboxId}
-        queryKey={queryKey}
-        admin={admin}
-        type={type}
-      />
-      {!admin && type !== "service" && type !== "temp" && (
+      {failed ? (
+        <div className="flex items-center justify-between gap-2 px-5 py-4 text-[13px]">
+          <span className="text-destructive">Couldn't load this mailbox's settings.</span>
+          <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
+            Retry
+          </Button>
+        </div>
+      ) : (
+        <MailboxSettingsFields
+          key={data ? "ready" : "loading"}
+          settings={data}
+          mailboxId={mailboxId}
+          queryKey={queryKey}
+          admin={admin}
+          type={type}
+        />
+      )}
+      {!admin && !failed && type !== "service" && type !== "temp" && (
         <>
-          <MailboxAllMailRegion
-            mailboxId={mailboxId}
-            settings={data}
-            loading={isLoading}
-            settingsKey={queryKey}
-          />
+          <MailboxAllMailRegion mailboxId={mailboxId} settings={data} settingsKey={queryKey} />
           <MailboxPgpCard mailboxId={mailboxId} settingsKey={queryKey} />
         </>
       )}
@@ -149,14 +153,12 @@ export function MailboxSettingsForm({
 
 function MailboxSettingsFields({
   settings,
-  loading,
   mailboxId,
   queryKey,
   admin,
   type,
 }: {
   settings: MailboxSettings | undefined;
-  loading: boolean;
   mailboxId: string;
   queryKey: unknown[];
   admin: boolean;
@@ -176,25 +178,30 @@ function MailboxSettingsFields({
   );
 
   const save = useMutation({
-    mutationFn: () =>
-      unwrap(
-        settingsApi(admin).$patch({
-          param: { id: mailboxId },
+    mutationFn: async () => {
+      const param = { id: mailboxId };
+      const identity = {
+        displayName: displayName.trim() || null,
+        replyTo: replyTo.trim() || null,
+        signature: signature.trim() ? signature : null,
+      };
+      if (!admin) {
+        await unwrap(rpc.mailboxes[":id"].settings.$patch({ param, json: identity }));
+        return;
+      }
+      await unwrap(
+        rpc.admin.mailboxes[":id"].settings.$patch({
+          param,
           json: {
-            displayName: displayName.trim() || null,
-            replyTo: replyTo.trim() || null,
-            signature: signature.trim() ? signature : null,
-            ...(admin
-              ? {
-                  spamFilter,
-                  spamAiTokenCap: aiCap.trim() ? Number(aiCap) : null,
-                  aiFeatures,
-                  aiTokenCap: aiFeatureCap.trim() ? Number(aiFeatureCap) : null,
-                }
-              : {}),
+            ...identity,
+            spamFilter,
+            spamAiTokenCap: aiCap.trim() ? Number(aiCap) : null,
+            aiFeatures,
+            aiTokenCap: aiFeatureCap.trim() ? Number(aiFeatureCap) : null,
           },
         }),
-      ),
+      );
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey });
       qc.invalidateQueries({ queryKey: keys.mailboxes() });
@@ -209,7 +216,7 @@ function MailboxSettingsFields({
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        save.mutate();
+        if (settings) save.mutate();
       }}
     >
       <Region label="Identity">
@@ -335,7 +342,7 @@ function MailboxSettingsFields({
             </Field>
           )}
           <div className="flex justify-end pt-1">
-            <Button type="submit" variant="primary" disabled={save.isPending || loading}>
+            <Button type="submit" variant="primary" disabled={save.isPending || !settings}>
               {save.isPending ? "Saving…" : "Save changes"}
             </Button>
           </div>
@@ -354,12 +361,10 @@ function MailboxSettingsFields({
 function MailboxAllMailRegion({
   mailboxId,
   settings,
-  loading,
   settingsKey,
 }: {
   mailboxId: string;
   settings: MailboxSettings | undefined;
-  loading: boolean;
   settingsKey: unknown[];
 }) {
   const qc = useQueryClient();
@@ -388,7 +393,7 @@ function MailboxAllMailRegion({
       >
         <Switch
           checked={!(settings?.excludeFromAll ?? false)}
-          disabled={loading || save.isPending}
+          disabled={!settings || save.isPending}
           onCheckedChange={(v) => save.mutate(v)}
           aria-label="Include in All Mail"
         />
@@ -413,7 +418,7 @@ function MailboxPgpCard({ mailboxId, settingsKey }: { mailboxId: string; setting
     queryFn: () => unwrap(mbx.settings.$get({ param })),
   });
   const contactsKey = ["mailbox-contacts", mailboxId];
-  const { data: contactsData } = useQuery({
+  const { data: contactsData, dataUpdatedAt: contactsAt } = useQuery({
     queryKey: contactsKey,
     queryFn: () => unwrap(mbx.contacts.$get({ param })),
   });
@@ -663,7 +668,7 @@ function MailboxPgpCard({ mailboxId, settingsKey }: { mailboxId: string; setting
           {contacts.length > 0 && (
             <ul className="divide-y overflow-hidden rounded-md border">
               {contacts.map((k) => {
-                const expired = k.expiresAt != null && new Date(k.expiresAt).getTime() < Date.now();
+                const expired = k.expiresAt != null && new Date(k.expiresAt).getTime() < contactsAt;
                 return (
                   <li key={k.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5">
                     <div className="min-w-0">

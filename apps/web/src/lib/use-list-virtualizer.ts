@@ -80,12 +80,9 @@ export function useListVirtualizer(
 // Index range of the currently-rendered window, snapped out to `block`-sized
 // boundaries. Used to fetch row labels for only what's on screen (bounding the
 // request size) while keeping the query key stable as you scroll within a block.
-export function visibleBlock(
-  virtualizer: Virtualizer<HTMLElement, Element>,
-  total: number,
-  block = 25,
-): [number, number] {
-  const items = virtualizer.getVirtualItems();
+// Takes this render's `getVirtualItems()`, not the virtualizer: the instance never
+// changes, so React Compiler would memoize the block on it and freeze it.
+export function visibleBlock(items: VirtualItem[], total: number, block = 25): [number, number] {
   if (items.length === 0) return [0, 0];
   const first = items[0]!.index;
   const last = items[items.length - 1]!.index;

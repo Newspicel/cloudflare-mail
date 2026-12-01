@@ -3,7 +3,6 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   ArchiveRestore,
   EllipsisVertical,
-  Flag,
   Inbox,
   ListFilter,
   Loader2,
@@ -20,9 +19,12 @@ import { rpc, unwrap } from "@/lib/api.ts";
 import { cn } from "@/lib/cn.ts";
 import { markListRead, patchThreadsInLists, removeThreadsFromLists } from "@/lib/invalidate.ts";
 import {
+  ALL_MAILBOXES,
+  isReadOnly,
   listSearch,
   type MailView,
   type MessageLabel,
+  mailboxesQuery,
   type ThreadRow,
   threadLabelsQuery,
 } from "@/lib/queries.ts";
@@ -115,10 +117,27 @@ export function ThreadList({
 
   // Labels only for the on-screen block — bounds the request and keeps its key
   // stable while scrolling within the block.
-  const [from, to] = visibleBlock(virtualizer, threads.length);
+  const [from, to] = visibleBlock(vItems, threads.length);
   const visibleIds = threads.slice(from, to).map((t) => t.id);
   const { data: labelsData } = useQuery(threadLabelsQuery(visibleIds));
   const labelsByThread: Record<string, MessageLabel[]> | undefined = labelsData?.labels;
+
+  // The real mailboxes behind `ids`. In All Mail every row has its own, and
+  // that mailbox caches the thread too, so optimistic edits must reach both.
+  const mailboxesOf = (ids: Iterable<string>) => {
+    if (mailboxId !== ALL_MAILBOXES) return [mailboxId];
+    const want = new Set(ids);
+    return [...new Set(threads.flatMap((t) => (want.has(t.id) ? [t.mailboxId] : [])))];
+  };
+  const listRoots = (ids: string[]) => new Set([mailboxId, ...mailboxesOf(ids)]);
+  const selectedMailboxIds = mailboxesOf(selected);
+
+  // Read-only members get no shared-state actions the server would refuse.
+  const { data: mailboxesData } = useQuery(mailboxesQuery);
+  const readOnlyIds = new Set(
+    (mailboxesData?.mailboxes ?? []).filter((m) => isReadOnly(m)).map((m) => m.id),
+  );
+  const selectionReadOnly = selectedMailboxIds.some((id) => readOnlyIds.has(id));
 
   // Every bulk action takes its ids as mutation *variables*, never off the
   // `selected` closure: clearing the selection re-renders this component, and
@@ -133,7 +152,10 @@ export function ThreadList({
       Promise.all(
         ids.map((id) => unwrap(rpc.threads[":id"].$patch({ param: { id }, json: patch }))),
       ),
-    optimistic: ({ ids }, qc) => removeThreadsFromLists(qc, mailboxId, ids),
+    alsoMailboxIds: ({ ids }) => mailboxesOf(ids),
+    optimistic: ({ ids }, qc) => {
+      for (const root of listRoots(ids)) removeThreadsFromLists(qc, root, ids);
+    },
     onApply: () => setSelected(new Set()),
   });
   const bulkPatch = (patch: { trashed?: boolean; spam?: boolean }) =>
@@ -145,8 +167,11 @@ export function ThreadList({
       Promise.all(
         ids.map((id) => unwrap(rpc.threads[":id"].$patch({ param: { id }, json: { read } }))),
       ),
-    optimistic: ({ ids, read }, qc) =>
-      patchThreadsInLists(qc, mailboxId, ids, { unreadCount: read ? 0 : 1 }),
+    alsoMailboxIds: ({ ids }) => mailboxesOf(ids),
+    optimistic: ({ ids, read }, qc) => {
+      for (const root of listRoots(ids))
+        patchThreadsInLists(qc, root, ids, { unreadCount: read ? 0 : 1 });
+    },
   });
   const bulkSetRead = (read: boolean) => bulkRead.mutate({ ids: [...selected], read });
 
@@ -154,7 +179,10 @@ export function ThreadList({
     mailboxId,
     mutationFn: (ids) =>
       Promise.all(ids.map((id) => unwrap(rpc.threads[":id"].$delete({ param: { id } })))),
-    optimistic: (ids, qc) => removeThreadsFromLists(qc, mailboxId, ids),
+    alsoMailboxIds: (ids) => mailboxesOf(ids),
+    optimistic: (ids, qc) => {
+      for (const root of listRoots(ids)) removeThreadsFromLists(qc, root, ids);
+    },
     onApply: () => setSelected(new Set()),
   });
 
@@ -213,7 +241,7 @@ export function ThreadList({
             />
             <span className="font-medium text-[12px]">{selected.size} selected</span>
             <div className="ml-auto flex items-center gap-0.5">
-              {view === "trash" ? (
+              {selectionReadOnly ? null : view === "trash" ? (
                 <>
                   <IconButton
                     icon={Inbox}
@@ -246,9 +274,17 @@ export function ThreadList({
                     disabled={bulkRead.isPending}
                     onClick={() => bulkSetRead(false)}
                   />
-                  <BulkLabelsMenu mailboxId={mailboxId} threadIds={[...selected]} size="icon-sm" />
+                  {/* Labels belong to one mailbox: offer them only when the selection does. */}
+                  {selectedMailboxIds.length === 1 && (
+                    <BulkLabelsMenu
+                      mailboxId={selectedMailboxIds[0]!}
+                      threadIds={[...selected]}
+                      size="icon-sm"
+                    />
+                  )}
                   <MoveToFolderMenu
                     mailboxId={mailboxId}
+                    mailboxIds={selectedMailboxIds}
                     threadIds={[...selected]}
                     size="icon-sm"
                     onMoved={(folderName) => {
@@ -305,16 +341,18 @@ export function ThreadList({
                     <ListFilter />
                   </Button>
                 </Tooltip>
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    render={<IconButton icon={EllipsisVertical} label="More" size="icon-sm" />}
-                  />
-                  <DropdownMenuContent>
-                    <DropdownMenuItem disabled={readAll.isPending} onClick={markAllRead}>
-                      <MailOpen /> Mark all in {meta.label} as read
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                {!readOnlyIds.has(mailboxId) && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={<IconButton icon={EllipsisVertical} label="More" size="icon-sm" />}
+                    />
+                    <DropdownMenuContent>
+                      <DropdownMenuItem disabled={readAll.isPending} onClick={markAllRead}>
+                        <MailOpen /> Mark all in {meta.label} as read
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
               </>
             }
           />
@@ -375,6 +413,7 @@ export function ThreadList({
                     active={t.id === selectedThreadId}
                     selected={selected.has(t.id)}
                     selecting={selecting}
+                    readOnly={readOnlyIds.has(t.mailboxId)}
                     onToggleSelect={() => toggle(t.id)}
                     onRequestSelect={() => setSelected(new Set([t.id]))}
                   />
@@ -413,6 +452,7 @@ function ThreadRowItem({
   active,
   selected,
   selecting,
+  readOnly,
   onToggleSelect,
   onRequestSelect,
   rowRef,
@@ -428,6 +468,7 @@ function ThreadRowItem({
   active: boolean;
   selected: boolean;
   selecting: boolean;
+  readOnly: boolean;
   onToggleSelect: () => void;
   onRequestSelect: () => void;
   rowRef: (el: HTMLLIElement | null) => void;
@@ -438,17 +479,21 @@ function ThreadRowItem({
   const unread = thread.unreadCount > 0;
   const { confirmDelete } = useConfirmHelpers();
   const [sheetOpen, setSheetOpen] = useState(false);
+  const roots = new Set([mailboxId, thread.mailboxId]);
 
   const patch = useThreadListMutation<{ trashed?: boolean; read?: boolean; spam?: boolean }>({
     mailboxId,
     threadId: thread.id,
     mutationFn: (body) =>
       unwrap(rpc.threads[":id"].$patch({ param: { id: thread.id }, json: body })),
+    alsoMailboxIds: () => [thread.mailboxId],
     optimistic: (body, qc) => {
-      if (body.trashed !== undefined || body.spam !== undefined)
-        removeThreadsFromLists(qc, mailboxId, [thread.id]);
-      else if (body.read !== undefined)
-        patchThreadsInLists(qc, mailboxId, [thread.id], { unreadCount: body.read ? 0 : 1 });
+      for (const root of roots) {
+        if (body.trashed !== undefined || body.spam !== undefined)
+          removeThreadsFromLists(qc, root, [thread.id]);
+        else if (body.read !== undefined)
+          patchThreadsInLists(qc, root, [thread.id], { unreadCount: body.read ? 0 : 1 });
+      }
     },
   });
 
@@ -456,126 +501,134 @@ function ThreadRowItem({
     mailboxId,
     threadId: thread.id,
     mutationFn: () => unwrap(rpc.threads[":id"].$delete({ param: { id: thread.id } })),
-    optimistic: (_v, qc) => removeThreadsFromLists(qc, mailboxId, [thread.id]),
+    alsoMailboxIds: () => [thread.mailboxId],
+    optimistic: (_v, qc) => {
+      for (const root of roots) removeThreadsFromLists(qc, root, [thread.id]);
+    },
   });
 
   async function remove() {
     if (await confirmDelete("this conversation")) del.mutate();
   }
 
-  // Swipe-to-trash is reversible, so confirm-free: offer an Undo toast instead.
+  // Swipe-to-trash is reversible, so confirm-free: offer an Undo toast instead,
+  // once the server agrees. Awaited, not an onSuccess: the optimistic removal
+  // unmounts this row, which drops per-call callbacks.
   function trashWithUndo() {
-    patch.mutate({ trashed: true });
-    toast.success("Moved to Trash", {
-      action: { label: "Undo", onClick: () => patch.mutate({ trashed: false }) },
-    });
+    patch
+      .mutateAsync({ trashed: true })
+      .then(() =>
+        toast.success("Moved to Trash", {
+          action: { label: "Undo", onClick: () => patch.mutate({ trashed: false }) },
+        }),
+      )
+      .catch(() => {});
   }
 
   // Touch gestures (mailbox lists only). Suspended while multi-selecting so a
   // swipe can't fight the selection bar.
-  const swipe: RowSwipe | undefined = selecting
-    ? undefined
-    : {
-        onLongPress: () => setSheetOpen(true),
-        right:
-          view === "trash"
-            ? thread.trashed
-              ? {
-                  icon: ArchiveRestore,
-                  label: "Restore",
-                  className: "bg-emerald-600",
-                  onCommit: () => patch.mutate({ trashed: false }),
-                }
-              : undefined
-            : {
-                icon: unread ? MailOpen : Mail,
-                label: unread ? "Mark read" : "Mark unread",
-                className: "bg-sky-600",
-                onCommit: () => patch.mutate({ read: unread }),
-              },
-        left:
-          view === "trash"
-            ? thread.trashed
-              ? { icon: Trash2, label: "Delete", className: "bg-destructive", onCommit: remove }
-              : undefined
-            : {
-                icon: Trash2,
-                label: "Trash",
-                className: "bg-destructive",
-                onCommit: trashWithUndo,
-              },
-      };
+  const swipe: RowSwipe | undefined =
+    selecting || readOnly
+      ? undefined
+      : {
+          onLongPress: () => setSheetOpen(true),
+          right:
+            view === "trash"
+              ? thread.trashed
+                ? {
+                    icon: ArchiveRestore,
+                    label: "Restore",
+                    className: "bg-emerald-600",
+                    onCommit: () => patch.mutate({ trashed: false }),
+                  }
+                : undefined
+              : {
+                  icon: unread ? MailOpen : Mail,
+                  label: unread ? "Mark read" : "Mark unread",
+                  className: "bg-sky-600",
+                  onCommit: () => patch.mutate({ read: unread }),
+                },
+          left:
+            view === "trash"
+              ? thread.trashed
+                ? { icon: Trash2, label: "Delete", className: "bg-destructive", onCommit: remove }
+                : undefined
+              : {
+                  icon: Trash2,
+                  label: "Trash",
+                  className: "bg-destructive",
+                  onCommit: trashWithUndo,
+                },
+        };
 
   // Right-click actions mirror the hover cluster + long-press sheet.
-  const menuActions: RowAction[] = [
-    {
+  const menuActions: RowAction[] = [];
+  if (!readOnly) {
+    menuActions.push({
       icon: unread ? MailOpen : Mail,
       label: unread ? "Mark as read" : "Mark as unread",
       onClick: () => patch.mutate({ read: unread }),
-    },
-  ];
-  if (view === "trash") {
-    if (thread.trashed) {
+    });
+    if (view === "trash") {
+      if (thread.trashed) {
+        menuActions.push({
+          icon: ArchiveRestore,
+          label: "Restore",
+          onClick: () => patch.mutate({ trashed: false }),
+        });
+        menuActions.push({
+          icon: Trash2,
+          label: "Delete permanently",
+          variant: "destructive",
+          separatorBefore: true,
+          onClick: remove,
+        });
+      }
+    } else {
       menuActions.push({
-        icon: ArchiveRestore,
-        label: "Restore",
-        onClick: () => patch.mutate({ trashed: false }),
+        icon: ShieldAlert,
+        label: view === "spam" ? "Not spam" : "Mark as spam",
+        onClick: () => patch.mutate({ spam: view !== "spam" }),
       });
       menuActions.push({
         icon: Trash2,
-        label: "Delete permanently",
+        label: "Trash",
         variant: "destructive",
         separatorBefore: true,
-        onClick: remove,
+        onClick: trashWithUndo,
       });
     }
-  } else {
-    menuActions.push({
-      icon: ShieldAlert,
-      label: view === "spam" ? "Not spam" : "Mark as spam",
-      onClick: () => patch.mutate({ spam: view !== "spam" }),
-    });
-    if (view !== "spam") {
-      menuActions.push({
-        icon: Flag,
-        label: "Report",
-        onClick: () => patch.mutate({ spam: true }),
-      });
-    }
-    menuActions.push({
-      icon: Trash2,
-      label: "Trash",
-      variant: "destructive",
-      separatorBefore: true,
-      onClick: trashWithUndo,
-    });
   }
 
   return (
     <>
-      <ThreadActionSheet
-        open={sheetOpen}
-        onOpenChange={setSheetOpen}
-        thread={thread}
-        view={view}
-        onToggleRead={() => patch.mutate({ read: unread })}
-        onTrash={trashWithUndo}
-        onRestore={() => patch.mutate({ trashed: false })}
-        onDelete={remove}
-        onSpam={(spam) => patch.mutate({ spam })}
-        onSelect={onRequestSelect}
-      />
+      {!readOnly && (
+        <ThreadActionSheet
+          open={sheetOpen}
+          onOpenChange={setSheetOpen}
+          thread={thread}
+          view={view}
+          onToggleRead={() => patch.mutate({ read: unread })}
+          onTrash={trashWithUndo}
+          onRestore={() => patch.mutate({ trashed: false })}
+          onDelete={remove}
+          onSpam={(spam) => patch.mutate({ spam })}
+          onSelect={onRequestSelect}
+        />
+      )}
       <RowContextMenu
         leading={
           view === "trash" ? undefined : (
             <>
-              <LabelsSubmenu
-                mailboxId={mailboxId}
-                threadId={thread.id}
-                applied={new Set((labels ?? []).map((l) => l.id))}
-              />
-              <FolderSubmenu mailboxId={mailboxId} threadId={thread.id} />
-              <ReminderSubmenu mailboxId={mailboxId} threadId={thread.id} />
+              {!readOnly && (
+                <LabelsSubmenu
+                  mailboxId={thread.mailboxId}
+                  threadId={thread.id}
+                  applied={new Set((labels ?? []).map((l) => l.id))}
+                />
+              )}
+              <FolderSubmenu mailboxId={thread.mailboxId} threadId={thread.id} />
+              <ReminderSubmenu mailboxId={thread.mailboxId} threadId={thread.id} />
             </>
           )
         }
@@ -594,7 +647,7 @@ function ThreadRowItem({
           dataIndex={dataIndex}
           select={{ selecting, onToggle: onToggleSelect }}
           actions={
-            selecting ? undefined : (
+            selecting || readOnly ? undefined : (
               <>
                 <IconButton
                   icon={unread ? MailOpen : Mail}
@@ -636,7 +689,7 @@ function ThreadRowItem({
                     size="icon-sm"
                     className="h-6 w-6 hover:text-foreground"
                     disabled={patch.isPending}
-                    onClick={() => patch.mutate({ trashed: true })}
+                    onClick={trashWithUndo}
                   />
                 )}
               </>

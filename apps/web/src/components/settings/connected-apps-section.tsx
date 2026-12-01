@@ -13,7 +13,7 @@ import { formatDateTime } from "@/lib/time.ts";
 function hostOf(value: string | null): string | null {
   if (!value) return null;
   try {
-    return new URL(value).host;
+    return new URL(value).host || null;
   } catch {
     return null;
   }
@@ -36,9 +36,9 @@ export function ConnectedAppsSection() {
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
   });
 
-  async function onRevoke(clientId: string, name: string) {
+  async function onRevoke(clientId: string, host: string) {
     const ok = await confirmDelete(
-      `access for "${name}"`,
+      `access for ${host}`,
       "It loses access to your mail on its next request and has to ask again.",
     );
     if (ok) revoke.mutate(clientId);
@@ -67,27 +67,32 @@ export function ConnectedAppsSection() {
           <div className="text-[13px] text-muted-foreground">No apps connected.</div>
         ) : (
           <ul className="divide-y">
-            {apps.map((a) => (
-              <li key={a.clientId} className="flex items-center gap-3 py-2.5 text-[13px]">
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{a.name}</div>
-                  <div className="truncate text-[12px] text-muted-foreground">
-                    {hostOf(a.uri) ? `${hostOf(a.uri)} · ` : ""}
-                    approved {formatDateTime(new Date(a.grantedAt), fmt)}
+            {apps.map((a) => {
+              // The client_id host is the verified identity; the name is self-declared.
+              const host = hostOf(a.clientId) ?? a.clientId;
+              const name = a.name !== host && a.name !== a.clientId ? a.name : null;
+              return (
+                <li key={a.clientId} className="flex items-center gap-3 py-2.5 text-[13px]">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium">{host}</div>
+                    <div className="truncate text-[12px] text-muted-foreground">
+                      {name ? `calling itself “${name}” · ` : ""}
+                      approved {formatDateTime(new Date(a.grantedAt), fmt)}
+                    </div>
                   </div>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={`Revoke ${a.name}`}
-                  disabled={revoke.isPending}
-                  onClick={() => onRevoke(a.clientId, a.name)}
-                  className="hover:bg-destructive/10 hover:text-destructive"
-                >
-                  <Trash2 />
-                </Button>
-              </li>
-            ))}
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Revoke ${host}`}
+                    disabled={revoke.isPending}
+                    onClick={() => onRevoke(a.clientId, host)}
+                    className="hover:bg-destructive/10 hover:text-destructive"
+                  >
+                    <Trash2 />
+                  </Button>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

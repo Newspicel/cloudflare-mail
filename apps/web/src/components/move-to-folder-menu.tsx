@@ -14,6 +14,8 @@ import { Tooltip } from "./ui/tooltip.tsx";
 interface Props {
   threadIds: string[];
   mailboxId: string;
+  /** The threads' own mailboxes when they span several (All Mail); defaults to `mailboxId`. */
+  mailboxIds?: string[];
   size?: "icon" | "icon-sm";
   tooltip?: string;
   // When viewing inside a folder, lets the user move the thread back out to the
@@ -25,6 +27,7 @@ interface Props {
 export function MoveToFolderMenu({
   threadIds,
   mailboxId,
+  mailboxIds,
   size = "icon",
   tooltip,
   currentFolderId,
@@ -47,6 +50,7 @@ export function MoveToFolderMenu({
         <MovePopover
           threadIds={threadIds}
           mailboxId={mailboxId}
+          mailboxIds={mailboxIds}
           currentFolderId={currentFolderId}
           onMoved={(n) => {
             setOpen(false);
@@ -58,7 +62,7 @@ export function MoveToFolderMenu({
   );
 }
 
-function MovePopover({ threadIds, mailboxId, currentFolderId, onMoved }: Props) {
+function MovePopover({ threadIds, mailboxId, mailboxIds, currentFolderId, onMoved }: Props) {
   const qc = useQueryClient();
   const { data: foldersData } = useQuery(foldersQuery);
   const folders = foldersData?.folders ?? [];
@@ -69,7 +73,10 @@ function MovePopover({ threadIds, mailboxId, currentFolderId, onMoved }: Props) 
   const [name, setName] = useState("");
 
   function move(folderId: string, folderName: string) {
-    file.mutate({ folderId, threadIds, mailboxId }, { onSuccess: () => onMoved?.(folderName) });
+    file.mutate(
+      { folderId, threadIds, mailboxIds: mailboxIds?.length ? mailboxIds : [mailboxId] },
+      { onSuccess: () => onMoved?.(folderName) },
+    );
   }
 
   function moveBack() {

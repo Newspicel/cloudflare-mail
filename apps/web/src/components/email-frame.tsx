@@ -14,11 +14,15 @@ import { Skeleton } from "./ui/skeleton.tsx";
 // `allow-scripts` to a same-origin srcDoc frame would be XSS.
 export const SANDBOX = "allow-same-origin allow-popups allow-popups-to-escape-sandbox";
 
+// The print copy (message-menu.tsx) is the same document with one more grant:
+// `print()` called from the parent is ignored in a sandbox without modals.
+export const PRINT_SANDBOX = "allow-same-origin allow-modals";
+
 // Blocks scripts and every remote fetch except same-origin proxied images and
 // inline `data:` images; styles are inline-only (no remote stylesheets/fonts).
 // `frame-ancestors`/`sandbox` are ignored in a meta CSP — the iframe element's
 // `sandbox` attribute handles framing/script policy instead.
-const CSP =
+export const CSP =
   "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; " +
   "font-src 'self' data:; script-src 'none'; base-uri 'none'; form-action 'none'";
 
@@ -38,14 +42,47 @@ function frameColors() {
 
 type Colors = ReturnType<typeof frameColors>;
 
-function buildDoc(bodyHtml: string, c: Colors): string {
+// An in-page `#fragment` link (a newsletter's table of contents). The frame is
+// sized to its content and never scrolls, so bring the target into view in the
+// pane around it. A srcdoc document resolves "#x" against the app's URL, so
+// letting the click through would load the app into the frame.
+export function handleFragmentClick(e: MouseEvent): void {
+  if (e.defaultPrevented || e.button !== 0) return;
+  const a = (e.target as Element | null)?.closest?.("a[href]");
+  const href = a?.getAttribute("href");
+  if (!a || !href?.startsWith("#")) return;
+  e.preventDefault();
+  const d = a.ownerDocument;
+  let id = href.slice(1);
+  try {
+    id = decodeURIComponent(id);
+  } catch {}
+  const el = id ? (d.getElementById(id) ?? d.getElementsByName(id)[0]) : null;
+  if (el) el.scrollIntoView({ block: "start", behavior: "smooth" });
+  else if (!id || id.toLowerCase() === "top")
+    d.body.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+// Tells a built document apart from the initial about:blank and from the one
+// it replaces, which stays in the frame while the new srcdoc navigates in.
+function fingerprint(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(36);
+}
+
+function buildDoc(bodyHtml: string, c: Colors): { doc: string; gen: string } {
   const scheme = c.dark ? "dark" : "light";
-  return (
+  const gen = fingerprint(`${scheme}${c.fg}${c.bg}${c.link}${bodyHtml}`);
+  const doc =
     `<!doctype html><html><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="${CSP}">` +
     `<style>` +
     `html{color-scheme:${scheme};-webkit-text-size-adjust:100%;text-size-adjust:100%}` +
     `html,body{margin:0}` +
+    // The frame takes the content's height, so the page must not take the
+    // frame's: beats the mail's own `html,body{height:100%}`.
+    `:root,:root>body{height:auto!important;min-height:0!important}` +
     `body{padding:12px 16px;font:13px/1.5 "Inter var",ui-sans-serif,system-ui,-apple-system,` +
     `"Segoe UI",Roboto,sans-serif;color:${c.fg};background:${c.bg};` +
     `overflow-wrap:anywhere;word-break:break-word}` +
@@ -56,8 +93,8 @@ function buildDoc(bodyHtml: string, c: Colors): string {
     `img{height:auto}` +
     `a{color:${c.link}}pre{white-space:pre-wrap}table{border-collapse:collapse}` +
     `blockquote{margin:0;padding-left:12px;border-left:2px solid currentColor;opacity:.7}` +
-    `</style></head><body data-scheme="${scheme}">${bodyHtml}</body></html>`
-  );
+    `</style></head><body data-gen="${gen}">${bodyHtml}</body></html>`;
+  return { doc, gen };
 }
 
 // Renders sanitized email HTML in an isolated iframe and auto-sizes it to the
@@ -79,7 +116,7 @@ export function EmailFrame({ html, className }: { html: string; className?: stri
     return () => obs.disconnect();
   }, []);
 
-  const doc = buildDoc(html, colors);
+  const { doc, gen } = buildDoc(html, colors);
 
   // `allow-same-origin` + no scripts lets us read the child document to size it.
   // Wires a body document up once (mailto interception, contrast fix) and
@@ -97,6 +134,7 @@ export function EmailFrame({ html, className }: { html: string; className?: stri
         // The listener rides on the frame's own document — replaced on every
         // load, so it can't stack up — and beats the sanitizer's target="_blank".
         d.addEventListener("click", handleMailtoClick);
+        d.addEventListener("click", handleFragmentClick);
         // Mail styles its text for the sender's default (white) page and rarely
         // paints its own background, so on the dark theme `#333` copy would sit
         // on our dark card. Re-tint any text that can't be read against what's
@@ -105,17 +143,35 @@ export function EmailFrame({ html, className }: { html: string; className?: stri
         const canvasBg = parseCssColor(colors.bg);
         if (canvasBg) adaptTextContrast(d, canvasBg);
       }
-      // Grow the frame to the full content so the card lengthens instead of the
+      // Size the frame to the full content so the card lengthens instead of the
       // body scrolling inside it. `documentElement.scrollHeight` can under-report
       // by a few px (margin collapse), leaving a sliver scrollbar — take the max
       // with the body and observe both so late reflow (image loads) stays exact.
+      // Measure with the frame collapsed: the root's scroll height never drops
+      // below the viewport (the frame would never shrink), and `vh` content
+      // resolves against the frame (it would grow with every resize, forever).
+      // The wrapper holds its height meanwhile, so the pane's layout and scroll
+      // position don't move.
       // Width is measured too: content the stylesheet can't shrink below the pane
       // (hard inline widths) gets scaled down to fit instead of side-scrolling.
-      const update = () =>
-        setSize({
-          height: Math.max(root.scrollHeight, body.scrollHeight),
-          contentWidth: Math.max(root.scrollWidth, body.scrollWidth),
-        });
+      const update = () => {
+        const frame = ref.current;
+        const wrap = wrapRef.current;
+        if (!frame || !wrap) return;
+        const pinned = wrap.style.height;
+        const shown = frame.style.height;
+        wrap.style.height = `${wrap.offsetHeight}px`;
+        frame.style.height = "0";
+        const height = Math.max(root.scrollHeight, body.scrollHeight);
+        const contentWidth = Math.max(root.scrollWidth, body.scrollWidth);
+        frame.style.height = shown;
+        wrap.style.height = pinned;
+        setSize((prev) =>
+          prev.height === height && prev.contentWidth === contentWidth
+            ? prev
+            : { height, contentWidth },
+        );
+      };
       update();
       const ro = new ResizeObserver(update);
       ro.observe(root);
@@ -130,17 +186,16 @@ export function EmailFrame({ html, className }: { html: string; className?: stri
   // hanging tracking pixel (the proxy times those out, but only after seconds)
   // would hold the whole message behind the skeleton. There is no parent-side
   // event for "child document created", so poll a frame at a time until the
-  // body carries our marker — `data-scheme` also tells the current document
-  // apart from the initial about:blank and from a stale one still showing
-  // while a re-themed srcdoc navigates in — then attach at DOMContentLoaded.
+  // body carries this build's `data-gen`, then attach at DOMContentLoaded.
+  // Runs again for every new document (re-theme, quote toggle).
   // Text shows at once; the ResizeObserver grows the frame as images land.
   useEffect(() => {
+    roRef.current?.disconnect();
     let raf = 0;
     let active = true;
-    const scheme = colors.dark ? "dark" : "light";
     const tick = () => {
       const d = ref.current?.contentDocument;
-      if (d?.body?.dataset.scheme === scheme) {
+      if (d?.body?.dataset.gen === gen) {
         if (d.readyState === "loading") {
           d.addEventListener("DOMContentLoaded", () => active && observe(d), { once: true });
         } else observe(d);
@@ -153,7 +208,7 @@ export function EmailFrame({ html, className }: { html: string; className?: stri
       active = false;
       cancelAnimationFrame(raf);
     };
-  }, [colors.dark, observe]);
+  }, [gen, observe]);
 
   // Fallback for anything the early path missed (rAF is paused in a hidden
   // tab); a no-op re-measure otherwise.

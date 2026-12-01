@@ -14,6 +14,7 @@ import {
   Select,
 } from "@/components/admin/shared.tsx";
 import { MailboxSettingsForm } from "@/components/mailbox-settings-form.tsx";
+import { optimisticOn } from "@/components/settings-ui.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Checkbox } from "@/components/ui/checkbox.tsx";
 import { useConfirmHelpers } from "@/components/ui/confirm.tsx";
@@ -69,8 +70,7 @@ function OwnMailboxes() {
   const { data: mailboxesData } = useQuery(mailboxesQuery);
   const { data: grantsData } = useQuery({
     queryKey: ["user-grants", meData?.user?.id],
-    queryFn: () =>
-      unwrap(rpc.users[":id"]["domain-grants"].$get({ param: { id: meData?.user?.id ?? "" } })),
+    queryFn: () => unwrap(rpc.me["domain-grants"].$get()),
     enabled: Boolean(meData?.user?.id),
   });
 
@@ -78,11 +78,11 @@ function OwnMailboxes() {
     (grantsData?.grants ?? []).map((g) => [g.domainId, g.allowedKinds]),
   );
   const eligibleDomains = (domainsData?.domains ?? []).filter(
-    (d) => (d.allowedKinds & (grantByDomain.get(d.id) ?? 0)) !== 0,
+    (d) => (d.allowedKinds & (grantByDomain.get(d.id) ?? 0) & CREATABLE_MASK) !== 0,
   );
 
   return (
-    <Section title="Mailboxes" description="Mailboxes you own or have been granted access to.">
+    <Section title="Mailboxes">
       <ul className="divide-y rounded-md border">
         {(mailboxesData?.mailboxes ?? []).map((m) => (
           <MailboxRow key={m.id} mailbox={m} />
@@ -175,7 +175,9 @@ function AdminMailboxes({ meId }: { meId: string }) {
       return a.address.localeCompare(b.address);
     });
 
-  const eligibleDomains = (domainsData?.domains ?? []).filter((d) => d.allowedKinds !== 0);
+  const eligibleDomains = (domainsData?.domains ?? []).filter(
+    (d) => (d.allowedKinds & CREATABLE_MASK) !== 0,
+  );
 
   return (
     <Section
@@ -277,6 +279,10 @@ function AdminMailboxes({ meId }: { meId: string }) {
   );
 }
 
+// Temp mailboxes have their own flow (/api/temp); both create routes refuse them.
+const CREATABLE_KINDS = KIND_CHECKBOXES.filter((k) => k.type !== "temp");
+const CREATABLE_MASK = CREATABLE_KINDS.reduce((mask, k) => mask | k.bit, 0);
+
 // Shared mailbox-creation row (local-part @ domain · type), used by non-admins.
 function CreateMailboxForm({
   eligibleDomains,
@@ -293,7 +299,7 @@ function CreateMailboxForm({
 
   const dom = eligibleDomains.find((d) => d.id === domain);
   const kinds = dom ? allowedKindsFor(dom) : 0;
-  const typeOptions = KIND_CHECKBOXES.filter((k) => (kinds & k.bit) === k.bit);
+  const typeOptions = CREATABLE_KINDS.filter((k) => (kinds & k.bit) === k.bit);
 
   // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- invalidation runs in onCreated
   const create = useMutation({
@@ -321,7 +327,7 @@ function CreateMailboxForm({
         onValueChange={(v) => {
           setDomain(v);
           const d = eligibleDomains.find((x) => x.id === v);
-          const first = d && KIND_CHECKBOXES.find((k) => (allowedKindsFor(d) & k.bit) === k.bit);
+          const first = d && CREATABLE_KINDS.find((k) => (allowedKindsFor(d) & k.bit) === k.bit);
           if (first) setType(first.type);
         }}
         className="min-w-[160px] flex-1"
@@ -383,7 +389,7 @@ function AdminCreateForm({
   const effLocal = rCatchAll ? "*" : rLocal;
 
   const dom = eligibleDomains.find((d) => d.id === domain);
-  const typeOptions = KIND_CHECKBOXES.filter((k) => dom && (dom.allowedKinds & k.bit) === k.bit);
+  const typeOptions = CREATABLE_KINDS.filter((k) => dom && (dom.allowedKinds & k.bit) === k.bit);
   const redirectTargets = mailboxes.filter((m) => m.type !== "temp" && m.type !== "service");
 
   // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- invalidation runs in onCreated
@@ -440,7 +446,7 @@ function AdminCreateForm({
             onValueChange={(v) => {
               setDomain(v);
               const d = eligibleDomains.find((x) => x.id === v);
-              const first = d && KIND_CHECKBOXES.find((k) => (d.allowedKinds & k.bit) === k.bit);
+              const first = d && CREATABLE_KINDS.find((k) => (d.allowedKinds & k.bit) === k.bit);
               if (first) setType(first.type);
             }}
             className="min-w-[160px] flex-1"
@@ -1006,7 +1012,7 @@ function MembersPanel({ mailboxId }: { mailboxId: string }) {
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
   });
 
-  // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- invalidation runs in local invalidate
+  // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- invalidation runs in optimisticOn
   const updatePerms = useMutation({
     mutationFn: ({ userId, perms }: { userId: string; perms: number }) =>
       unwrap(
@@ -1021,8 +1027,14 @@ function MembersPanel({ mailboxId }: { mailboxId: string }) {
           },
         }),
       ),
-    onSuccess: invalidate,
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
+    ...optimisticOn(
+      qc,
+      ["mailbox-members", mailboxId],
+      (old: { members: Member[] }, { userId, perms }: { userId: string; perms: number }) => ({
+        ...old,
+        members: old.members.map((m) => (m.userId === userId ? { ...m, perms } : m)),
+      }),
+    ),
   });
 
   // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- invalidation runs in local invalidate

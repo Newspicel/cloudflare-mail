@@ -1,4 +1,5 @@
 import { Flag, hasFlag } from "@cfmail/shared/flags";
+import { ALL_PERMS, has, Perm } from "@cfmail/shared/permissions";
 import type { AttachmentDto } from "@cfmail/shared/responses";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -29,7 +30,7 @@ import { cn } from "@/lib/cn.ts";
 import { linkifyText } from "@/lib/linkify.tsx";
 import { useDateTimeFmt } from "@/lib/prefs.ts";
 import type { MessageRow } from "@/lib/queries.ts";
-import { messageBodyQuery } from "@/lib/queries.ts";
+import { mailboxesQuery, messageBodyQuery } from "@/lib/queries.ts";
 import { sanitizeEmailHtml } from "@/lib/sanitize-email.ts";
 import { splitQuotedHtml, splitQuotedText, stripQuotedSnippet } from "@/lib/split-quote.ts";
 import { formatDateTime } from "@/lib/time.ts";
@@ -99,21 +100,28 @@ function formatBytes(bytes: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
-// Real (non-inline) attachments, shown below the body. Images and PDFs open in
-// the in-app viewer; anything else is download-only. Inline `cid:` parts are
-// embedded in the HTML and rewritten by the body endpoint, so they're filtered
-// out here to avoid duplicating them.
+// Attachments, shown below the body. Images and PDFs open in the in-app viewer;
+// anything else is download-only. An inline `cid:` part the HTML embeds (the
+// body endpoint rewrites the reference to its raw URL) is left out to avoid
+// showing it twice; one the HTML never references still gets a chip.
 function MessageAttachments({
   messageId,
   attachments,
-  hasHtml,
+  html,
 }: {
   messageId: string;
   attachments: AttachmentDto[];
-  hasHtml: boolean;
+  html: string | null;
 }) {
   const [preview, setPreview] = useState<string | null>(null);
-  const visible = attachments.filter((a) => !(hasHtml && a.inline && a.contentId));
+  const visible = attachments.filter(
+    (a) =>
+      !(
+        a.inline &&
+        a.contentId &&
+        html?.includes(`/messages/${messageId}/attachments/${a.id}/raw`)
+      ),
+  );
   if (visible.length === 0) return null;
   const chip =
     "flex min-w-0 items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-muted";
@@ -174,6 +182,13 @@ function MessageAttachments({
       />
     </div>
   );
+}
+
+// The owner holds every bit; the list endpoint reports a member's own.
+function useMailboxPerms(mailboxId: string): number {
+  const { data } = useQuery(mailboxesQuery);
+  const mb = data?.mailboxes.find((m) => m.id === mailboxId);
+  return mb?.role === "owner" ? ALL_PERMS : (mb?.perms ?? 0);
 }
 
 export function messageTime(msg: MessageRow): Date {
@@ -301,6 +316,7 @@ export function MessageCard({
   // fetch the full parsed body lazily when the card mounts.
   const { data: bodyData, isPending: bodyPending } = useQuery(messageBodyQuery(msg.id));
   const fmt = useDateTimeFmt();
+  const perms = useMailboxPerms(msg.mailboxId);
   const [showQuote, setShowQuote] = useState(false);
   const bodyHtml = bodyData?.html ? sanitizeEmailHtml(bodyData.html) : null;
   const bodyText = bodyData?.text ?? msg.snippet;
@@ -387,20 +403,18 @@ export function MessageCard({
             >
               {formatDateTime(when, fmt)}
             </time>
-            {!readOnly && (
-              <Tooltip label={starred ? "Unstar" : "Star"}>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onToggleStar}
-                  className={cn(starred && "text-amber-500 hover:text-amber-500")}
-                  aria-label={starred ? "Unstar" : "Star"}
-                  aria-pressed={starred}
-                >
-                  <Star className={cn(starred && "fill-current")} />
-                </Button>
-              </Tooltip>
-            )}
+            <Tooltip label={starred ? "Unstar" : "Star"}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={onToggleStar}
+                className={cn(starred && "text-amber-500 hover:text-amber-500")}
+                aria-label={starred ? "Unstar" : "Star"}
+                aria-pressed={starred}
+              >
+                <Star className={cn(starred && "fill-current")} />
+              </Button>
+            </Tooltip>
             <MessageMenu
               msg={msg}
               body={bodyData}
@@ -428,8 +442,8 @@ export function MessageCard({
         otpCode={msg.otpCode}
         otpOrigin={msg.otpOrigin}
       />
-      <PgpBanner msg={msg} readOnly={readOnly} />
-      <UnsubscribeBanner msg={msg} readOnly={readOnly} />
+      <PgpBanner msg={msg} canTrust={!readOnly && has(perms, Perm.MANAGE)} />
+      <UnsubscribeBanner msg={msg} readOnly={readOnly || !has(perms, Perm.WRITE)} />
       {bodyData?.calendar && <CalendarBanner event={bodyData.calendar} />}
       {bodyPending ? (
         // Hold the space with a skeleton while the body loads. Rendering the
@@ -454,11 +468,7 @@ export function MessageCard({
         <QuoteToggle open={showQuote} onToggle={() => setShowQuote((v) => !v)} />
       )}
       {bodyData?.attachments && bodyData.attachments.length > 0 && (
-        <MessageAttachments
-          messageId={msg.id}
-          attachments={bodyData.attachments}
-          hasHtml={Boolean(bodyHtml)}
-        />
+        <MessageAttachments messageId={msg.id} attachments={bodyData.attachments} html={bodyHtml} />
       )}
     </article>
   );

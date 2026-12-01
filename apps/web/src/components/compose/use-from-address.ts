@@ -7,18 +7,31 @@ interface Options {
   replyTo: MessageRow | null;
   forward: MessageRow | null;
   sendable: MailboxSummary[];
+  // The mailboxes query has answered; until then `sendable` is just empty.
+  loaded: boolean;
 }
 
 // The composer's "From" identity: the sending mailbox plus an optional
 // plus-alias override, including any custom "+tag" aliases typed in compose.
-export function useFromAddress({ draft: d, replyTo: rep, forward: fwd, sendable }: Options) {
-  const [mailboxId, setMailboxId] = useState(
-    d?.mailboxId ?? rep?.mailboxId ?? fwd?.mailboxId ?? sendable[0]?.id ?? "",
-  );
+export function useFromAddress({
+  draft: d,
+  replyTo: rep,
+  forward: fwd,
+  sendable,
+  loaded,
+}: Options) {
+  const seeded = d?.mailboxId ?? rep?.mailboxId ?? fwd?.mailboxId ?? "";
+  const [picked, setMailboxId] = useState(seeded);
+  // Derived every render: the mailboxes may only load after the first one (a
+  // pop-out window), and a draft's or the replied message's mailbox is only
+  // used while we can send from it — a read-only share falls back to the first
+  // sendable mailbox instead of a blank From that the server refuses.
+  const canSend = (id: string) => sendable.some((m) => m.id === id);
+  const mailboxId = loaded ? ([picked, seeded].find(canSend) ?? sendable[0]?.id ?? "") : picked;
   // Sender override: a plus-alias of the chosen mailbox, or null for its own
   // address. On reply, default to the sub-address the mail was delivered to
   // (hi+tag@) so the answer goes out from the same alias.
-  const [fromAddress, setFromAddress] = useState<string | null>(() => {
+  const [pickedFrom, setFromAddress] = useState<string | null>(() => {
     if (d) return d.fromAddress ?? null;
     const dt = rep?.deliveredTo;
     const mbAddr = sendable.find((m) => m.id === rep?.mailboxId)?.address;
@@ -32,6 +45,11 @@ export function useFromAddress({ draft: d, replyTo: rep, forward: fwd, sendable 
     return null;
   });
   const baseAddr = (id: string) => sendable.find((m) => m.id === id)?.address ?? "";
+  // A plus-alias only applies to the mailbox it belongs to.
+  const fromAddress =
+    pickedFrom && (!loaded || plusBase(pickedFrom) === baseAddr(mailboxId).toLowerCase())
+      ? pickedFrom
+      : null;
   // Custom plus-aliases the user typed in compose, so they stay selectable.
   const [customAliases, setCustomAliases] = useState<{ address: string; mailboxId: string }[]>(
     () => {

@@ -32,6 +32,8 @@ export interface SwipeHandlers {
   onPointerMove: (e: ReactPointerEvent) => void;
   onPointerUp: (e: ReactPointerEvent) => void;
   onPointerCancel: (e: ReactPointerEvent) => void;
+  /** Swallows the native link callout/menu a touch long-press would open beside ours. */
+  onContextMenu: (e: { preventDefault: () => void }) => void;
   /** Capture-phase click suppressor: swallows the tap that follows a gesture. */
   onClickCapture: (e: { preventDefault: () => void; stopPropagation: () => void }) => void;
 }
@@ -45,6 +47,7 @@ export function useSwipeRow(config: SwipeConfig): { state: SwipeState; handlers:
   const armedRef = useRef(false);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressClick = useRef(false);
+  const touchPress = useRef(false);
 
   const clearLong = () => {
     if (longTimer.current) {
@@ -62,7 +65,8 @@ export function useSwipeRow(config: SwipeConfig): { state: SwipeState; handlers:
   };
 
   const onPointerDown = (e: ReactPointerEvent) => {
-    if (config.disabled || e.pointerType !== "touch") return;
+    touchPress.current = e.pointerType === "touch";
+    if (config.disabled || !touchPress.current) return;
     start.current = { x: e.clientX, y: e.clientY };
     axis.current = "none";
     suppressClick.current = false;
@@ -114,6 +118,10 @@ export function useSwipeRow(config: SwipeConfig): { state: SwipeState; handlers:
     reset();
   };
 
+  const onContextMenu = (e: { preventDefault: () => void }) => {
+    if (touchPress.current && config.onLongPress && !config.disabled) e.preventDefault();
+  };
+
   const onClickCapture = (e: { preventDefault: () => void; stopPropagation: () => void }) => {
     if (suppressClick.current) {
       e.preventDefault();
@@ -129,6 +137,7 @@ export function useSwipeRow(config: SwipeConfig): { state: SwipeState; handlers:
       onPointerMove,
       onPointerUp: finish,
       onPointerCancel: finish,
+      onContextMenu,
       onClickCapture,
     },
   };

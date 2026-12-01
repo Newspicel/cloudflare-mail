@@ -1,3 +1,4 @@
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { Check, Copy } from "lucide-react";
 import type * as React from "react";
 import { useState } from "react";
@@ -179,4 +180,33 @@ export function CopyButton({ value, label }: { value: string; label: string }) {
       {copied ? "Copied" : label}
     </button>
   );
+}
+
+/** Mutation options for a control that sends a whole value derived from cached state (a
+ * bitmask, a tier set): the cache moves on mutate so the next click builds on it, requests
+ * on that key run one at a time so the last click is the one the server keeps, and the
+ * refetch waits until the last of them settles. */
+export function optimisticOn<T, V>(
+  qc: QueryClient,
+  queryKey: QueryKey,
+  apply: (old: T, vars: V) => T,
+) {
+  return {
+    mutationKey: queryKey,
+    scope: { id: JSON.stringify(queryKey) },
+    onMutate: async (vars: V) => {
+      await qc.cancelQueries({ queryKey });
+      const prev = qc.getQueryData<T>(queryKey);
+      if (prev !== undefined) qc.setQueryData<T>(queryKey, apply(prev, vars));
+      return { prev };
+    },
+    onError: (e: unknown, _vars: V, ctx: { prev: T | undefined } | undefined) => {
+      if (ctx?.prev !== undefined) qc.setQueryData<T>(queryKey, ctx.prev);
+      toast.error(e instanceof Error ? e.message : "Failed");
+    },
+    onSettled: () =>
+      qc.isMutating({ mutationKey: queryKey }) <= 1
+        ? qc.invalidateQueries({ queryKey })
+        : undefined,
+  };
 }

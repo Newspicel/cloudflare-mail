@@ -1,7 +1,9 @@
+import "@cfmail/shared/zod-jitless";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRouter, RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { RouteError, RouteNotFound } from "./components/route-error.tsx";
 import { ConfirmProvider } from "./components/ui/confirm.tsx";
 import { Toaster } from "./components/ui/toaster.tsx";
 import "./styles/globals.css";
@@ -20,6 +22,8 @@ const router = createRouter({
   routeTree,
   context: { queryClient },
   defaultPreload: "intent",
+  defaultErrorComponent: RouteError,
+  defaultNotFoundComponent: RouteNotFound,
 });
 
 declare module "@tanstack/react-router" {

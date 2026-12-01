@@ -53,7 +53,8 @@ export async function enablePush(): Promise<void> {
   const perm = await Notification.requestPermission();
   if (perm !== "granted") throw new Error("Notification permission was denied.");
 
-  let sub = await reg.pushManager.getSubscription();
+  const existing = await reg.pushManager.getSubscription();
+  let sub = existing;
   if (!sub) {
     const { publicKey } = await unwrap(rpc.push.key.$get());
     sub = await reg.pushManager.subscribe({
@@ -62,17 +63,26 @@ export async function enablePush(): Promise<void> {
     });
   }
   const json = sub.toJSON();
-  await unwrap(
-    rpc.push.subscribe.$post({
-      json: {
-        endpoint: sub.endpoint,
-        keys: { p256dh: json.keys?.p256dh ?? "", auth: json.keys?.auth ?? "" },
-      },
-    }),
-  );
+  try {
+    await unwrap(
+      rpc.push.subscribe.$post({
+        json: {
+          endpoint: sub.endpoint,
+          keys: { p256dh: json.keys?.p256dh ?? "", auth: json.keys?.auth ?? "" },
+        },
+      }),
+    );
+  } catch (err) {
+    // A browser subscription the server never recorded would read as "on" forever.
+    if (!existing) await sub.unsubscribe().catch(() => {});
+    throw err;
+  }
 }
 
+// Also run on sign-out (it needs the session), so the device stops showing the
+// previous user's mail and the next user doesn't inherit their subscription.
 export async function disablePush(): Promise<void> {
+  if (!pushSupported()) return;
   const reg = await navigator.serviceWorker.getRegistration();
   const sub = await reg?.pushManager.getSubscription();
   if (!sub) return;

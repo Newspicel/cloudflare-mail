@@ -19,6 +19,7 @@ import { useDateTimeFmt } from "@/lib/prefs.ts";
 import type { MessageRow } from "@/lib/queries.ts";
 import { sanitizeEmailHtml } from "@/lib/sanitize-email.ts";
 import { type DateTimeFmt, formatDateTime } from "@/lib/time.ts";
+import { CSP, PRINT_SANDBOX } from "./email-frame.tsx";
 import { Button } from "./ui/button.tsx";
 import {
   Dialog,
@@ -44,9 +45,10 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-// Renders the message body in a hidden same-origin iframe and prints it. Using
-// `srcdoc` + the load event lets proxied (same-origin) images settle before the
-// print dialog opens; the frame is torn down afterwards.
+// Renders the message body in a hidden iframe and prints it. Using `srcdoc` +
+// the load event lets proxied (same-origin) images settle before the print
+// dialog opens; the frame is torn down afterwards. It is the same untrusted
+// mail as the reader shows, so it gets the reader's sandbox and CSP.
 function printMessage(msg: MessageRow, body: MessageBodyDto | undefined, fmt: DateTimeFmt) {
   const html = body?.html ? sanitizeEmailHtml(body.html) : null;
   const content = html ?? `<pre>${escapeHtml(body?.text ?? msg.snippet ?? "")}</pre>`;
@@ -59,13 +61,15 @@ function printMessage(msg: MessageRow, body: MessageBodyDto | undefined, fmt: Da
       <div>Date: ${escapeHtml(when)}</div>
     </div>`;
   const doc =
-    `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(msg.subject || "Email")}</title>` +
+    `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${CSP}">` +
+    `<meta charset="utf-8"><title>${escapeHtml(msg.subject || "Email")}</title>` +
     `<style>body{font:13px/1.5 system-ui,sans-serif;color:#111;margin:24px}` +
     `img,table{max-width:100%}pre{white-space:pre-wrap;font:inherit}` +
     `a{color:#2563eb}</style></head><body>${head}${content}</body></html>`;
 
   const frame = document.createElement("iframe");
   frame.setAttribute("aria-hidden", "true");
+  frame.setAttribute("sandbox", PRINT_SANDBOX);
   frame.style.cssText =
     "position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden";
   frame.addEventListener(

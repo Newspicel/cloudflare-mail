@@ -5,15 +5,31 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { rpc, unwrap } from "@/lib/api.ts";
 import { invalidateThreadChange } from "@/lib/invalidate.ts";
-import { listSearch, type MessageRow, parseMailView, threadQuery } from "@/lib/queries.ts";
+import {
+  isReadOnly,
+  listSearch,
+  type MessageRow,
+  mailboxesQuery,
+  parseMailView,
+  threadQuery,
+} from "@/lib/queries.ts";
 import { useKeyboardShortcuts } from "@/lib/shortcuts.ts";
 import { useThreadFeed } from "@/lib/use-feeds.ts";
 import { openCompose } from "./compose-dock.tsx";
 import { ShortcutsDialog } from "./shortcuts-dialog.tsx";
 
+const latest = (msgs: MessageRow[]) => msgs.at(-1);
+// Only live inbound mail counts toward unread (same pick as MessageView's button).
+const latestInbound = (msgs: MessageRow[]) =>
+  msgs.findLast((m) => m.direction === "in" && !hasFlag(m.flags, Flag.TRASH));
+
 export function AppShortcuts() {
-  const params = useParams({ strict: false }) as { mailboxId?: string; threadId?: string };
-  const { mailboxId, threadId } = params;
+  const params = useParams({ strict: false }) as {
+    mailboxId?: string;
+    threadId?: string;
+    folderId?: string;
+  };
+  const { mailboxId, threadId, folderId } = params;
   const search = useSearch({ strict: false }) as { view?: unknown; unread?: unknown };
   const view = parseMailView(search.view);
   const unread = search.unread === true;
@@ -22,15 +38,26 @@ export function AppShortcuts() {
   const qc = useQueryClient();
   const [helpOpen, setHelpOpen] = useState(false);
 
-  const feed = useThreadFeed(mailboxId ?? "", view, true, unread);
+  // Drafts is its own list; the thread feed has no such view.
+  const feed = useThreadFeed(mailboxId ?? "", view, view !== "drafts", unread);
+
+  // Folder routes carry no mailboxId: the open thread knows its own.
+  const threadMailbox = (id: string) =>
+    mailboxId ?? qc.getQueryData(threadQuery(id).queryKey)?.thread.mailboxId;
+  // Not threadMailbox: on All the param is the sentinel, not the thread's mailbox.
+  const readOnly = (id: string) => {
+    const mb = qc.getQueryData(threadQuery(id).queryKey)?.thread.mailboxId ?? mailboxId;
+    return isReadOnly(qc.getQueryData(mailboxesQuery.queryKey)?.mailboxes.find((m) => m.id === mb));
+  };
 
   // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- onSuccess refreshes via invalidateThreadChange
   const setThreadState = useMutation({
     mutationFn: (input: { id: string; patch: { trashed?: boolean; spam?: boolean } }) =>
       unwrap(rpc.threads[":id"].$patch({ param: { id: input.id }, json: input.patch })),
-    onSuccess: () => {
-      if (mailboxId)
-        invalidateThreadChange(qc, { mailboxId, threadId, counts: true, folders: true });
+    onSuccess: (_data, { id }) => {
+      const mb = threadMailbox(id);
+      if (mb)
+        invalidateThreadChange(qc, { mailboxId: mb, threadId: id, counts: true, folders: true });
     },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
   });
@@ -52,11 +79,12 @@ export function AppShortcuts() {
         },
       },
     );
-    if (mailboxId) nav({ to: "/app/m/$mailboxId", params: { mailboxId }, search: listTo });
+    if (folderId) nav({ to: "/app/folder/$folderId", params: { folderId } });
+    else if (mailboxId) nav({ to: "/app/m/$mailboxId", params: { mailboxId }, search: listTo });
   };
 
   const navigateThread = (delta: number) => {
-    if (!mailboxId) return;
+    if (!mailboxId || view === "drafts") return;
     const threads = feed.items;
     if (threads.length === 0) return;
     const idx = threadId ? threads.findIndex((t) => t.id === threadId) : -1;
@@ -75,11 +103,15 @@ export function AppShortcuts() {
     });
   };
 
-  const withLastMessage = async (fn: (msg: MessageRow) => void) => {
+  const withMessage = async (
+    pick: (msgs: MessageRow[]) => MessageRow | undefined,
+    fn: (msg: MessageRow, threadId: string) => void,
+  ) => {
     if (!threadId) return;
-    const data = await qc.ensureQueryData(threadQuery(threadId));
-    const last = data?.messages?.at(-1);
-    if (last) fn(last);
+    const id = threadId;
+    const data = await qc.ensureQueryData(threadQuery(id));
+    const msg = pick(data?.messages ?? []);
+    if (msg) fn(msg, id);
   };
 
   useKeyboardShortcuts((e) => {
@@ -112,53 +144,62 @@ export function AppShortcuts() {
       return;
     }
     if (!threadId) return;
-    if (e.key === "r") {
+    const canWrite = !readOnly(threadId);
+    if (e.key === "r" && canWrite) {
       e.preventDefault();
-      void withLastMessage((last) => openCompose({ replyToMessage: last }));
+      void withMessage(latest, (last) => openCompose({ replyToMessage: last }));
       return;
     }
-    if (e.key === "f") {
+    if (e.key === "f" && canWrite) {
       e.preventDefault();
-      void withLastMessage((last) => openCompose({ forwardMessage: last }));
+      void withMessage(latest, (last) => openCompose({ forwardMessage: last }));
       return;
     }
     if (e.key === "s") {
       e.preventDefault();
-      void withLastMessage((last) =>
+      void withMessage(latest, (last, id) =>
         unwrap(
           rpc.messages[":id"].$patch({
             param: { id: last.id },
             json: { starred: !hasFlag(last.flags, Flag.STARRED) },
           }),
         ).then(() => {
-          if (mailboxId) invalidateThreadChange(qc, { mailboxId, threadId });
+          const mb = threadMailbox(id);
+          if (mb)
+            invalidateThreadChange(qc, { mailboxId: mb, threadId: id, folders: Boolean(folderId) });
         }),
       );
       return;
     }
     if (e.key === "u") {
       e.preventDefault();
-      void withLastMessage((last) =>
-        unwrap(rpc.messages[":id"].$patch({ param: { id: last.id }, json: { seen: false } })).then(
+      void withMessage(latestInbound, (msg, id) =>
+        unwrap(rpc.messages[":id"].$patch({ param: { id: msg.id }, json: { seen: false } })).then(
           () => {
-            if (mailboxId)
-              invalidateThreadChange(qc, { mailboxId, threadId, counts: true, folders: true });
+            const mb = threadMailbox(id);
+            if (mb)
+              invalidateThreadChange(qc, {
+                mailboxId: mb,
+                threadId: id,
+                counts: true,
+                folders: true,
+              });
           },
         ),
       );
       return;
     }
-    if (e.key === "!" && view !== "spam") {
+    if (e.key === "!" && view !== "spam" && canWrite) {
       e.preventDefault();
       moveThread({ spam: true }, "Marked as spam", { spam: false });
       return;
     }
-    if (e.key === "!" && view === "spam") {
+    if (e.key === "!" && view === "spam" && canWrite) {
       e.preventDefault();
       moveThread({ spam: false }, "Moved to Inbox", { spam: true });
       return;
     }
-    if (e.key === "#") {
+    if (e.key === "#" && canWrite) {
       e.preventDefault();
       moveThread({ trashed: true }, "Moved to Trash", { trashed: false });
       return;

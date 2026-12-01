@@ -12,6 +12,11 @@ interface Config<V, R> {
    * omit it for fire-and-reconcile mutations.
    */
   optimistic?: (vars: V, qc: QueryClient) => void;
+  /**
+   * Further mailbox roots `optimistic` writes to, cancelled and snapshotted
+   * with `mailboxId`'s: in All Mail a thread is also cached under its own mailbox.
+   */
+  alsoMailboxIds?: (vars: V) => string[];
   /** Extra thread id to invalidate on settle (the open detail view). */
   threadId?: string;
   /**
@@ -31,6 +36,7 @@ export function useThreadListMutation<V, R = unknown>({
   mailboxId,
   mutationFn,
   optimistic,
+  alsoMailboxIds,
   threadId,
   onApply,
   errorMessage = "Failed",
@@ -43,8 +49,9 @@ export function useThreadListMutation<V, R = unknown>({
         onApply?.(vars);
         return {};
       }
-      await qc.cancelQueries({ queryKey: keys.threadsRoot(mailboxId) });
-      const snapshot = snapshotMailboxThreads(qc, mailboxId);
+      const roots = [...new Set([mailboxId, ...(alsoMailboxIds?.(vars) ?? [])])];
+      await Promise.all(roots.map((id) => qc.cancelQueries({ queryKey: keys.threadsRoot(id) })));
+      const snapshot = roots.flatMap((id) => snapshotMailboxThreads(qc, id));
       optimistic(vars, qc);
       onApply?.(vars);
       return { snapshot };

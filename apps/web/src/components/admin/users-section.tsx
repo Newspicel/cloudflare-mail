@@ -3,11 +3,13 @@ import { useState } from "react";
 import { toast } from "sonner";
 import {
   type AdminUser,
+  type DomainGrantRow,
   KindCheckboxes,
   renderKinds,
   Section,
   Select,
 } from "@/components/admin/shared.tsx";
+import { optimisticOn } from "@/components/settings-ui.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { useConfirm, useConfirmHelpers } from "@/components/ui/confirm.tsx";
 import { Input } from "@/components/ui/input.tsx";
@@ -194,6 +196,8 @@ function UserRow({ user }: { user: AdminUserRow }) {
     mutationFn: () => unwrap(rpc.users[":id"].$delete({ param: { id: user.id } })),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admin-users"] });
+      qc.invalidateQueries({ queryKey: ["admin-mailboxes"] });
+      qc.invalidateQueries({ queryKey: ["mailboxes"] });
       toast.success("User removed");
     },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
@@ -236,7 +240,8 @@ function UserRow({ user }: { user: AdminUserRow }) {
               onClick={async () => {
                 const ok = await confirm({
                   title: `Delete ${user.email}?`,
-                  description: "This permanently removes the user account.",
+                  description:
+                    "This permanently removes the account and everything personal to it: sessions, app passwords, folders and mailbox memberships. Mailboxes they own must be transferred or deleted first.",
                   confirmLabel: "Delete",
                   destructive: true,
                 });
@@ -303,15 +308,21 @@ function DomainGrantsPanel({ userId }: { userId: string }) {
   });
 
   const setGrant = useMutation({
-    mutationFn: ({ domainId, allowedKinds }: { domainId: string; allowedKinds: number }) =>
+    mutationFn: ({ domainId, allowedKinds }: DomainGrantRow) =>
       unwrap(
         rpc.users[":id"]["domain-grants"][":domainId"].$put({
           param: { id: userId, domainId },
           json: { userId, allowedKinds },
         }),
       ),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["user-grants", userId] }),
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
+    ...optimisticOn(
+      qc,
+      ["user-grants", userId],
+      (old: { grants: DomainGrantRow[] }, row: DomainGrantRow) => ({
+        ...old,
+        grants: [...old.grants.filter((g) => g.domainId !== row.domainId), row],
+      }),
+    ),
   });
 
   const grantByDomain = new Map(
@@ -340,7 +351,11 @@ function DomainGrantsPanel({ userId }: { userId: string }) {
               <KindCheckboxes
                 value={kinds & d.allowedKinds}
                 onChange={(v) =>
-                  setGrant.mutate({ domainId: d.id, allowedKinds: v & d.allowedKinds })
+                  setGrant.mutate({
+                    domainId: d.id,
+                    domainName: d.name,
+                    allowedKinds: v & d.allowedKinds,
+                  })
                 }
               />
             </li>

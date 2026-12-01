@@ -118,10 +118,13 @@ export function ThreadRowView({
   // Anything that adds/removes a line and can land after the first measure:
   // label chips (async query) plus summary/category (can stream in over SSE).
   const heightKey = `${labels?.map((l) => l.id).join(",") ?? ""}|${category ?? ""}|${showSummary ? 1 : 0}|${compact ? 1 : 0}`;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure on height change
+  const measuredKey = useRef<string | null>(null);
   useLayoutEffect(() => {
+    const key = `${dataIndex}|${heightKey}`;
+    if (!node.current || dataIndex === undefined || measuredKey.current === key) return;
+    measuredKey.current = key;
     // eslint-disable-next-line react-doctor/no-prop-callback-in-effect -- virtualizer height remeasure must run post-layout when the row's line count changes
-    if (node.current && dataIndex !== undefined) remeasure?.(dataIndex, node.current);
+    remeasure?.(dataIndex, node.current);
   }, [heightKey, dataIndex, remeasure]);
 
   // Router intent-preload already warms the thread's message list on hover, but
@@ -286,6 +289,7 @@ export function ThreadRowView({
       <div
         className={cn(
           "relative z-10 flex min-w-0 flex-1 items-stretch",
+          swipe && "[-webkit-touch-callout:none] pointer-coarse:select-none",
           sw.dragging ? "" : "transition-transform duration-200",
           active
             ? "bg-accent text-accent-foreground"
@@ -309,6 +313,7 @@ export function ThreadRowView({
             search={listSearch(link.view, link.unread)}
             draggable={false}
             className={linkClassName}
+            onContextMenu={handlers.onContextMenu}
             {...hoverProps}
           >
             {body}
@@ -319,13 +324,15 @@ export function ThreadRowView({
             params={{ folderId: link.folderId, threadId: thread.id }}
             draggable={false}
             className={linkClassName}
+            onContextMenu={handlers.onContextMenu}
             {...hoverProps}
           >
             {body}
           </Link>
         )}
+        {/* Touch never hovers: an invisible cluster must not swallow taps meant for the row. */}
         {actions && (
-          <div className="absolute inset-y-0 right-2 flex items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+          <div className="pointer-events-none absolute inset-y-0 right-2 flex items-center opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
             <div className="flex items-center gap-0.5 rounded-md border bg-card p-0.5 text-muted-foreground shadow-sm">
               {actions}
             </div>

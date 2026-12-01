@@ -36,26 +36,101 @@ interface ImportItem {
   state?: ImportState;
 }
 
-// Round-trip bytes through latin1 so 8-bit MIME content survives the split
-// unchanged (UTF-8 decode/re-encode would corrupt non-ASCII attachment bytes).
-const latin1 = new TextDecoder("latin1");
-function encodeLatin1(s: string): Uint8Array {
-  const out = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+// mbox is handled as raw bytes throughout: no text decoding (which rewrites
+// 8-bit content) and no whole-archive string (which caps out around 512 MB).
+const FROM = [0x46, 0x72, 0x6f, 0x6d, 0x20];
+const NL = 0x0a;
+const CR = 0x0d;
+const GT = 0x3e;
+
+function isFromAt(b: Uint8Array, i: number): boolean {
+  for (let k = 0; k < FROM.length; k++) if (b[i + k] !== FROM[k]) return false;
+  return true;
+}
+
+function nextLine(b: Uint8Array, i: number): number {
+  const nl = b.indexOf(NL, i);
+  return nl === -1 ? -1 : nl + 1;
+}
+
+// Byte offsets of every line starting "From " (the mbox separator), read from a
+// stream so a multi-GB archive is scanned without ever being held in memory.
+export async function mboxSeparators(stream: ReadableStream<Uint8Array>): Promise<number[]> {
+  const out: number[] = [];
+  const reader = stream.getReader();
+  let base = 0;
+  let carry = new Uint8Array(0);
+  let atLineStart = true;
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop, react-doctor/async-await-in-loop -- a stream is read chunk by chunk
+    const { done, value } = await reader.read();
+    if (done) return out;
+    let buf = value;
+    if (carry.length) {
+      buf = new Uint8Array(carry.length + value.length);
+      buf.set(carry);
+      buf.set(value, carry.length);
+    }
+    carry = new Uint8Array(0);
+    for (let i = atLineStart ? 0 : nextLine(buf, 0); i !== -1; i = nextLine(buf, i)) {
+      if (buf.length - i < FROM.length) {
+        carry = buf.slice(i);
+        break;
+      }
+      if (isFromAt(buf, i)) out.push(base + i);
+    }
+    base += buf.length - carry.length;
+    atLineStart = carry.length > 0 || buf[buf.length - 1] === NL;
+  }
+}
+
+// One message from the bytes between two separators: drop the "From " line and
+// the line break that preceded the next separator, and undo mboxrd's "&gt;From "
+// escaping. Null for a content-free fragment.
+export function mboxMessage(seg: Uint8Array, last: boolean): Uint8Array | null {
+  let start = 0;
+  if (isFromAt(seg, 0)) {
+    const nl = nextLine(seg, 0);
+    start = nl === -1 ? seg.length : nl;
+  }
+  let end = seg.length;
+  if (!last && seg[end - 1] === NL) end -= seg[end - 2] === CR ? 2 : 1;
+  const body = seg.subarray(start, Math.max(start, end));
+  if (body.every((c) => c === 0x20 || (c >= 0x09 && c <= 0x0d))) return null;
+
+  const parts: Uint8Array[] = [];
+  let from = 0;
+  for (let i = 0; i !== -1 && i < body.length; i = nextLine(body, i)) {
+    let j = i;
+    while (body[j] === GT) j++;
+    if (j > i && isFromAt(body, j)) {
+      parts.push(body.subarray(from, i));
+      from = i + 1;
+    }
+  }
+  if (!parts.length) return body;
+  parts.push(body.subarray(from));
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
   return out;
 }
 
-// Split an mbox archive into individual messages. Messages are separated by a
-// line beginning "From " (the mbox separator); mboxrd escapes body lines that
-// would otherwise look like one as ">From ", which we unescape.
-function splitMbox(bytes: Uint8Array): Uint8Array[] {
-  const text = latin1.decode(bytes);
-  const out: Uint8Array[] = [];
-  for (let part of text.split(/\r?\n(?=From )/)) {
-    part = part.replace(/^From [^\n]*\r?\n/, "").replace(/^>(>*From )/gm, "$1");
-    if (part.trim()) out.push(encodeLatin1(part));
-  }
-  return out;
+// One lazy task per message; each reads only its own byte range when it runs.
+async function mboxTasks(blob: Blob): Promise<Task[]> {
+  if (!blob.size) return [];
+  const cuts = (await mboxSeparators(blob.stream())).filter((s) => s > 0);
+  const bounds = [0, ...cuts, blob.size];
+  return bounds.slice(0, -1).map((s, k) => async () => {
+    const raw = mboxMessage(
+      u8(await blob.slice(s, bounds[k + 1]).arrayBuffer()),
+      k === cuts.length,
+    );
+    return raw ? { raw } : null;
+  });
 }
 
 function basename(path: string): string {
@@ -185,16 +260,17 @@ async function uploadOne(
   }
 }
 
-// Lazily-evaluated unit of work: produces a single message to upload. Bodies are
-// resolved here (not up front) so a large folder selection reads at most
-// `concurrency` messages into memory at a time.
-type Task = () => Promise<ImportItem>;
+// Lazily-evaluated unit of work: produces a single message to upload (null for
+// a content-free mbox fragment). Bodies are resolved here (not up front) so a
+// large selection reads at most `concurrency` messages into memory at a time.
+type Task = () => Promise<ImportItem | null>;
 
 // Build the upload tasks from the selection. Sidecar metadata is indexed first
 // so each .eml can pick up its read/star/folder state by base name.
 async function plan(files: File[]): Promise<Task[]> {
   const stateByBase = new Map<string, ImportState>();
   const tasks: Task[] = [];
+  const mboxes: Blob[] = [];
 
   const registerMeta = (name: string, bytes: Uint8Array) => {
     const st = parseProtonState(bytes);
@@ -206,7 +282,7 @@ async function plan(files: File[]): Promise<Task[]> {
     const lower = name.toLowerCase();
     if (lower.endsWith(META_SUFFIX) || lower === "labels.json") return;
     if (lower.endsWith(".mbox")) {
-      for (const raw of splitMbox(bytes)) tasks.push(async () => ({ raw }));
+      mboxes.push(new Blob([toArrayBuffer(bytes)]));
     } else if (lower.endsWith(".eml")) {
       tasks.push(async () => ({ raw: bytes, state: stateByBase.get(name.slice(0, -4)) }));
     } else if (!lower.endsWith(".json")) {
@@ -237,16 +313,19 @@ async function plan(files: File[]): Promise<Task[]> {
   }
 
   // Loose files (a selected folder or individually-picked messages) are read
-  // lazily at upload time. .mbox must be split now, but those are one-off.
+  // lazily at upload time. An .mbox is scanned once for its separators here.
   for (const f of looseMessages) {
     const lower = f.name.toLowerCase();
     if (lower.endsWith(".mbox")) {
-      // eslint-disable-next-line no-await-in-loop, react-doctor/async-await-in-loop -- mbox archives are rare and read one at a time
-      for (const raw of splitMbox(u8(await f.arrayBuffer()))) tasks.push(async () => ({ raw }));
+      mboxes.push(f);
     } else {
       const state = lower.endsWith(".eml") ? stateByBase.get(f.name.slice(0, -4)) : undefined;
       tasks.push(async () => ({ raw: u8(await f.arrayBuffer()), state }));
     }
+  }
+  for (const m of mboxes) {
+    // eslint-disable-next-line no-await-in-loop, react-doctor/async-await-in-loop -- one archive scanned at a time
+    for (const t of await mboxTasks(m)) tasks.push(t);
   }
 
   return tasks;
@@ -291,10 +370,12 @@ export async function runImport(
       try {
         // eslint-disable-next-line no-await-in-loop, react-doctor/async-await-in-loop -- a worker drains items sequentially; parallelism is across workers
         const item = await tasks[i]!();
-        // eslint-disable-next-line no-await-in-loop -- same as above
-        const res = await uploadOne(mailboxId, item, () => {
-          progress.retried++;
-        });
+        const res = item
+          ? // eslint-disable-next-line no-await-in-loop -- same as above
+            await uploadOne(mailboxId, item, () => {
+              progress.retried++;
+            })
+          : { skipped: true };
         if (res.skipped) progress.skipped++;
         else if (res.duplicate) progress.duplicate++;
       } catch {

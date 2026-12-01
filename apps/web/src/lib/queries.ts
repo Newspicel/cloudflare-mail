@@ -15,8 +15,9 @@ import type {
   ThreadDto,
 } from "@cfmail/shared";
 import { Flag, hasFlag } from "@cfmail/shared/flags";
+import { has, Perm } from "@cfmail/shared/permissions";
 import { MAIL_VIEWS } from "@cfmail/shared/schemas";
-import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
+import { infiniteQueryOptions, type QueryClient, queryOptions } from "@tanstack/react-query";
 import { rpc, unwrap } from "./api.ts";
 import { keys } from "./query-keys.ts";
 
@@ -47,6 +48,16 @@ export const meQuery = queryOptions({
   staleTime: 60_000,
 });
 
+/**
+ * The session user for a route guard. A cached anonymous answer is re-asked:
+ * sign-in, 2FA, bootstrap and invite flows navigate in without a reload, so a
+ * `{user:null}` cached before them would otherwise bounce back to /login.
+ */
+export async function ensureMe(qc: QueryClient) {
+  const cached = qc.getQueryData(meQuery.queryKey);
+  return cached?.user ? cached : qc.fetchQuery({ ...meQuery, staleTime: 0 });
+}
+
 export const bootstrapQuery = queryOptions({
   queryKey: keys.bootstrap(),
   queryFn: () => unwrap(rpc.bootstrap.$get()),
@@ -57,6 +68,12 @@ export const mailboxesQuery = queryOptions({
   queryKey: keys.mailboxes(),
   queryFn: () => unwrap(rpc.mailboxes.$get()),
 });
+
+// A member without WRITE reads along: per-reader state (seen, star, reminders,
+// personal folders) stays theirs, but nothing that changes the shared mailbox.
+export function isReadOnly(mb: Pick<MailboxSummaryDto, "role" | "perms"> | undefined): boolean {
+  return mb?.role === "member" && !has(mb.perms, Perm.WRITE);
+}
 
 export const contactsQuery = queryOptions({
   queryKey: keys.contacts(),
@@ -92,8 +109,11 @@ export function parseMailListSearch(search: Record<string, unknown>): MailListSe
 }
 
 // The list a search hit opens beside its thread: where the message lives.
-export function searchHitView(hit: { flags: number; direction: "in" | "out" }): MailView {
-  if (hasFlag(hit.flags, Flag.TRASH)) return "trash";
+export function searchHitView(
+  hit: Pick<SearchResultDto, "flags" | "direction" | "trashed" | "spam">,
+): MailView {
+  if (hit.trashed || hasFlag(hit.flags, Flag.TRASH)) return "trash";
+  if (hit.spam) return "spam";
   return hit.direction === "out" ? "sent" : "inbox";
 }
 
@@ -217,7 +237,15 @@ export const searchQuery = (filters: SearchFilterInput) => {
   const qs = buildSearchParams(filters);
   return queryOptions({
     queryKey: keys.search(qs),
-    queryFn: () => unwrap(rpc.search.$get({ query: Object.fromEntries(new URLSearchParams(qs)) })),
+    queryFn: () =>
+      unwrap(
+        rpc.search.$get({
+          query: {
+            ...Object.fromEntries(new URLSearchParams(qs)),
+            tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          },
+        }),
+      ),
     enabled: hasSearchCriteria(filters),
     staleTime: 15_000,
   });

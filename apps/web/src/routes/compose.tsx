@@ -3,7 +3,7 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { ComposeForm, type ComposeState } from "@/components/compose-dock.tsx";
 import { parseMailto } from "@/lib/mailto.ts";
-import { draftQuery, meQuery } from "@/lib/queries.ts";
+import { draftQuery, ensureMe, mailboxesQuery } from "@/lib/queries.ts";
 
 interface ComposeSearch {
   // Rehydrate from a server-persisted draft (how the pop-out carries its state).
@@ -24,13 +24,16 @@ export const Route = createFileRoute("/compose")({
     to: typeof search.to === "string" ? search.to : undefined,
     mailto: typeof search.mailto === "string" ? search.mailto : undefined,
   }),
-  beforeLoad: async ({ context }) => {
-    const me = await context.queryClient.ensureQueryData(meQuery);
-    if (!me.user) throw redirect({ to: "/login" });
+  beforeLoad: async ({ context, location }) => {
+    const me = await ensureMe(context.queryClient);
+    if (!me.user) throw redirect({ to: "/login", search: { next: location.href } });
   },
   loaderDeps: ({ search }) => ({ draft: search.draft }),
   loader: ({ context, deps }) =>
-    deps.draft ? context.queryClient.ensureQueryData(draftQuery(deps.draft)) : null,
+    Promise.all([
+      context.queryClient.ensureQueryData(mailboxesQuery),
+      deps.draft ? context.queryClient.ensureQueryData(draftQuery(deps.draft)) : null,
+    ]),
   component: ComposeWindow,
 });
 

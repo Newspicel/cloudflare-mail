@@ -1,3 +1,4 @@
+import "@cfmail/shared/zod-jitless";
 import { createFileRoute, Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";

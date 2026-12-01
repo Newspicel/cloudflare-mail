@@ -1,22 +1,24 @@
 import DOMPurify from "dompurify";
+import { linkTokens } from "./linkify.tsx";
 
 // Every link in rendered mail opens in a new tab with the opener severed. The
 // body renders inside a sandboxed, scriptless iframe, so a link must target
 // `_blank` to spawn a tab instead of navigating the frame itself; `noopener`/
 // `noreferrer` also kills reverse-tabnabbing. Registered once on the shared
 // instance, so it covers the body, the quoted-message preview, and the
-// markdown preview alike.
+// markdown preview alike. In-page `#fragment` links (a newsletter's table of
+// contents) are the exception: EmailFrame scrolls to their target instead.
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.nodeName === "A") {
+    if (node.getAttribute("href")?.startsWith("#")) {
+      node.removeAttribute("target");
+      return;
+    }
     node.setAttribute("target", "_blank");
     node.setAttribute("rel", "noopener noreferrer");
   }
 });
 
-// Bare URLs/emails that an HTML body left as plain text (no `<a>`) — mirrors
-// linkify.tsx so HTML and plain-text bodies turn the same tokens into anchors.
-const URL_TOKEN = /(https?:\/\/[^\s<]+)|(\bwww\.[^\s<]+)|([^\s<@]+@[^\s<@]+\.[^\s<@]+)/gi;
-const TRAILING = /[.,;:!?)\]}>'"]+$/;
 // Don't rewrite text that's already a link or lives in non-prose elements.
 const SKIP_LINKIFY = new Set(["A", "STYLE", "SCRIPT", "TEXTAREA", "NOSCRIPT", "OPTION"]);
 
@@ -40,17 +42,12 @@ function linkifyFragment(root: DocumentFragment): void {
   }
   for (const text of targets) {
     const value = text.nodeValue ?? "";
+    const tokens = linkTokens(value);
+    if (tokens.length === 0) continue;
     const frag = document.createDocumentFragment();
     let last = 0;
-    let matched = false;
-    for (const m of value.matchAll(URL_TOKEN)) {
-      matched = true;
-      const raw = m[0];
-      const start = m.index;
+    for (const { start, end, link, href, trail } of tokens) {
       if (start > last) frag.append(value.slice(last, start));
-      const trail = TRAILING.exec(raw)?.[0] ?? "";
-      const link = trail ? raw.slice(0, -trail.length) : raw;
-      const href = m[3] ? `mailto:${link}` : m[2] ? `https://${link}` : link;
       const a = document.createElement("a");
       a.setAttribute("href", href);
       a.setAttribute("target", "_blank");
@@ -58,12 +55,29 @@ function linkifyFragment(root: DocumentFragment): void {
       a.textContent = link;
       frag.append(a);
       if (trail) frag.append(trail);
-      last = start + raw.length;
+      last = end;
     }
-    if (!matched) continue;
     if (last < value.length) frag.append(value.slice(last));
     text.replaceWith(frag);
   }
+}
+
+// Mail carries its layout CSS in `<style>` blocks, mostly in `<head>` (which
+// DOMPurify discards) and often wrapped in `<!-- -->` or holding a `<` that
+// DOMPurify reads as markup-in-text and drops. Clean every style where it sits,
+// so one inside a quoted original leaves with the quote: `</` becomes the CSS
+// escape `<\/` (nothing else can close the element) and a `<` before a word
+// gets a space, which keeps range media queries like `(width<600px)` valid.
+// Head styles then move to the top of the body. The frame's CSP still blocks
+// every remote load a rule could make.
+function cleanStyles(doc: Document): void {
+  for (const el of doc.querySelectorAll("style")) {
+    el.textContent = (el.textContent ?? "")
+      .replace(/<!--|-->/g, "")
+      .replace(/<\//g, "<\\/")
+      .replace(/<(?=[\w!])/g, "< ");
+  }
+  doc.body.prepend(...doc.head.querySelectorAll("style"));
 }
 
 // Sanitizes an email HTML body for rendering. The worker has already rewritten
@@ -75,8 +89,11 @@ function linkifyFragment(root: DocumentFragment): void {
 // its own (stylesheets, media, frames, form submission). Scripts and event
 // handlers are dropped by DOMPurify's defaults.
 export function sanitizeEmailHtml(html: string): string {
-  const frag = DOMPurify.sanitize(html, {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  cleanStyles(doc);
+  const frag = DOMPurify.sanitize(doc.body.innerHTML, {
     USE_PROFILES: { html: true },
+    FORCE_BODY: true,
     ADD_TAGS: ["style"],
     ADD_ATTR: ["background"],
     FORBID_TAGS: [

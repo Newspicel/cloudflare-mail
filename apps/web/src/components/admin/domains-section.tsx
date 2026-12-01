@@ -4,6 +4,7 @@ import { Check, X } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { type Domain, KindCheckboxes, Section } from "@/components/admin/shared.tsx";
+import { optimisticOn } from "@/components/settings-ui.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { useConfirm } from "@/components/ui/confirm.tsx";
 import { Input } from "@/components/ui/input.tsx";
@@ -35,11 +36,17 @@ export function DomainsSection() {
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
   });
 
-  const [fromAddr, setFromAddr] = useState("");
+  const [fromAddr, setFromAddr] = useState<string | null>(null);
+  const fromDraft = fromAddr?.trim() ?? "";
   const saveFrom = useMutation({
-    mutationFn: () =>
-      unwrap(rpc.domains.settings["auth-from"].$put({ json: { address: fromAddr } })),
-    onSuccess: () => {
+    mutationFn: (address: string) =>
+      unwrap(rpc.domains.settings["auth-from"].$put({ json: { address } })),
+    onSuccess: (_d, address) => {
+      qc.setQueryData<typeof settingsData>(
+        ["domains-settings"],
+        (o) => o && { ...o, authFromAddress: address.toLowerCase() },
+      );
+      setFromAddr(null);
       qc.invalidateQueries({ queryKey: ["domains-settings"] });
       toast.success("Saved");
     },
@@ -73,15 +80,15 @@ export function DomainsSection() {
       >
         <div className="flex gap-2">
           <Input
-            value={fromAddr || settingsData?.authFromAddress || ""}
+            value={fromAddr ?? settingsData?.authFromAddress ?? ""}
             onChange={(e) => setFromAddr(e.target.value)}
             placeholder="noreply@example.com"
             className="flex-1"
           />
           <Button
             variant="primary"
-            onClick={() => saveFrom.mutate()}
-            disabled={!fromAddr || saveFrom.isPending}
+            onClick={() => saveFrom.mutate(fromDraft)}
+            disabled={!fromDraft || saveFrom.isPending}
           >
             Save
           </Button>
@@ -180,13 +187,19 @@ function DomainRow({ domain: d }: { domain: Domain }) {
   const setKinds = useMutation({
     mutationFn: (allowedKinds: number) =>
       unwrap(rpc.domains[":id"].$patch({ param: { id: d.id }, json: { allowedKinds } })),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["domains"] }),
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
+    ...optimisticOn(qc, ["domains"], (old: { domains: Domain[] }, allowedKinds: number) => ({
+      ...old,
+      domains: old.domains.map((x) => (x.id === d.id ? { ...x, allowedKinds } : x)),
+    })),
   });
   const deleteDom = useMutation({
     mutationFn: () => unwrap(rpc.domains[":id"].$delete({ param: { id: d.id } })),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["domains"] });
+      qc.invalidateQueries({ queryKey: ["admin-users"] });
+      qc.invalidateQueries({ queryKey: ["admin-mailboxes"] });
+      qc.invalidateQueries({ queryKey: ["admin-redirects"] });
+      qc.invalidateQueries({ queryKey: ["mailboxes"] });
       toast.success("Domain removed");
     },
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
@@ -227,7 +240,8 @@ function DomainRow({ domain: d }: { domain: Domain }) {
             onClick={async () => {
               const ok = await confirm({
                 title: `Remove ${d.name}?`,
-                description: "The domain and its DNS records will be removed from this instance.",
+                description:
+                  "The domain, its redirects and per-user grants are removed from this instance. Mailboxes on it must be transferred or deleted first.",
                 confirmLabel: "Remove",
                 destructive: true,
               });

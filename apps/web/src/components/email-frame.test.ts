@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SANDBOX } from "./email-frame.tsx";
+import { PRINT_SANDBOX, SANDBOX } from "./email-frame.tsx";
 
 // Security guard: the email body iframe is same-origin (srcDoc +
 // allow-same-origin, so the parent can measure it and proxied images resolve).
@@ -23,6 +23,12 @@ describe("EmailFrame sandbox", () => {
     ]) {
       expect(tokens).not.toContain(dangerous);
     }
+  });
+
+  it("print copy adds only what print() needs, never scripts", () => {
+    expect(new Set(PRINT_SANDBOX.split(/\s+/))).toEqual(
+      new Set(["allow-same-origin", "allow-modals"]),
+    );
   });
 
   it("grants same-origin (needed for measuring) and popup escape only", () => {

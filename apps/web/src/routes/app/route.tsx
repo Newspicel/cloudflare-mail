@@ -2,13 +2,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Outlet, redirect, useNavigate } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { AppShell } from "@/components/app-shell.tsx";
-import { mailboxesQuery, meQuery } from "@/lib/queries.ts";
+import { ensureMe, mailboxesQuery } from "@/lib/queries.ts";
 import { connectStream } from "@/lib/sse.ts";
 
 export const Route = createFileRoute("/app")({
-  beforeLoad: async ({ context }) => {
-    const me = await context.queryClient.ensureQueryData(meQuery);
-    if (!me.user) throw redirect({ to: "/login" });
+  beforeLoad: async ({ context, location }) => {
+    const me = await ensureMe(context.queryClient);
+    if (!me.user) throw redirect({ to: "/login", search: { next: location.href } });
   },
   loader: ({ context }) => context.queryClient.ensureQueryData(mailboxesQuery),
   component: AppLayout,

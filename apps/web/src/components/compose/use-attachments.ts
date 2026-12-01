@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ApiError, rpc, unwrap } from "@/lib/api.ts";
 import { downscaleImage } from "@/lib/resize-image.ts";
@@ -10,6 +10,7 @@ import {
   isFileDrag,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS,
+  safeFilename,
   type UploadedAttachment,
 } from "./compose-utils.ts";
 
@@ -22,7 +23,8 @@ function onDragOver(e: React.DragEvent) {
 interface Options {
   initial: UploadedAttachment[];
   // Insert inline-image HTML into the message body (promoting a plain-text
-  // body to rich when needed).
+  // body to rich when needed). Called when an upload finishes, so the latest
+  // one is used, never the one from the render that started it.
   embedInlineHtml: (imgHtml: string) => void;
 }
 
@@ -32,6 +34,12 @@ interface Options {
 export function useAttachments({ initial, embedInlineHtml }: Options) {
   const [attachments, setAttachments] = useState<UploadedAttachment[]>(initial);
   const [uploading, setUploading] = useState(0);
+  // Images between "Add" and the start of their upload (downscale + strip).
+  const [preparing, setPreparing] = useState(0);
+  const embedRef = useRef(embedInlineHtml);
+  useLayoutEffect(() => {
+    embedRef.current = embedInlineHtml;
+  });
   // Files being dragged over the composer (overlay) and the pending batch of
   // dropped/picked images awaiting an attach-vs-inline + strip-metadata choice.
   const [dragActive, setDragActive] = useState(false);
@@ -57,6 +65,7 @@ export function useAttachments({ initial, embedInlineHtml }: Options) {
       toast.error(`${file.name}: exceeds 25 MB limit`);
       return null;
     }
+    const filename = safeFilename(file.name);
     setUploading((n) => n + 1);
     try {
       // Raw-body upload: hc has no arg slot for opaque bodies, so the bytes ride
@@ -65,12 +74,12 @@ export function useAttachments({ initial, embedInlineHtml }: Options) {
         rpc.attachments.upload.$post(undefined, {
           headers: {
             "content-type": file.type || "application/octet-stream",
-            "x-filename": encodeURIComponent(file.name),
+            "x-filename": encodeURIComponent(filename),
           },
           init: { body: await file.arrayBuffer() },
         }),
       );
-      return { ...up, filename: file.name, ...extra };
+      return { ...up, filename, ...extra };
     } catch (err) {
       const msg =
         err instanceof ApiError
@@ -108,51 +117,49 @@ export function useAttachments({ initial, embedInlineHtml }: Options) {
     if (images.length) setPendingImages((prev) => [...prev, ...images]);
   }
 
-  // Resolve the pending images per the dialog choice: optionally strip metadata,
-  // upload, then either attach or embed them inline in the (rich) body.
+  // Resolve the pending images per the dialog choice: optionally downscale and
+  // strip metadata, upload, then either attach or embed them inline in the
+  // (rich) body. Each image counts as preparing until its upload has started,
+  // so Send stays blocked for the whole pipeline.
   async function commitPendingImages(): Promise<void> {
     const images = pendingImages;
     setPendingImages([]);
     if (!images.length) return;
-
-    const prepared = await Promise.all(
-      images.map(async (file) => {
-        // Downscale first (this re-encodes and already drops metadata), then
-        // strip — a no-op on a clean re-encode but needed for un-resized images.
-        const sized = resizeMax ? await downscaleImage(file, resizeMax) : file;
-        return stripMeta && canStripMetadata(sized.type) ? await stripImageMetadata(sized) : sized;
-      }),
-    );
-
-    if (placement === "attachment") {
-      const ups = await Promise.all(prepared.map((f) => uploadBlob(f)));
-      const ok = ups.filter((u): u is UploadedAttachment => u !== null);
-      if (ok.length) setAttachments((prev) => [...prev, ...ok]);
-      return;
-    }
-
-    // Inline: upload each with a generated content id, collect the <img> tags,
-    // then embed them in the HTML body (promoting from plain text if needed).
+    const inline = placement === "inline";
+    setPreparing((n) => n + images.length);
     const ups = await Promise.all(
-      prepared.map(async (f) => {
-        const contentId = `${crypto.randomUUID()}@cfmail`;
-        const up = await uploadBlob(f, { inline: true, contentId });
-        return up ? { up, contentId } : null;
+      images.map(async (file) => {
+        let upload: Promise<UploadedAttachment | null> = Promise.resolve(null);
+        try {
+          // Downscale first (this re-encodes and already drops metadata), then
+          // strip — a no-op on a clean re-encode but needed for un-resized images.
+          const sized = resizeMax ? await downscaleImage(file, resizeMax) : file;
+          const clean =
+            stripMeta && canStripMetadata(sized.type) ? await stripImageMetadata(sized) : sized;
+          upload = uploadBlob(
+            clean,
+            inline ? { inline: true, contentId: `${crypto.randomUUID()}@cfmail` } : undefined,
+          );
+        } finally {
+          setPreparing((n) => n - 1);
+        }
+        return upload;
       }),
     );
-    const ok = ups.filter((x): x is { up: UploadedAttachment; contentId: string } => x !== null);
+    const ok = ups.filter((u): u is UploadedAttachment => u !== null);
     if (!ok.length) return;
-
-    setAttachments((prev) => [...prev, ...ok.map((x) => x.up)]);
-    const imgHtml = ok
-      .map(
-        (x) =>
-          `<img src="${draftBlobUrl(x.up.r2Key)}" ${CID_ATTR}="${x.contentId}" alt="${escapeAttr(
-            x.up.filename,
-          )}" style="max-width:100%;height:auto" />`,
-      )
-      .join("");
-    embedInlineHtml(imgHtml);
+    setAttachments((prev) => [...prev, ...ok]);
+    if (!inline) return;
+    embedRef.current(
+      ok
+        .map(
+          (up) =>
+            `<img src="${draftBlobUrl(up.r2Key)}" ${CID_ATTR}="${up.contentId}" alt="${escapeAttr(
+              up.filename,
+            )}" style="max-width:100%;height:auto" />`,
+        )
+        .join(""),
+    );
   }
 
   // ── Drag-and-drop ──────────────────────────────────────────────────────
@@ -188,7 +195,7 @@ export function useAttachments({ initial, embedInlineHtml }: Options) {
   return {
     attachments,
     setAttachments,
-    uploading,
+    uploading: uploading + preparing,
     dragActive,
     dragHandlers,
     onPaste,

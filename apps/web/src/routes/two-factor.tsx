@@ -2,14 +2,19 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
 import { CardShell, Field, PrimaryButton } from "@/components/auth-card.tsx";
-import { authClient, followOAuthRedirect } from "@/lib/auth-client.ts";
+import { authClient, followOAuthRedirect, nextPath } from "@/lib/auth-client.ts";
 
 export const Route = createFileRoute("/two-factor")({
+  // `next`: where the auth guard bounced from. Other keys (the OAuth query) stay
+  // in the URL untouched for the auth client to read.
+  validateSearch: (search: Record<string, unknown>): { next?: string } =>
+    typeof search.next === "string" ? { next: search.next } : {},
   component: TwoFactorPage,
 });
 
 function TwoFactorPage() {
   const nav = useNavigate();
+  const { next } = Route.useSearch();
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [useBackup, setUseBackup] = useState(false);
@@ -22,7 +27,7 @@ function TwoFactorPage() {
         ? await authClient.twoFactor.verifyBackupCode({ code })
         : await authClient.twoFactor.verifyTotp({ code });
       if (res.error) throw new Error(res.error.message ?? "verify failed");
-      if (!followOAuthRedirect(res.data)) nav({ to: "/app" });
+      if (!followOAuthRedirect(res.data)) nav({ href: nextPath(next) });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "verify failed");
     } finally {

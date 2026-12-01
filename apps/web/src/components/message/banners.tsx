@@ -3,7 +3,7 @@ import type { LucideIcon } from "lucide-react";
 import { KeyRound, MailMinus, ShieldAlert, ShieldQuestion } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button.tsx";
+import { Button, buttonVariants } from "@/components/ui/button.tsx";
 import { rpc, unwrap } from "@/lib/api.ts";
 import { cn } from "@/lib/cn.ts";
 import type { MessageRow } from "@/lib/queries.ts";
@@ -94,8 +94,9 @@ function PgpBannerShell({
 // PGP trust banners (inbound only): surface a bad signature, a key rotation, an
 // auto-captured key, or an action to fetch-and-save the key of a signed sender we
 // can't yet verify. The "trust sender" action hits the worker, which extracts the
-// sender's key from the stored message (or fetches it via WKD) and re-verifies.
-export function PgpBanner({ msg, readOnly }: { msg: MessageRow; readOnly: boolean }) {
+// sender's key from the stored message (or fetches it via WKD) and re-verifies;
+// saving a key for the mailbox needs MANAGE.
+export function PgpBanner({ msg, canTrust }: { msg: MessageRow; canTrust: boolean }) {
   const qc = useQueryClient();
   const trust = useMutation({
     mutationFn: () =>
@@ -108,7 +109,7 @@ export function PgpBanner({ msg, readOnly }: { msg: MessageRow; readOnly: boolea
       toast.error(e instanceof Error ? e.message : "Couldn't find a key for this sender"),
   });
   const trustButton = (label: string, busy: string) =>
-    !readOnly && (
+    canTrust && (
       <Button
         size="sm"
         variant="secondary"
@@ -175,13 +176,21 @@ export function PgpBanner({ msg, readOnly }: { msg: MessageRow; readOnly: boolea
 // Newsletters carry a List-Unsubscribe header; surface a one-tap opt-out. The
 // worker decides the channel (one-click POST / mailto / link) — a "link" result
 // is an https page we open in a new tab, everything else is handled server-side.
+// The tab opens after a round trip, outside the click's user gesture, so a popup
+// blocker may eat it silently; the banner then offers the page as a real link.
 export function UnsubscribeBanner({ msg, readOnly }: { msg: MessageRow; readOnly: boolean }) {
   const [done, setDone] = useState(false);
+  const [pageUrl, setPageUrl] = useState<string | null>(null);
   // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- unsubscribe is a best-effort action; it changes no cached mail data (banner hidden via local `done` state)
   const unsub = useMutation({
     mutationFn: () => unwrap(rpc.messages[":id"].unsubscribe.$post({ param: { id: msg.id } })),
     onSuccess: (res) => {
-      if (res.status === "open" && res.url) {
+      if (res.status === "open") {
+        if (!res.url || !/^https:\/\//i.test(res.url)) {
+          toast.error("Couldn't find a way to unsubscribe");
+          return;
+        }
+        setPageUrl(res.url);
         window.open(res.url, "_blank", "noopener,noreferrer");
         return;
       }
@@ -198,18 +207,34 @@ export function UnsubscribeBanner({ msg, readOnly }: { msg: MessageRow; readOnly
       <div className="flex min-w-0 items-center gap-2">
         <MailMinus className="size-4 shrink-0" />
         <span className="truncate">
-          {done ? "Unsubscribe request sent." : "This is a newsletter."}
+          {done
+            ? "Unsubscribe request sent."
+            : pageUrl
+              ? "Finish unsubscribing on the sender's page."
+              : "This is a newsletter."}
         </span>
       </div>
-      {!readOnly && !done && (
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => unsub.mutate()}
-          disabled={unsub.isPending}
+      {pageUrl && !done ? (
+        <a
+          href={pageUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={buttonVariants({ variant: "secondary", size: "sm" })}
         >
-          {unsub.isPending ? "Unsubscribing…" : "Unsubscribe"}
-        </Button>
+          Open page
+        </a>
+      ) : (
+        !readOnly &&
+        !done && (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => unsub.mutate()}
+            disabled={unsub.isPending}
+          >
+            {unsub.isPending ? "Unsubscribing…" : "Unsubscribe"}
+          </Button>
+        )
       )}
     </div>
   );

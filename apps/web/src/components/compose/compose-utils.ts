@@ -1,3 +1,5 @@
+import { type ReplySource, replyAddresses } from "@cfmail/shared/reply";
+
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 20;
 
@@ -109,6 +111,22 @@ export function mentionsAttachment(body: string): boolean {
   return body.trim().length > 0 && ATTACHMENT_MENTION_RE.test(body);
 }
 
+// The attachment name as the send/draft schemas accept it: no control
+// characters, quotes or backslashes (they'd break the MIME header), ≤255
+// UTF-16 units. A long name loses the end of its stem, not its extension, and
+// never half of a surrogate pair (encodeURIComponent throws on a lone one).
+export function safeFilename(name: string): string {
+  const clean = [...name]
+    .map((c) => (c.charCodeAt(0) < 0x20 || c === '"' || c === "\\" ? "_" : c))
+    .join("")
+    .trim();
+  if (clean.length <= 255) return clean || "attachment";
+  const ext = /\.[^.]{1,16}$/.exec(clean)?.[0] ?? "";
+  const stem = clean.slice(0, 255 - ext.length);
+  const last = stem.charCodeAt(stem.length - 1);
+  return `${last >= 0xd800 && last <= 0xdbff ? stem.slice(0, -1) : stem}${ext}`;
+}
+
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -144,6 +162,101 @@ export function uniqueRecipients(
     out.push({ address: a.address, name: a.name });
   }
   return out;
+}
+
+export interface Recipient {
+  name?: string;
+  address: string;
+}
+
+// Splits an address list on "," / ";" outside quotes and angle brackets, so
+// `"Doe, John" <j@x.com>` stays one entry.
+function splitList(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quoted = false;
+  let angle = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i] as string;
+    if (c === "\\" && quoted) {
+      cur += c + (raw[i + 1] ?? "");
+      i++;
+      continue;
+    }
+    if (c === '"' && !angle) quoted = !quoted;
+    else if (c === "<" && !quoted) angle = true;
+    else if (c === ">" && !quoted) angle = false;
+    else if ((c === "," || c === ";") && !quoted && !angle) {
+      out.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+// One list entry: `Name <addr>` keeps the phrase as the display name; a bare
+// run of whitespace-separated addresses is several recipients.
+function parseEntry(entry: string): Recipient[] {
+  const s = entry.trim();
+  const m = /^(.*)<([^<>]*)>\s*$/s.exec(s);
+  if (m) {
+    const address = (m[2] ?? "").trim().toLowerCase();
+    if (!address) return [];
+    const name = (m[1] ?? "")
+      .trim()
+      .replace(/^"(.*)"$/s, "$1")
+      .replace(/\\(.)/g, "$1")
+      .trim()
+      .slice(0, 200);
+    return [name ? { name, address } : { address }];
+  }
+  return s
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((t) => ({ address: t.toLowerCase() }));
+}
+
+export function parseAddressList(raw: string): Recipient[] {
+  return splitList(raw).flatMap(parseEntry);
+}
+
+// Typed/pasted input in a recipient box: every finished entry becomes a chip
+// and the unfinished tail stays in the box. A space only finishes an entry
+// when what precedes it is an address, so a display name can still be typed.
+export function splitAddressInput(raw: string): { done: Recipient[]; rest: string } {
+  const parts = splitList(raw);
+  let rest = parts.pop() ?? "";
+  if (parts.length) rest = rest.trimStart();
+  const done = parts.flatMap(parseEntry);
+  if (!/["<]/.test(rest)) {
+    const words = rest.trimStart().split(/\s+/);
+    const tail = words.pop() ?? "";
+    if (words.length && words.every((w) => w.includes("@"))) {
+      done.push(...words.map((w) => ({ address: w.toLowerCase() })));
+      rest = tail;
+    }
+  }
+  return { done, rest };
+}
+
+// Who a reply starts addressed to. `self` holds our base addresses (plus-tags
+// stripped), which never get a copy, unless replying to a note to ourselves.
+export function replyRecipients(
+  rep: ReplySource,
+  replyAll: boolean,
+  self: Set<string>,
+): { to: Recipient[]; cc: Recipient[] } {
+  const { to, others } = replyAddresses(rep);
+  const notSelf = (a: Recipient) => !self.has(plusBase(a.address) ?? a.address.toLowerCase());
+  const none = new Set<string>();
+  const filtered = uniqueRecipients(to.filter(notSelf), none);
+  const toList = filtered.length ? filtered : uniqueRecipients(to, none);
+  if (!replyAll) return { to: toList, cc: [] };
+  const exclude = new Set(toList.map((a) => a.address.trim().toLowerCase()));
+  return { to: toList, cc: uniqueRecipients(others.filter(notSelf), exclude) };
 }
 
 // Only OS file drags carry the "Files" type, so other drag types never trip

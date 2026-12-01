@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
   ArrowRight,
@@ -13,10 +13,11 @@ import {
   Sun,
   WifiOff,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { authClient } from "@/lib/auth-client.ts";
 import { cn } from "@/lib/cn.ts";
 import { useDateTimeFmt } from "@/lib/prefs.ts";
+import { disablePush } from "@/lib/push.ts";
 import { meQuery, type SearchResult, searchHitView, searchQuery } from "@/lib/queries.ts";
 import { useStreamStatus } from "@/lib/sse.ts";
 import { type Theme, useTheme } from "@/lib/theme.ts";
@@ -91,6 +92,17 @@ const THEME_OPTIONS: { value: Theme; label: string; icon: typeof Monitor }[] = [
   { value: "dark", label: "Dark", icon: Moon },
 ];
 
+// Every sign-out goes through here: drop this user's cached mail, then replace
+// the entry so the mailbox isn't one Back away.
+// `keepPush` is for signing straight back in as the same person (a step-up),
+// where dropping this device's push subscription would silently mute it.
+export async function signOut(qc: QueryClient, opts?: { keepPush?: boolean }) {
+  if (!opts?.keepPush) await disablePush().catch(() => {});
+  await authClient.signOut();
+  qc.clear();
+  window.location.replace("/login");
+}
+
 function AccountMenu({
   email,
   name,
@@ -101,13 +113,9 @@ function AccountMenu({
   image?: string | null;
 }) {
   const nav = useNavigate();
+  const qc = useQueryClient();
   const { theme, setTheme } = useTheme();
   const initial = name?.[0]?.toUpperCase() ?? email?.[0]?.toUpperCase() ?? "?";
-
-  async function signOut() {
-    await authClient.signOut();
-    nav({ to: "/login" });
-  }
 
   return (
     <DropdownMenu>
@@ -143,7 +151,7 @@ function AccountMenu({
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
-        <DropdownMenuItem variant="destructive" onClick={signOut}>
+        <DropdownMenuItem variant="destructive" onClick={() => signOut(qc)}>
           <LogOut /> Sign out
         </DropdownMenuItem>
       </DropdownMenuContent>
@@ -160,13 +168,11 @@ function SearchBox() {
   const [activeIdx, setActiveIdx] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listId = useId();
 
   useEffect(() => {
     const trimmed = raw.trim();
-    if (trimmed.length < MIN_SEARCH_CHARS) {
-      setDebounced("");
-      return;
-    }
+    if (trimmed.length < MIN_SEARCH_CHARS) return;
     const handle = setTimeout(() => setDebounced(trimmed), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(handle);
   }, [raw]);
@@ -180,8 +186,12 @@ function SearchBox() {
     return () => document.removeEventListener("mousedown", onClick);
   }, [open]);
 
-  const { data, isLoading, isError, refetch } = useQuery(searchQuery({ q: debounced }));
-  const results = data?.results ?? [];
+  const term = raw.trim().length < MIN_SEARCH_CHARS ? "" : debounced;
+  const { data, isLoading, isError, refetch } = useQuery(searchQuery({ q: term }));
+  // Results trail the input by the debounce; never act on hits for an older query.
+  const fresh = term === raw.trim();
+  const pending = !fresh || (isLoading && !data);
+  const hits = fresh ? (data?.results ?? []) : [];
 
   function go(result: SearchResult) {
     setOpen(false);
@@ -209,13 +219,13 @@ function SearchBox() {
     }
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActiveIdx((i) => Math.min(i + 1, results.length - 1));
+      setActiveIdx((i) => Math.max(0, Math.min(i + 1, hits.length - 1)));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setActiveIdx((i) => Math.max(i - 1, 0));
     } else if (e.key === "Enter") {
       e.preventDefault();
-      const hit = results[activeIdx];
+      const hit = hits[activeIdx];
       if (hit) go(hit);
       else goToSearch();
     }
@@ -241,7 +251,11 @@ function SearchBox() {
           className="w-full bg-transparent text-foreground outline-none placeholder:text-muted-foreground"
           aria-label="Search mail"
           aria-expanded={showDropdown}
-          aria-controls="search-results"
+          aria-controls={showDropdown ? listId : undefined}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            showDropdown && hits[activeIdx] ? `${listId}-${activeIdx}` : undefined
+          }
           // eslint-disable-next-line react-doctor/no-redundant-roles -- plain text input is not a combobox by default; role is required to pair with aria-expanded/aria-controls for this custom search dropdown.
           role="combobox"
         />
@@ -259,50 +273,65 @@ function SearchBox() {
 
       {showDropdown && (
         <div className="absolute top-full right-0 left-0 z-40 mt-2 overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-black/10 shadow-lg">
-          {isLoading && !data ? (
-            <div className="p-3 text-[12px] text-muted-foreground">Searching…</div>
+          {pending ? (
+            <div role="status" className="p-3 text-[12px] text-muted-foreground">
+              Searching…
+            </div>
           ) : isError ? (
-            <div className="flex items-center justify-between gap-2 p-3 text-[12px]">
+            <div role="status" className="flex items-center justify-between gap-2 p-3 text-[12px]">
               <span className="text-destructive">Search failed</span>
               <Button variant="outline" size="sm" onClick={() => refetch()}>
                 Retry
               </Button>
             </div>
-          ) : results.length === 0 ? (
-            <div className="p-3 text-[12px] text-muted-foreground">No matches</div>
-          ) : (
-            <ul id="search-results" className="max-h-[60vh] overflow-y-auto p-1">
-              {results.map((r, i) => (
-                <li key={r.messageId}>
-                  <button
-                    type="button"
-                    onClick={() => go(r)}
-                    onMouseEnter={() => setActiveIdx(i)}
-                    className={cn(
-                      "flex w-full flex-col gap-0.5 rounded-md px-3 py-2 text-left text-[13px]",
-                      i === activeIdx ? "bg-accent text-accent-foreground" : "hover:bg-muted/60",
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-medium">{r.fromName ?? r.fromAddr}</span>
-                      <span className="shrink-0 text-[11px] text-muted-foreground">
-                        {formatWhen(r.receivedAt ?? r.sentAt, fmt)}
-                      </span>
-                    </div>
-                    <div className="truncate text-[12px]">{r.subject || "(no subject)"}</div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[11px] text-muted-foreground">
-                        {r.snippet || r.fromAddr}
-                      </span>
-                      <span className="shrink-0 rounded border bg-muted px-1 text-[10px] text-muted-foreground">
-                        {r.mailboxAddress}
-                      </span>
-                    </div>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+          ) : hits.length === 0 ? (
+            <div role="status" className="p-3 text-[12px] text-muted-foreground">
+              No matches
+            </div>
+          ) : null}
+          <div
+            id={listId}
+            role="listbox"
+            aria-label="Search results"
+            className={cn("max-h-[60vh] overflow-y-auto", hits.length > 0 && "p-1")}
+          >
+            {hits.map((r, i) => (
+              <div
+                key={r.messageId}
+                id={`${listId}-${i}`}
+                role="option"
+                tabIndex={-1}
+                aria-selected={i === activeIdx}
+              >
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={() => go(r)}
+                  onMouseEnter={() => setActiveIdx(i)}
+                  className={cn(
+                    "flex w-full flex-col gap-0.5 rounded-md px-3 py-2 text-left text-[13px]",
+                    i === activeIdx ? "bg-accent text-accent-foreground" : "hover:bg-muted/60",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium">{r.fromName ?? r.fromAddr}</span>
+                    <span className="shrink-0 text-[11px] text-muted-foreground">
+                      {formatWhen(r.receivedAt ?? r.sentAt, fmt)}
+                    </span>
+                  </div>
+                  <div className="truncate text-[12px]">{r.subject || "(no subject)"}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[11px] text-muted-foreground">
+                      {r.snippet || r.fromAddr}
+                    </span>
+                    <span className="shrink-0 rounded border bg-muted px-1 text-[10px] text-muted-foreground">
+                      {r.mailboxAddress}
+                    </span>
+                  </div>
+                </button>
+              </div>
+            ))}
+          </div>
           <button
             type="button"
             onClick={goToSearch}

@@ -117,7 +117,7 @@ export function FoldersNav({ onClose }: { onClose?: () => void }) {
               onClick={() => onClose?.()}
               data-active-nav={activeId === f.id || undefined}
               className={cn(
-                "relative z-10 flex items-center justify-between rounded-md px-2 py-1.5 text-[13px] transition-colors",
+                "relative z-10 flex items-center justify-between rounded-md px-2 py-1.5 text-[13px] transition-colors [@media(hover:none)]:pr-8",
                 activeId === f.id
                   ? "font-medium text-sidebar-accent-foreground"
                   : "text-sidebar-foreground hover:bg-sidebar-accent/60",
@@ -132,7 +132,7 @@ export function FoldersNav({ onClose }: { onClose?: () => void }) {
                 />
                 <span className="truncate">{f.name}</span>
               </span>
-              <span className="ml-2 flex shrink-0 items-center gap-1 group-hover/row:invisible">
+              <span className="ml-2 flex shrink-0 items-center gap-1 group-hover/row:invisible group-has-[button:focus-visible]/row:invisible">
                 <UnreadBadge count={f.unread} />
               </span>
             </Link>
@@ -142,7 +142,7 @@ export function FoldersNav({ onClose }: { onClose?: () => void }) {
               title="Delete folder"
               disabled={remove.isPending}
               onClick={() => onDelete(f)}
-              className="absolute inset-y-0 right-1 my-auto hidden h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive group-hover/row:flex"
+              className="absolute inset-y-0 right-1 z-20 my-auto flex h-6 w-6 items-center justify-center rounded text-muted-foreground opacity-0 transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:opacity-100 group-hover/row:opacity-100 [@media(hover:none)]:opacity-100"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>

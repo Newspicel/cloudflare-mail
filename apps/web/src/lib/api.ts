@@ -1,16 +1,26 @@
-import type { AppType } from "@cfmail/worker/api";
+import type { ApiErrorBody, ApiErrorCode, ApiIssue, AppType } from "@cfmail/worker/api";
 import type { ClientResponse } from "hono/client";
 import { hc } from "hono/client";
 import type { ResponseFormat } from "hono/types";
 import type { SuccessStatusCode } from "hono/utils/http-status";
 
 export class ApiError extends Error {
+  /** Transport-neutral failure kind; branch on this, never on the message. */
+  readonly code?: ApiErrorCode;
+  /** Field-level problems, present on validation failures. */
+  readonly issues?: ApiIssue[];
+
   constructor(
     public status: number,
     public payload: unknown,
     message: string,
   ) {
     super(message);
+    if (payload && typeof payload === "object") {
+      const body = payload as Partial<ApiErrorBody>;
+      this.code = body.code;
+      this.issues = body.issues;
+    }
   }
 }
 

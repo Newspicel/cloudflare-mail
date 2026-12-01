@@ -4,20 +4,41 @@ import { cn } from "@/lib/cn.ts";
 import { useDateTimeFmt, useUserPrefs } from "@/lib/prefs.ts";
 import { type DateTimeFmt, formatClock, formatDateTime } from "@/lib/time.ts";
 
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const ZONED = /(Z|[+-]\d{2}:?\d{2})$/i;
+
+// An instant to show in the reader's zone, or a wall time (all-day dates,
+// floating times) carried as UTC and shown exactly as written, wherever the
+// reader is. Cached bodies may still hold the older forms: a bare date is
+// all-day, a zoneless date-time is floating.
+function eventTime(value: string, wall: boolean): Date | null {
+  const d = new Date(DATE_ONLY.test(value) || ZONED.test(value) ? value : `${value}Z`);
+  if (Number.isNaN(d.getTime())) return null;
+  if (!wall) return d;
+  return new Date(
+    d.getUTCFullYear(),
+    d.getUTCMonth(),
+    d.getUTCDate(),
+    d.getUTCHours(),
+    d.getUTCMinutes(),
+  );
+}
+
 // Render a calendar invite's start/end window. All-day events show the date(s)
 // only; timed events show the day plus a start–end time range.
 function formatEventWhen(event: CalendarEventDto, fmt: DateTimeFmt): string | null {
   if (!event.start) return null;
-  const start = new Date(event.start);
-  if (Number.isNaN(start.getTime())) return null;
-  const end = event.end ? new Date(event.end) : null;
-  const endValid = end && !Number.isNaN(end.getTime());
+  const allDay = event.allDay || DATE_ONLY.test(event.start);
+  const wall = allDay || event.floating === true || !ZONED.test(event.start);
+  const start = eventTime(event.start, wall);
+  if (!start) return null;
+  const end = event.end ? eventTime(event.end, wall) : null;
 
   const day = start.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
-  if (event.allDay) return day;
+  if (allDay) return day;
 
   const from = formatClock(start, fmt);
-  if (!endValid) return `${day} · ${from}`;
+  if (!end) return `${day} · ${from}`;
   const sameDay = start.toDateString() === end.toDateString();
   const to = sameDay ? formatClock(end, fmt) : formatDateTime(end, fmt);
   return `${day} · ${from} – ${to}`;

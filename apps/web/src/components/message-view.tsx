@@ -176,23 +176,30 @@ export function MessageView({
     setMsg.mutate({ id, patch: { trash: false } }, { onSuccess: () => toast.success("Restored") });
   }
 
-  // Auto-mark inbound messages as read when the thread is opened.
+  // Auto-mark each inbound message read the first time this view sees it, so a
+  // later "Mark unread" (button, shortcut or a peer) on it sticks, while mail
+  // that arrives later, including a refetch of stale cached data, gets marked.
   const { prefs } = useUserPrefs();
   const autoMarkRead = prefs.autoMarkRead !== false;
-  const markedRef = useRef<string | null>(null);
+  const knownRef = useRef(new Set<string>());
   useEffect(() => {
-    if (readOnly || !autoMarkRead || markedRef.current === thread.id) return;
+    if (!autoMarkRead) return;
+    const known = knownRef.current;
     const unseen = messages.filter(
-      (m) => m.direction === "in" && !hasFlag(m.flags, Flag.SEEN) && !hasFlag(m.flags, Flag.TRASH),
+      (m) =>
+        m.direction === "in" &&
+        !known.has(m.id) &&
+        !hasFlag(m.flags, Flag.SEEN) &&
+        !hasFlag(m.flags, Flag.TRASH),
     );
+    for (const m of messages) known.add(m.id);
     if (unseen.length === 0) return;
-    markedRef.current = thread.id;
     void Promise.all(
       unseen.map((m) =>
         unwrap(rpc.messages[":id"].$patch({ param: { id: m.id }, json: { seen: true } })),
       ),
     ).then(invalidate);
-  }, [thread.id, messages, readOnly, autoMarkRead, invalidate]);
+  }, [messages, autoMarkRead, invalidate]);
 
   function act(patch: { trashed?: boolean; spam?: boolean }, label: string, undo: typeof patch) {
     setState.mutate(patch, {
@@ -321,7 +328,6 @@ export function MessageView({
   // Each shows only while there's room to travel that way.
   const [canUp, setCanUp] = useState(false);
   const [canDown, setCanDown] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-observe the cards when they fold or unfold
   useEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
@@ -329,18 +335,26 @@ export function MessageView({
       setCanUp(container.scrollTop > 8);
       setCanDown(container.scrollTop < container.scrollHeight - container.clientHeight - 8);
     };
-    // eslint-disable-next-line react-doctor/no-adjust-state-on-prop-change -- reads live scroll offsets from the DOM; not derivable during render
-    update();
     const opts: AddEventListenerOptions = { passive: true };
     container.addEventListener("scroll", update, opts);
+    // Cards come and go as messages arrive and fold; each is watched while present.
+    // Observing fires once per new target, so this also takes the first reading.
     const ro = new ResizeObserver(update);
     ro.observe(container);
     for (const child of Array.from(container.children)) ro.observe(child);
+    const mo = new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of Array.from(r.removedNodes)) if (n instanceof Element) ro.unobserve(n);
+        for (const n of Array.from(r.addedNodes)) if (n instanceof Element) ro.observe(n);
+      }
+    });
+    mo.observe(container, { childList: true });
     return () => {
       container.removeEventListener("scroll", update, opts);
       ro.disconnect();
+      mo.disconnect();
     };
-  }, [overrides, unfolded, visibleMessages.length]);
+  }, []);
   const scrollTo = (top: number) => scrollRef.current?.scrollTo({ top, behavior: "smooth" });
 
   // Per-message actions depend on its state: a trashed message can be restored or
@@ -377,82 +391,75 @@ export function MessageView({
               tooltip="Labels"
             />
           )}
-          {!readOnly && (
-            <ReminderMenu
-              threadId={thread.id}
-              mailboxId={thread.mailboxId}
-              messageId={messages.at(-1)?.id}
-            />
-          )}
-          {!readOnly && (
-            <MoveToFolderMenu
-              threadIds={[thread.id]}
-              mailboxId={thread.mailboxId}
-              currentFolderId={folderId}
-              tooltip="Move to folder"
-              onMoved={(folderName) => {
-                toast.success(`Moved to ${folderName}`);
-                nav({
-                  to: "/app/m/$mailboxId",
-                  params: { mailboxId: thread.mailboxId },
-                  search: backSearch,
-                });
-              }}
-            />
-          )}
-          {!readOnly && (
-            <>
-              <IconButton
-                icon={MailMinus}
-                onClick={markUnread}
-                disabled={setMsg.isPending}
-                label="Mark unread (u)"
-              />
-              {view === "trash" ? (
-                <>
+          <ReminderMenu
+            threadId={thread.id}
+            mailboxId={thread.mailboxId}
+            messageId={messages.at(-1)?.id}
+          />
+          <MoveToFolderMenu
+            threadIds={[thread.id]}
+            mailboxId={thread.mailboxId}
+            currentFolderId={folderId}
+            tooltip="Move to folder"
+            onMoved={(folderName) => {
+              toast.success(`Moved to ${folderName}`);
+              nav({
+                to: "/app/m/$mailboxId",
+                params: { mailboxId: thread.mailboxId },
+                search: backSearch,
+              });
+            }}
+          />
+          <IconButton
+            icon={MailMinus}
+            onClick={markUnread}
+            disabled={setMsg.isPending}
+            label="Mark unread (u)"
+          />
+          {!readOnly &&
+            (view === "trash" ? (
+              <>
+                <IconButton
+                  icon={ArchiveRestore}
+                  onClick={() => act({ trashed: false }, "Restored", { trashed: true })}
+                  disabled={setState.isPending}
+                  label="Restore"
+                />
+                <IconButton
+                  icon={Trash2}
+                  onClick={remove}
+                  disabled={del.isPending}
+                  label="Delete permanently"
+                  className="hover:bg-destructive/10 hover:text-destructive"
+                />
+              </>
+            ) : (
+              <>
+                {view === "spam" ? (
                   <IconButton
-                    icon={ArchiveRestore}
-                    onClick={() => act({ trashed: false }, "Restored", { trashed: true })}
+                    icon={Inbox}
+                    onClick={() => act({ spam: false }, "Moved to Inbox", { spam: true })}
                     disabled={setState.isPending}
-                    label="Restore"
+                    label="Not spam"
                   />
+                ) : (
                   <IconButton
-                    icon={Trash2}
-                    onClick={remove}
-                    disabled={del.isPending}
-                    label="Delete permanently"
-                    className="hover:bg-destructive/10 hover:text-destructive"
-                  />
-                </>
-              ) : (
-                <>
-                  {view === "spam" ? (
-                    <IconButton
-                      icon={Inbox}
-                      onClick={() => act({ spam: false }, "Moved to Inbox", { spam: true })}
-                      disabled={setState.isPending}
-                      label="Not spam"
-                    />
-                  ) : (
-                    <IconButton
-                      icon={ShieldAlert}
-                      onClick={() => act({ spam: true }, "Marked as spam", { spam: false })}
-                      disabled={setState.isPending}
-                      label="Mark as spam (!)"
-                      className="hover:bg-yellow-500/10 hover:text-yellow-600 dark:hover:text-yellow-500"
-                    />
-                  )}
-                  <IconButton
-                    icon={Trash2}
-                    onClick={() => act({ trashed: true }, "Moved to Trash", { trashed: false })}
+                    icon={ShieldAlert}
+                    onClick={() => act({ spam: true }, "Marked as spam", { spam: false })}
                     disabled={setState.isPending}
-                    label="Trash (#)"
-                    className="hover:bg-destructive/10 hover:text-destructive"
+                    label="Mark as spam (!)"
+                    className="hover:bg-yellow-500/10 hover:text-yellow-600 dark:hover:text-yellow-500"
                   />
-                </>
-              )}
-            </>
-          )}
+                )}
+                <IconButton
+                  icon={Trash2}
+                  onClick={() => act({ trashed: true }, "Moved to Trash", { trashed: false })}
+                  disabled={setState.isPending}
+                  label="Trash (#)"
+                  className="hover:bg-destructive/10 hover:text-destructive"
+                />
+              </>
+            ))}
         </div>
 
         {!readOnly && ai.aiOn && <ThreadAiResults ai={ai} />}

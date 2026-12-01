@@ -37,6 +37,7 @@ function MailboxIndex() {
             />
           ) : (
             <ThreadList
+              key={`${mailboxId}:${view}:${unread ? 1 : 0}`}
               mailboxId={mailboxId}
               view={view}
               unread={unread}
