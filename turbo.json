@@ -32,6 +32,13 @@
     "test": {
       "dependsOn": ["^build"],
       "outputs": []
+    },
+    // The worker suite compares responses against the iOS contract fixtures,
+    // which live outside its package.
+    "@cfmail/worker#test": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/ios/CFMailTests/Fixtures/**"],
+      "outputs": []
     }
   }
 }

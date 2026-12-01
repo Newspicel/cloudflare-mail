@@ -14,7 +14,7 @@ A self-hostable, Gmail-style mail client that runs entirely on Cloudflare — on
 - **Inbound pipeline** — threading, spam scoring (auth + heuristics + optional Spamhaus and Workers AI), gateway PGP decrypt, one-click unsubscribe, calendar (`.ics`) parsing, blocklist
 - **IMAP4rev1 server** — read your mail in Apple Mail, Thunderbird or Outlook, with `IDLE` push, per-mailbox app passwords, and the same RBAC as the web app
 - **MCP server** — point Claude or any MCP client at your mailbox to search, read, label and send, signed in as you over OAuth, with the same RBAC as the web app
-- **Push notifications** and a tracking-pixel image proxy
+- **Push notifications** (Web Push, and APNs for the iOS app with no mail content passing through Apple) and a tracking-pixel image proxy
 - **Sender brand logos** — BIMI lookups, sanitized and cached, shown in the web app and on iOS
 - **Native iOS app** — SwiftUI client on the same API and SSE stream (`apps/ios`)
 - **Everything on Cloudflare** — no external database, no SMTP servers to run
@@ -163,9 +163,9 @@ Deploys are handled by Cloudflare Workers Builds — connect once and every push
    - **Deploy command:** `pnpm run deploy`
    - **Root directory:** `/`
    - **Production branch:** `main`
-4. Save. The next push to `main` (or a manual "Retry build") builds the web app and Worker, runs the production D1 migrations, and deploys.
+4. Save. The next push to `main` (or a manual "Retry build") checks, builds, migrates and deploys.
 
-That's the whole deploy. The `deploy` script applies pending migrations (`@cfmail/db migrate --remote`) before `wrangler deploy`, so schema changes ship with the code. No secrets to set: the auth secret is lazy-generated on first request and stored in D1 (`system_config`). The app URL is derived from the request `Host` header, so whatever custom domain you bind to the Worker in the Cloudflare dashboard becomes your app URL automatically.
+That's the whole deploy. The `deploy` script first runs `pnpm check` (lint, typecheck, every test) and stops there on red, so a broken `main` never reaches production. It then records a D1 time-travel bookmark in the build log, applies pending migrations (`@cfmail/db migrate --remote`) and runs `wrangler deploy`, so schema changes ship with the code. `pnpm lint` refuses a migration that drops or rebuilds a table unless the file says why that is safe. No secrets to set: the auth secret is lazy-generated on first request and stored in D1 (`system_config`). The app URL is derived from the request `Host` header, so whatever custom domain you bind to the Worker in the Cloudflare dashboard becomes your app URL automatically.
 
 > Prefer the CLI? You can still deploy by hand with `pnpm run deploy` from a checkout authenticated via `wrangler login`.
 
@@ -207,7 +207,16 @@ One connection reaches every mailbox you can, with your permissions on each: a r
 
 Tools: `list_mailboxes` (start here), `list_threads` and `search_mail` (all mailboxes, or one by address), `read_thread`, `list_labels`, `send_mail` (from a named mailbox), `reply_to_thread`, `update_thread`, `star_message` and `set_thread_label`. Reading needs READ on the mailbox, everything else WRITE. Writes broadcast on the same SSE hub as everything else, so the web app and any open IMAP session see them immediately. Mail sent this way draws on the same hourly send budget as the web app.
 
-### 8. Local dev
+### 8. iOS push (optional)
+
+The iOS app gets new-mail alerts over APNs once the instance has a signing key:
+
+1. In the Apple developer account, **Certificates, IDs & Profiles → Keys → +**, enable **Apple Push Notifications service (APNs)** and download the `.p8`.
+2. In cfmail, **Admin → Push**: upload the `.p8` and enter its Key ID, your Team ID and the app's bundle ID. The key is stored in D1 (`system_config`) and no API returns it.
+
+Apple only ever sees ids and a generic "New mail": the app's notification extension fetches the sender and subject from your instance. Without a key the app falls back to alerts it raises itself while running or on background refresh. See `apps/ios/README.md`.
+
+### 9. Local dev
 
 ```bash
 pnpm --filter @cfmail/db migrate:local

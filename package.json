@@ -7,12 +7,14 @@
   "scripts": {
     "dev": "turbo run dev --parallel",
     "build": "turbo run build",
-    "deploy": "turbo run build --filter=@cfmail/worker && pnpm --filter @cfmail/db migrate --remote && pnpm --filter @cfmail/worker exec wrangler deploy",
+    "check": "pnpm lint && pnpm typecheck && pnpm test",
+    "deploy": "pnpm check && turbo run build --filter=@cfmail/worker && pnpm --filter @cfmail/db bookmark && pnpm --filter @cfmail/db migrate --remote && pnpm --filter @cfmail/worker exec wrangler deploy",
     "typecheck": "turbo run typecheck",
-    "lint": "oxlint && biome check .",
+    "lint": "oxlint && biome check . && node scripts/lint-migrations.mjs",
     "lint:fix": "oxlint --fix && biome check --write .",
     "format": "biome format --write .",
     "test": "turbo run test",
+    "fixtures": "UPDATE_FIXTURES=1 pnpm --filter @cfmail/worker exec vitest run test/contract.test.ts",
     "db:generate": "pnpm --filter @cfmail/db generate",
     "db:migrate": "pnpm --filter @cfmail/db migrate"
   },
