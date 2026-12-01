@@ -148,33 +148,50 @@ function matchOp(haystack: string, op: RuleCondition["op"], value: string): bool
       return h.startsWith(v);
     case "endsWith":
       return h.endsWith(v);
-    case "wildcard": {
-      const re = wildcardRegex(v);
-      return re ? re.test(h) : false;
-    }
+    case "wildcard":
+      return globMatch(h, v);
   }
 }
 
 // Compiled patterns are cached across calls — rule sets are evaluated against
-// many messages, so the same glob/regex string recompiles otherwise.
-const wildcardCache = new Map<string, RegExp | null>();
+// many messages, so the same regex string recompiles otherwise.
 const safeRegexCache = new Map<string, RegExp | null>();
 
-// Compile a `*`/`?` glob to an anchored, linear regex (all other metacharacters
-// escaped) — no backtracking blow-up. Returns null only if compilation throws.
-function wildcardRegex(glob: string): RegExp | null {
-  if (wildcardCache.has(glob)) return wildcardCache.get(glob) ?? null;
-  const body = glob.replace(/[.*+?^${}()|[\]\\]/g, (ch) =>
-    ch === "*" ? ".*" : ch === "?" ? "." : `\\${ch}`,
-  );
-  let re: RegExp | null;
-  try {
-    re = new RegExp(`^${body}$`);
-  } catch {
-    re = null;
+// Anchored `*`/`?` glob over the whole value, newlines included. The literal
+// runs between stars are placed leftmost-first, which is exact for globs and
+// keeps a sender-controlled body from forcing regex backtracking.
+export function globMatch(text: string, glob: string): boolean {
+  const parts = glob.split("*");
+  const first = parts[0]!;
+  if (parts.length === 1) return text.length === first.length && segmentAt(text, 0, first);
+  const last = parts[parts.length - 1]!;
+  const end = text.length - last.length;
+  if (end < first.length || !segmentAt(text, 0, first) || !segmentAt(text, end, last)) {
+    return false;
   }
-  wildcardCache.set(glob, re);
-  return re;
+  let pos = first.length;
+  for (const seg of parts.slice(1, -1)) {
+    const at = findSegment(text, seg, pos, end);
+    if (at < 0) return false;
+    pos = at + seg.length;
+  }
+  return true;
+}
+
+function segmentAt(text: string, at: number, seg: string): boolean {
+  for (let i = 0; i < seg.length; i++) {
+    if (seg[i] !== "?" && seg[i] !== text[at + i]) return false;
+  }
+  return true;
+}
+
+function findSegment(text: string, seg: string, from: number, end: number): number {
+  if (!seg.includes("?")) {
+    const at = text.indexOf(seg, from);
+    return at >= 0 && at + seg.length <= end ? at : -1;
+  }
+  for (let at = from; at + seg.length <= end; at++) if (segmentAt(text, at, seg)) return at;
+  return -1;
 }
 
 // User regex is opt-in power matching; invalid patterns (or any throw) match

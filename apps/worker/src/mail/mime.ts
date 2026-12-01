@@ -1,10 +1,21 @@
 import { isAutoReplySubject } from "@cfmail/shared/subject";
-import { createMimeMessage } from "mimetext";
+import { createMimeMessage, Mailbox } from "mimetext";
 import PostalMime, { type Email as ParsedEmail } from "postal-mime";
 
 export type { ParsedEmail };
 
-export async function parseMime(raw: ArrayBuffer | string | ReadableStream): Promise<ParsedEmail> {
+// A group (`Team: a@x, b@y;`, `undisclosed-recipients:;`) has no address of its
+// own; its members are the recipients.
+export function flattenAddrs(list: ParsedEmail["to"]): { name?: string; address: string }[] {
+  return (list ?? [])
+    .flatMap((a) => a.group ?? [a])
+    .filter((a) => a.address)
+    .map((a) => (a.name ? { name: a.name, address: a.address } : { address: a.address }));
+}
+
+export async function parseMime(
+  raw: ArrayBuffer | Uint8Array | string | ReadableStream,
+): Promise<ParsedEmail> {
   return await PostalMime.parse(raw);
 }
 
@@ -117,7 +128,7 @@ export function buildMime(input: BuildMimeInput): string {
   for (const [name, value] of Object.entries(buildThreadingHeaders(input))) {
     msg.setHeader(name, value);
   }
-  if (input.replyTo) msg.setHeader("Reply-To", input.replyTo);
+  if (input.replyTo) msg.setHeader("Reply-To", new Mailbox(input.replyTo));
   for (const [name, value] of Object.entries(input.extraHeaders ?? {})) {
     msg.setHeader(name, value);
   }
@@ -174,23 +185,150 @@ export function snippet(body: string, len = 180): string {
 // past this is negligible and it keeps D1 row sizes bounded.
 export const BODY_CAP = 64_000;
 
-const HTML_ENTITIES: Record<string, string> = {
-  "&nbsp;": " ",
-  "&amp;": "&",
-  "&lt;": "<",
-  "&gt;": ">",
-  "&quot;": '"',
-  "&#39;": "'",
-  "&apos;": "'",
-};
+// The HTML 4 entity set (Latin-1, Greek, symbols, typography): what mail
+// actually writes. An unknown name is left as written, as a browser does.
+const entityRun = (names: string, from: number) =>
+  names.split(" ").map((n, i) => [n, from + i] as const);
+const HTML_ENTITIES = new Map<string, number>([
+  ...entityRun(
+    "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml",
+    160,
+  ),
+  ...entityRun(
+    "Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho",
+    913,
+  ),
+  ...entityRun("Sigma Tau Upsilon Phi Chi Psi Omega", 931),
+  ...entityRun(
+    "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigmaf sigma tau upsilon phi chi psi omega",
+    945,
+  ),
+  ...Object.entries({
+    quot: 34,
+    amp: 38,
+    apos: 39,
+    lt: 60,
+    gt: 62,
+    OElig: 338,
+    oelig: 339,
+    Scaron: 352,
+    scaron: 353,
+    Yuml: 376,
+    fnof: 402,
+    circ: 710,
+    tilde: 732,
+    thetasym: 977,
+    upsih: 978,
+    piv: 982,
+    ensp: 8194,
+    emsp: 8195,
+    thinsp: 8201,
+    hairsp: 8202,
+    ZeroWidthSpace: 8203,
+    zwnj: 8204,
+    zwj: 8205,
+    lrm: 8206,
+    rlm: 8207,
+    ndash: 8211,
+    mdash: 8212,
+    lsquo: 8216,
+    rsquo: 8217,
+    sbquo: 8218,
+    ldquo: 8220,
+    rdquo: 8221,
+    bdquo: 8222,
+    dagger: 8224,
+    Dagger: 8225,
+    bull: 8226,
+    hellip: 8230,
+    permil: 8240,
+    prime: 8242,
+    Prime: 8243,
+    lsaquo: 8249,
+    rsaquo: 8250,
+    oline: 8254,
+    frasl: 8260,
+    euro: 8364,
+    image: 8465,
+    weierp: 8472,
+    real: 8476,
+    trade: 8482,
+    alefsym: 8501,
+    larr: 8592,
+    uarr: 8593,
+    rarr: 8594,
+    darr: 8595,
+    harr: 8596,
+    crarr: 8629,
+    lArr: 8656,
+    uArr: 8657,
+    rArr: 8658,
+    dArr: 8659,
+    hArr: 8660,
+    forall: 8704,
+    part: 8706,
+    exist: 8707,
+    empty: 8709,
+    nabla: 8711,
+    isin: 8712,
+    notin: 8713,
+    ni: 8715,
+    prod: 8719,
+    sum: 8721,
+    minus: 8722,
+    lowast: 8727,
+    radic: 8730,
+    prop: 8733,
+    infin: 8734,
+    ang: 8736,
+    and: 8743,
+    or: 8744,
+    cap: 8745,
+    cup: 8746,
+    int: 8747,
+    there4: 8756,
+    sim: 8764,
+    cong: 8773,
+    asymp: 8776,
+    ne: 8800,
+    equiv: 8801,
+    le: 8804,
+    ge: 8805,
+    sub: 8834,
+    sup: 8835,
+    nsub: 8836,
+    sube: 8838,
+    supe: 8839,
+    oplus: 8853,
+    otimes: 8855,
+    perp: 8869,
+    sdot: 8901,
+    lceil: 8968,
+    rceil: 8969,
+    lfloor: 8970,
+    rfloor: 8971,
+    lang: 10216,
+    rang: 10217,
+    loz: 9674,
+    spades: 9824,
+    clubs: 9827,
+    hearts: 9829,
+    diams: 9830,
+  }),
+]);
 
 const HTML_BLOCK_TAGS_RE = /<(script|style|head|noscript)[\s\S]*?<\/\1>/gi;
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const HTML_BLOCK_BREAK_RE =
   /<\/?(p|div|br|li|tr|h[1-6]|table|ul|ol|blockquote|section|article)[^>]*>/gi;
 const HTML_TAG_RE = /<[^>]+>/g;
-const HTML_NUM_ENTITY_RE = /&#(\d+);/g;
-const HTML_NAMED_ENTITY_RE = /&[a-z#0-9]+;/gi;
+const HTML_ENTITY_RE = /&(?:#(\d+)|#x([0-9a-f]+)|([a-z][a-z0-9]*));/gi;
+// Zero-width and format characters: preheader padding, soft hyphens, BOMs.
+const HTML_INVISIBLE_RE = /\u034f|[\u00ad\u200b\u2060\ufeff]/g;
+// ZWNJ/ZWJ pad preheaders too, but inside a word (Persian, Indic) or an emoji
+// sequence they are spelling, so only a joiner that joins nothing goes.
+const HTML_STRAY_JOINER_RE =
+  /(?<![\p{L}\p{M}\p{Extended_Pictographic}\p{Emoji_Modifier}])[\u200c\u200d]|[\u200c\u200d](?![\p{L}\p{M}\p{Extended_Pictographic}])/gu;
 const HTML_INLINE_WS_RE = /[^\S\n]+/g;
 const HTML_NEWLINE_WS_RE = /\s*\n\s*/g;
 
@@ -203,11 +341,20 @@ export function htmlToText(html: string): string {
     .replace(HTML_COMMENT_RE, " ")
     .replace(HTML_BLOCK_BREAK_RE, "\n")
     .replace(HTML_TAG_RE, " ")
-    .replace(HTML_NUM_ENTITY_RE, (_, code) => String.fromCodePoint(Number(code)))
-    .replace(HTML_NAMED_ENTITY_RE, (m) => HTML_ENTITIES[m.toLowerCase()] ?? " ")
+    .replace(HTML_ENTITY_RE, decodeEntity)
+    .replace(HTML_INVISIBLE_RE, "")
+    .replace(HTML_STRAY_JOINER_RE, "")
     .replace(HTML_INLINE_WS_RE, " ")
     .replace(HTML_NEWLINE_WS_RE, "\n")
     .trim();
+}
+
+function decodeEntity(m: string, dec?: string, hex?: string, name?: string): string {
+  const n = name
+    ? (HTML_ENTITIES.get(name) ?? HTML_ENTITIES.get(name.toLowerCase()))
+    : Number.parseInt((dec ?? hex)!, dec ? 10 : 16);
+  if (n === undefined) return m;
+  return n > 0 && n <= 0x10ffff && (n < 0xd800 || n > 0xdfff) ? String.fromCodePoint(n) : "\ufffd";
 }
 
 // Best plaintext body for indexing: prefer the text part, fall back to HTML.

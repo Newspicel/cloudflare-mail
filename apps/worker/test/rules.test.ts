@@ -9,6 +9,7 @@ import {
   messageLabel,
   type RuleAction,
   type RuleCondition,
+  reminder,
   rule,
   thread,
   threadFolder,
@@ -19,6 +20,8 @@ import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../src/env.ts";
 import { handleInbound } from "../src/mail/receive.ts";
+import { globMatch } from "../src/mail/rules.ts";
+import { captureHub } from "./support/hub.ts";
 
 const e = env as unknown as Env & { TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
 
@@ -34,6 +37,8 @@ const SENDER = "stranger@elsewhere.com";
 
 async function reset(): Promise<void> {
   await e.DB.batch([
+    e.DB.prepare("DELETE FROM reminder"),
+    e.DB.prepare("DELETE FROM rule_send_log"),
     e.DB.prepare("DELETE FROM thread_folder"),
     e.DB.prepare("DELETE FROM message_label"),
     e.DB.prepare("DELETE FROM message"),
@@ -86,12 +91,22 @@ interface StubMessage extends ForwardableEmailMessage {
   rejected?: string;
 }
 
-function stubInbound(opts: { from: string; to: string; raw?: string }): StubMessage {
+function stubInbound(opts: {
+  from: string;
+  to: string;
+  raw?: string;
+  subject?: string;
+}): StubMessage {
   const raw =
     opts.raw ??
-    [`From: Stranger <${opts.from}>`, `To: Me <${opts.to}>`, `Subject: Hello`, ``, `body`, ``].join(
-      "\r\n",
-    );
+    [
+      `From: Stranger <${opts.from}>`,
+      `To: Me <${opts.to}>`,
+      `Subject: ${opts.subject ?? "Hello"}`,
+      ``,
+      `body`,
+      ``,
+    ].join("\r\n");
   const stream = new Response(raw).body;
   if (!stream) throw new Error("no stream");
   const stub = {
@@ -145,6 +160,31 @@ describe("handleInbound — rules engine", () => {
     expect(links.map((l) => l.labelId)).toEqual([LABEL_ID]);
   });
 
+  it("labels a redelivered alias copy by its own envelope recipient", async () => {
+    await addRule({
+      name: "label-alias",
+      conditions: [{ field: "deliveredTo", op: "equals", value: "me+sales@example.com" }],
+      actions: [{ type: "applyLabel", labelId: LABEL_ID }],
+    });
+    const raw = [
+      `From: Stranger <${SENDER}>`,
+      `To: Me <${ADDRESS}>`,
+      "Subject: Twice",
+      "Message-ID: <alias-1@elsewhere.com>",
+      "",
+      "body",
+      "",
+    ].join("\r\n");
+    await handleInbound(stubInbound({ from: SENDER, to: ADDRESS, raw }), e);
+    await handleInbound(stubInbound({ from: SENDER, to: "me+sales@example.com", raw }), e);
+
+    const row = await onlyMessage();
+    const links = await db.query.messageLabel.findMany({
+      where: eq(messageLabel.messageId, row.id),
+    });
+    expect(links.map((l) => l.labelId)).toEqual([LABEL_ID]);
+  });
+
   it("files the thread into the creator's folder on moveFolder", async () => {
     await addRule({
       name: "file-archive",
@@ -178,6 +218,22 @@ describe("handleInbound — rules engine", () => {
     expect(row.flags & Flag.SEEN).toBe(Flag.SEEN);
     const th = (await db.query.thread.findMany({ where: eq(thread.id, row.threadId) }))[0]!;
     expect(th.unreadCount).toBe(0);
+  });
+
+  it("announces rule-auto-read mail quietly, other mail with notify", async () => {
+    await addRule({
+      name: "auto-read",
+      conditions: [{ field: "subject", op: "contains", value: "quiet" }],
+      actions: [{ type: "markRead" }],
+    });
+    const got = await captureHub([OWNER_ID], async () => {
+      await handleInbound(stubInbound({ from: SENDER, to: ADDRESS, subject: "quiet one" }), e);
+      await handleInbound(stubInbound({ from: SENDER, to: ADDRESS, subject: "loud one" }), e);
+    });
+    const announced = got[OWNER_ID]!.flatMap((evt) =>
+      evt.type === "new_message" ? [evt.notify] : [],
+    );
+    expect(announced).toEqual([false, true]);
   });
 
   it("files to spam on markSpam even for an authenticated new thread", async () => {
@@ -271,5 +327,171 @@ describe("handleInbound — rules engine", () => {
       where: eq(messageLabel.messageId, row.id),
     });
     expect(links).toHaveLength(0);
+  });
+});
+
+describe("globMatch", () => {
+  it.each([
+    ["line one\nline two\nclick to unsubscribe here", "*unsubscribe*", true],
+    ["invoice paid", "invoice*paid", true],
+    ["invoice paid", "invoice?paid", true],
+    ["invoice  paid", "invoice?paid", false],
+    ["abc", "a*b*c", true],
+    ["abc", "ab*bc", false],
+    ["abc", "abc", true],
+    ["abcd", "abc", false],
+    ["", "*", true],
+    ["axbxc", "*x?x*", true],
+  ])("%j ~ %j is %s", (text, glob, want) => {
+    expect(globMatch(text, glob)).toBe(want);
+  });
+
+  it("stays fast on a sender-controlled body with many partial matches", () => {
+    const body = "invoice paid ".repeat(1300);
+    const started = Date.now();
+    expect(globMatch(body, "*invoice*paid*due*")).toBe(false);
+    expect(Date.now() - started).toBeLessThan(100);
+  });
+});
+
+function withEmail(): { mailEnv: Env; sent: string[] } {
+  const sent: string[] = [];
+  const send = async (m: { to: string }) => {
+    sent.push(m.to);
+  };
+  return { mailEnv: { ...e, EMAIL: { send } as unknown as Env["EMAIL"] } as Env, sent };
+}
+
+describe("handleInbound — rule wildcards, sends and follow-ups", () => {
+  const sends: RuleAction[] = [
+    { type: "forward", to: "me@personal.example" },
+    { type: "autoReply", body: "Away" },
+  ];
+
+  it("matches a body wildcard across lines", async () => {
+    await addRule({
+      name: "news",
+      conditions: [{ field: "body", op: "wildcard", value: "*unsubscribe*" }],
+      actions: [{ type: "applyLabel", labelId: LABEL_ID }],
+    });
+    const raw = [
+      `From: ${SENDER}`,
+      `To: ${ADDRESS}`,
+      "Subject: Weekly",
+      "",
+      "Line one",
+      "Line two",
+      "Click to unsubscribe.",
+      "",
+    ].join("\r\n");
+    await handleInbound(stubInbound({ from: SENDER, to: ADDRESS, raw }), e);
+    const row = await onlyMessage();
+    const links = await db.query.messageLabel.findMany({
+      where: eq(messageLabel.messageId, row.id),
+    });
+    expect(links.map((l) => l.labelId)).toEqual([LABEL_ID]);
+  });
+
+  it("forwards and auto-replies to ordinary mail", async () => {
+    await addRule({
+      name: "away",
+      conditions: [{ field: "from", op: "contains", value: "@" }],
+      actions: sends,
+    });
+    const { mailEnv, sent } = withEmail();
+    await handleInbound(stubInbound({ from: SENDER, to: ADDRESS }), mailEnv);
+    expect(sent.toSorted()).toEqual(["me@personal.example", SENDER]);
+  });
+
+  it("neither forwards nor answers mail a rule files as spam", async () => {
+    await addRule({
+      name: "away",
+      conditions: [{ field: "from", op: "contains", value: "@" }],
+      actions: [{ type: "markSpam" }, ...sends],
+    });
+    const { mailEnv, sent } = withEmail();
+    await handleInbound(stubInbound({ from: SENDER, to: ADDRESS }), mailEnv);
+    expect(sent).toEqual([]);
+  });
+
+  it("does not auto-reply to a From that failed DMARC", async () => {
+    await addRule({
+      name: "away",
+      conditions: [{ field: "from", op: "contains", value: "@" }],
+      actions: sends,
+    });
+    const raw = [
+      "Authentication-Results: mx.example.com; dmarc=fail header.from=elsewhere.com",
+      `From: ${SENDER}`,
+      `To: ${ADDRESS}`,
+      "Subject: Hello",
+      "",
+      "body",
+      "",
+    ].join("\r\n");
+    const { mailEnv, sent } = withEmail();
+    await handleInbound(stubInbound({ from: SENDER, to: ADDRESS, raw }), mailEnv);
+    expect(sent).toEqual(["me@personal.example"]);
+  });
+
+  it("an out-of-office reply leaves a follow-up pending; a real reply cancels it", async () => {
+    const threadId = crypto.randomUUID();
+    await db.insert(thread).values({
+      id: threadId,
+      mailboxId: MAILBOX_ID,
+      subject: "Proposal",
+      subjectNorm: "proposal",
+      lastMsgAt: new Date(),
+      msgCount: 1,
+      participants: [{ address: ADDRESS }, { address: SENDER }],
+    });
+    await db.insert(message).values({
+      id: crypto.randomUUID(),
+      mailboxId: MAILBOX_ID,
+      threadId,
+      direction: "out",
+      messageIdHdr: "<sent-1@example.com>",
+      fromAddr: ADDRESS,
+      subject: "Proposal",
+    });
+    await db.insert(reminder).values({
+      id: "rem-1",
+      userId: OWNER_ID,
+      mailboxId: MAILBOX_ID,
+      threadId,
+      kind: "follow_up",
+      remindAt: new Date(Date.now() + 86_400_000),
+    });
+    const reply = (subject: string, extra: string[]) =>
+      [
+        `From: ${SENDER}`,
+        `To: ${ADDRESS}`,
+        `Subject: ${subject}`,
+        "In-Reply-To: <sent-1@example.com>",
+        ...extra,
+        "",
+        "body",
+        "",
+      ].join("\r\n");
+    const status = async () =>
+      (await db.query.reminder.findFirst({ where: eq(reminder.id, "rem-1") }))?.status;
+
+    await handleInbound(
+      stubInbound({
+        from: SENDER,
+        to: ADDRESS,
+        raw: reply("Automatic reply: Proposal", ["Auto-Submitted: auto-replied"]),
+      }),
+      e,
+    );
+    expect(await status()).toBe("pending");
+
+    await handleInbound(
+      stubInbound({ from: SENDER, to: ADDRESS, raw: reply("Re: Proposal", []) }),
+      e,
+    );
+    expect(await status()).toBe("cancelled");
+    const rows = await db.query.message.findMany({ where: eq(message.threadId, threadId) });
+    expect(rows).toHaveLength(3);
   });
 });

@@ -1,7 +1,6 @@
 import { NOTIFY_LEVELS } from "@cfmail/db/enums";
 import { mailboxNotify, pushSubscription } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
-import { zValidator } from "@hono/zod-validator";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -11,6 +10,7 @@ import { getOrCreateVapid } from "../mail/push.ts";
 import { requireUser } from "../middleware.ts";
 import { requirePerm } from "../permissions.ts";
 import { isBlockedHost } from "../ssrf.ts";
+import { validate } from "./util.ts";
 
 // Push endpoints are always public HTTPS hosts handed out by a browser push
 // service. Reject anything else at registration so the fan-out fetch can never
@@ -55,7 +55,7 @@ export function pushRoutes() {
     })
 
     // Register (or refresh) this device's push subscription for the current user.
-    .post("/subscribe", zValidator("json", subscribeBody), async (c) => {
+    .post("/subscribe", validate("json", subscribeBody), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const body = c.req.valid("json");
@@ -76,7 +76,7 @@ export function pushRoutes() {
       return c.json({ ok: true });
     })
 
-    .post("/unsubscribe", zValidator("json", z.object({ endpoint: z.string() })), async (c) => {
+    .post("/unsubscribe", validate("json", z.object({ endpoint: z.string() })), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const { endpoint } = c.req.valid("json");
@@ -87,7 +87,8 @@ export function pushRoutes() {
     })
 
     // Per-mailbox notification config for this user. Each tier (high/normal/low)
-    // maps to a style; an absent mailbox means off.
+    // maps to a style. Web Push treats an absent mailbox as off; iOS, which
+    // raises its own alerts, treats it as never configured.
     .get("/mailboxes", async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
@@ -103,19 +104,14 @@ export function pushRoutes() {
       return c.json({ configs: rows });
     })
 
-    .put("/mailboxes/:id", zValidator("json", configBody), async (c) => {
+    .put("/mailboxes/:id", validate("json", configBody), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const id = c.req.param("id");
       const cfg = c.req.valid("json");
       await requirePerm(db, u.id, id, Perm.READ);
-      // All-none means "off" — drop the row so it no longer notifies.
-      if (cfg.high === "none" && cfg.normal === "none" && cfg.low === "none") {
-        await db
-          .delete(mailboxNotify)
-          .where(and(eq(mailboxNotify.mailboxId, id), eq(mailboxNotify.userId, u.id)));
-        return c.json({ ok: true });
-      }
+      // All-none is stored, not dropped: iOS alerts by default for a mailbox with
+      // no row, so "silent" has to be a saved choice.
       await db
         .insert(mailboxNotify)
         .values({ mailboxId: id, userId: u.id, ...cfg })

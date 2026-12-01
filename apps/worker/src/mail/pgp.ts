@@ -4,6 +4,7 @@
 // threading keep working on plaintext. This is NOT end-to-end — the server can
 // read mail. See AGENTS.md invariant 7.
 import type * as OpenPGP from "openpgp";
+import { type MimePart, parseMimeTree } from "../imap/mime-tree.ts";
 
 // openpgp is ~377 KB and PGP is opt-in per mailbox, so most isolates never run
 // it. Load it lazily (cached) to keep it out of cold-start top-level eval.
@@ -106,10 +107,24 @@ export async function readPublicKeyInfo(armored: string): Promise<PublicKeyInfo>
   return keyInfo(await openpgp.readKey({ armoredKey: armored }));
 }
 
-// Same, from a binary key (e.g. a WKD response body, which is not armored).
-export async function readPublicKeyInfoBinary(bytes: Uint8Array): Promise<PublicKeyInfo> {
+// Every public key in a binary keyring (a WKD response body, which is not
+// armored and may carry several keys).
+export async function readPublicKeyInfosBinary(bytes: Uint8Array): Promise<PublicKeyInfo[]> {
   const openpgp = await loadPgp();
-  return keyInfo(await openpgp.readKey({ binaryKey: bytes }));
+  const keys = await openpgp.readKeys({ binaryKeys: bytes });
+  return Promise.all(keys.filter((k) => !k.isPrivate()).map(keyInfo));
+}
+
+// Whether openpgp would encrypt to this key right now: it parses, is neither
+// expired nor revoked, and has a valid encryption (sub)key.
+export async function canEncryptTo(armored: string): Promise<boolean> {
+  const openpgp = await loadPgp();
+  try {
+    await (await openpgp.readKey({ armoredKey: armored })).getEncryptionKey();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function keyInfo(key: OpenPGP.Key): Promise<PublicKeyInfo> {
@@ -154,9 +169,15 @@ export interface PgpShape {
   mime: boolean;
 }
 
-// Look at the raw .eml to classify PGP/MIME (RFC 3156) and inline PGP. postal-
-// mime flattens signed/encrypted parts, so we inspect the raw bytes ourselves.
-export function detectPgp(rawText: string): PgpShape {
+const BEGIN_MESSAGE = "-----BEGIN PGP MESSAGE-----";
+const BEGIN_SIGNED = "-----BEGIN PGP SIGNED MESSAGE-----";
+
+// Classify PGP/MIME (RFC 3156) from the raw .eml's top-level Content-Type, which
+// postal-mime flattens away. Inline PGP counts only when the transfer-decoded
+// text body (`text`) starts with the armor: armor quoted in a reply, forwarded
+// under the forwarder's own text, or sitting in an attachment is not this
+// message's PGP.
+export function detectPgp(rawText: string, text?: string | null): PgpShape {
   const { headers } = splitHeadersBody(rawText);
   const ct = (headerValue(headers, "content-type") ?? "").toLowerCase();
   if (ct.includes("multipart/encrypted") && ct.includes("application/pgp-encrypted")) {
@@ -165,11 +186,9 @@ export function detectPgp(rawText: string): PgpShape {
   if (ct.includes("multipart/signed") && ct.includes("application/pgp-signature")) {
     return { encrypted: false, signed: true, mime: true };
   }
-  // Inline PGP in the body.
-  if (rawText.includes("-----BEGIN PGP MESSAGE-----"))
-    return { encrypted: true, signed: false, mime: false };
-  if (rawText.includes("-----BEGIN PGP SIGNED MESSAGE-----"))
-    return { encrypted: false, signed: true, mime: false };
+  const body = text?.trimStart() ?? "";
+  if (body.startsWith(BEGIN_MESSAGE)) return { encrypted: true, signed: false, mime: false };
+  if (body.startsWith(BEGIN_SIGNED)) return { encrypted: false, signed: true, mime: false };
   return { encrypted: false, signed: false, mime: false };
 }
 
@@ -294,25 +313,32 @@ export interface DecryptResult {
   // signed-only (nothing to substitute) or decryption failed.
   decryptedRaw: string | null;
   // True when `decryptedRaw` is a full MIME entity (PGP/MIME) needing a re-parse;
-  // false when it's inline-PGP plaintext that should be used as the body verbatim.
+  // false when it's the text body with its inline-PGP block replaced by the
+  // plaintext, to be used as the text body verbatim.
   decryptedMime: boolean;
 }
 
+// `text` is the transfer-decoded text/plain body (postal-mime's `text`); inline
+// PGP is read from it, never from the raw bytes, which may still be QP/base64.
 export async function decryptVerify(args: {
   rawText: string;
+  text?: string | null;
   privArmored: string;
   passphrase: string;
   senderPublicKey?: string | null;
 }): Promise<DecryptResult> {
   const { rawText, privArmored, passphrase, senderPublicKey } = args;
+  const text = args.text ?? "";
   const openpgp = await loadPgp();
-  const shape = detectPgp(rawText);
+  const shape = detectPgp(rawText, text);
   const verificationKeys = await readVerificationKeys(senderPublicKey);
   const haveKey = verificationKeys.length > 0;
 
   if (shape.encrypted) {
-    const armored = extractArmored(rawText, "MESSAGE");
-    if (!armored) return failed(true, false);
+    const source = shape.mime ? rawText : text;
+    const block = armoredRange(source, "MESSAGE");
+    if (!block) return failed(true, false);
+    const armored = source.slice(block.start, block.end);
     try {
       const priv = await unlockPrivate(privArmored, passphrase);
       const { data, signatures } = await openpgp.decrypt({
@@ -320,13 +346,17 @@ export async function decryptVerify(args: {
         decryptionKeys: [priv],
         ...(haveKey ? { verificationKeys } : {}),
       });
-      const v = await checkSignatures(signatures, haveKey);
+      const v = await checkSignatures(signatures, verificationKeys);
+      const plain = typeof data === "string" ? data : null;
       return {
         encrypted: true,
         signed: v.signed,
         verify: v.verify,
         signedBy: v.signedBy,
-        decryptedRaw: typeof data === "string" ? data : null,
+        decryptedRaw:
+          plain === null || shape.mime
+            ? plain
+            : text.slice(0, block.start) + plain + text.slice(block.end),
         decryptedMime: shape.mime,
       };
     } catch {
@@ -336,51 +366,39 @@ export async function decryptVerify(args: {
 
   if (shape.signed) {
     // Without the sender's public key we can't verify — record it as signed/unknown.
-    if (!haveKey) {
-      return {
-        encrypted: false,
-        signed: true,
-        verify: "unknown",
-        signedBy: null,
-        decryptedRaw: null,
-        decryptedMime: false,
-      };
-    }
+    if (!haveKey) return failed(false, true);
     try {
-      const { content, signature } = splitSignedParts(rawText);
-      if (!content || !signature) {
-        return {
-          encrypted: false,
-          signed: true,
-          verify: "unknown",
-          signedBy: null,
-          decryptedRaw: null,
-          decryptedMime: false,
-        };
+      let vr: Awaited<ReturnType<typeof openpgp.verify>>;
+      if (shape.mime) {
+        const { content, signature } = splitSignedParts(rawText);
+        if (!content || !signature) return failed(false, true);
+        vr = await openpgp.verify({
+          message: await openpgp.createMessage({ text: content }),
+          signature: await openpgp.readSignature({ armoredSignature: signature }),
+          verificationKeys,
+        });
+      } else {
+        const block = armoredRange(text, "SIGNED MESSAGE", "SIGNATURE");
+        if (!block) return failed(false, true);
+        vr = await openpgp.verify({
+          message: await openpgp.readCleartextMessage({
+            cleartextMessage: text.slice(block.start, block.end),
+          }),
+          verificationKeys,
+        });
       }
-      const vr = await openpgp.verify({
-        message: await openpgp.createMessage({ text: content }),
-        signature: await openpgp.readSignature({ armoredSignature: signature }),
-        verificationKeys,
-      });
-      const v = await checkSignatures(vr.signatures, true);
+      const v = await checkSignatures(vr.signatures, verificationKeys);
       return {
         encrypted: false,
         signed: true,
-        verify: v.verify,
+        verify:
+          v.verify === "bad" && !shape.mime && !signedTextIntact(rawText) ? "unknown" : v.verify,
         signedBy: v.signedBy,
         decryptedRaw: null,
         decryptedMime: false,
       };
     } catch {
-      return {
-        encrypted: false,
-        signed: true,
-        verify: "unknown",
-        signedBy: null,
-        decryptedRaw: null,
-        decryptedMime: false,
-      };
+      return failed(false, true);
     }
   }
 
@@ -392,6 +410,28 @@ export async function decryptVerify(args: {
     decryptedRaw: null,
     decryptedMime: false,
   };
+}
+
+// Inline signatures are checked against postal-mime's text, which is charset-
+// decoded and format=flowed-unfolded. Only a UTF-8/ASCII, non-flowed text part
+// is still the text that was signed, so only there is a failure a forgery.
+function signedTextIntact(rawText: string): boolean {
+  const texts: MimePart[] = [];
+  const walk = (p: MimePart): void => {
+    for (const c of p.children) walk(c);
+    if (!p.children.length && p.type === "text" && p.subtype === "plain") {
+      if (p.disposition?.type !== "attachment") texts.push(p);
+    }
+  };
+  walk(parseMimeTree(new TextEncoder().encode(rawText)));
+  return (
+    texts.length > 0 &&
+    texts.every(
+      (p) =>
+        /^(utf-?8|us-ascii|ascii)$/i.test(p.params.charset ?? "us-ascii") &&
+        p.params.format?.toLowerCase() !== "flowed",
+    )
+  );
 }
 
 async function readVerificationKeys(armored?: string | null): Promise<OpenPGP.PublicKey[]> {
@@ -415,19 +455,26 @@ function failed(encrypted: boolean, signed: boolean): DecryptResult {
   };
 }
 
+// "bad" is reserved for a signature that fails cryptographically against the
+// key that made it. One from a key we don't hold (a rotated key, a different
+// stored key) is "unknown".
 async function checkSignatures(
-  signatures: { keyID: { toHex(): string }; verified: Promise<boolean> }[],
-  haveKey: boolean,
+  signatures: { keyID: OpenPGP.KeyID; verified: Promise<boolean> }[],
+  keys: OpenPGP.PublicKey[],
 ): Promise<{
   signed: boolean;
   verify: "good" | "bad" | "unknown" | null;
   signedBy: string | null;
 }> {
   if (!signatures.length) return { signed: false, verify: null, signedBy: null };
-  const signedBy = signatures[0]?.keyID.toHex() ?? null;
-  if (!haveKey) return { signed: true, verify: "unknown", signedBy };
+  const sig = signatures[0]!;
+  const signedBy = sig.keyID.toHex();
+  const wildcard = /^0+$/.test(signedBy);
+  if (wildcard || !keys.some((k) => k.getKeys(sig.keyID).length > 0)) {
+    return { signed: true, verify: "unknown", signedBy };
+  }
   try {
-    await signatures[0]!.verified;
+    await sig.verified;
     return { signed: true, verify: "good", signedBy };
   } catch {
     return { signed: true, verify: "bad", signedBy };
@@ -604,24 +651,31 @@ function splitParts(body: string, boundary: string): string[] {
   const delim = `--${boundary}`;
   const out: string[] = [];
   const segments = body.split(delim);
-  for (const seg of segments) {
-    if (seg === "" || seg.startsWith("--")) continue; // preamble / closing
+  // segments[0] is the preamble ("This is an OpenPGP/MIME signed message…").
+  for (const seg of segments.slice(1)) {
+    if (seg.startsWith("--")) continue; // closing delimiter
     // Strip the leading CRLF after the boundary and the trailing CRLF before the next.
     out.push(seg.replace(/^\r?\n/, "").replace(/\r?\n$/, ""));
   }
   return out;
 }
 
-function extractArmored(
+// Offsets of the first armored block of `kind` (a cleartext-signed block opens
+// with SIGNED MESSAGE and closes with SIGNATURE).
+function armoredRange(
   raw: string,
-  kind: "MESSAGE" | "SIGNATURE" | "PUBLIC KEY BLOCK",
-): string | null {
-  const begin = `-----BEGIN PGP ${kind}-----`;
-  const end = `-----END PGP ${kind}-----`;
-  const i = raw.indexOf(begin);
-  const j = raw.indexOf(end);
-  if (i === -1 || j === -1) return null;
-  return raw.slice(i, j + end.length);
+  kind: "MESSAGE" | "SIGNATURE" | "PUBLIC KEY BLOCK" | "SIGNED MESSAGE",
+  endKind: string = kind,
+): { start: number; end: number } | null {
+  const end = `-----END PGP ${endKind}-----`;
+  const start = raw.indexOf(`-----BEGIN PGP ${kind}-----`);
+  const j = start === -1 ? -1 : raw.indexOf(end, start);
+  return j === -1 ? null : { start, end: j + end.length };
+}
+
+function extractArmored(raw: string, kind: "SIGNATURE" | "PUBLIC KEY BLOCK"): string | null {
+  const r = armoredRange(raw, kind);
+  return r ? raw.slice(r.start, r.end) : null;
 }
 
 // Pull an armored public key out of a raw message (attached or inline), for TOFU

@@ -10,7 +10,8 @@ Miniflare DB), with Better Auth replaced by a one-line fixture.
 
 - injects `db` + the given session `user` onto the context (what `sessionMiddleware`
   would set, minus the Better Auth round-trip), and
-- mirrors the production `onError` shape so bodies are `{ error }` with the right status.
+- installs the production `onApiError` (api/util.ts), so bodies are the real
+  `{ error, code, issues? }` envelope with the right status.
 
 `request(app, method, path, body?)` fires a request; `body` is JSON-encoded when an
 object. Returns a `Response`.
@@ -42,6 +43,9 @@ two mailboxes (`MAILBOX_ID`, `OTHER_MAILBOX_ID`) both owned by `owner`.
 - `member`/`outsider` hold no perms until you call `grantMember(db, perms, mailboxId?, userId?)`.
 - `seedThread(db, mailboxId?, overrides?)` inserts a thread + one inbound message.
 - `seedContactKey(...)` for PGP-contact rows.
+
+`support/hub.ts`: `captureHub(userIds, fn)` returns exactly the hub events each user's
+stream received while `fn` ran — use it to assert realtime fan-out (who hears what).
 
 ## Conventions
 

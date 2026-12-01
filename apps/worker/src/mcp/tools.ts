@@ -154,7 +154,9 @@ export const TOOLS: McpTool[] = [
       view: z
         .enum(["inbox", "spam", "trash", "all"])
         .default("inbox")
-        .describe("Which threads to list. 'inbox' excludes Spam and Trash."),
+        .describe(
+          "Which threads to list. 'inbox' matches the app's Inbox: received mail not in Spam or Trash and not filed into a folder. 'trash' includes threads with individually trashed messages.",
+        ),
       ...paging,
     }),
     perm: Perm.READ,
@@ -167,7 +169,7 @@ export const TOOLS: McpTool[] = [
     name: "read_thread",
     title: "Read thread",
     description:
-      "Read a whole conversation: each message's sender, recipients, date, attachment list and body. Bodies are plain text; long ones are truncated and flagged with bodyTruncated.",
+      "Read a whole conversation: each message's sender, recipients, date, attachment list and body. Bodies are plain text; long ones are truncated and flagged with bodyTruncated. A long thread returns its newest 50 messages, oldest first, and olderOmitted counts the earlier ones left out.",
     schema: z.object({
       threadId: z.string().min(1).describe("Thread id from list_threads or search_mail."),
     }),
@@ -224,7 +226,7 @@ export const TOOLS: McpTool[] = [
     name: "reply_to_thread",
     title: "Reply to thread",
     description:
-      "Reply to the newest message in a thread from the mailbox the thread belongs to, keeping its subject and threading headers so the reply lands in the same conversation. Delivers real email immediately — confirm with the user first.",
+      "Reply to the newest message in a thread from the mailbox the thread belongs to, keeping its subject and threading headers so the reply lands in the same conversation. The reply goes to that message's replyTo addresses (as read_thread shows them) when it has any, else to its from; for a message the mailbox sent, to its original recipients. replyAll also copies the rest of the To/Cc (and the from, when replyTo redirected the reply). Delivers real email immediately — confirm the actual recipients with the user first.",
     schema: z.object({
       threadId: z.string().min(1),
       text: z.string().min(1).max(1_000_000).describe("Plain-text body of the reply."),

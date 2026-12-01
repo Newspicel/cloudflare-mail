@@ -27,6 +27,7 @@ import { type MimePart, parseMimeTree } from "./mime-tree.ts";
 import {
   astring,
   bytesToString,
+  type Command,
   decodeMutf7,
   encodeMutf7,
   expandSequenceSet,
@@ -41,6 +42,7 @@ import {
   parseDateTime,
   readCommand,
   type Tok,
+  tagOf,
   tokAtom,
   tokenize,
   tokList,
@@ -79,6 +81,9 @@ const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 // While IDLE, re-reconcile on a timer too: peers' changes that aren't broadcast
 // to this user (another member trashing a thread) surface within this window.
 const IDLE_POLL_MS = 3 * 60 * 1000;
+// How stale the session's login may get before a command (or an IDLE wake)
+// re-confirms the app password, the user and their mailbox access.
+const ACCESS_RECHECK_MS = 30 * 1000;
 const NON_APPEND_LITERAL_MAX = 64 * 1024;
 const IMAP_FLAG_BITS = Flag.SEEN | Flag.STARRED | Flag.DELETED | Flag.DRAFT;
 // Commands that need a selected mailbox. Anything outside this set (and the
@@ -116,6 +121,7 @@ export class ImapSession {
   private readonly reader: LineReader;
   private readonly writer: WritableStreamDefaultWriter<Uint8Array>;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private accessCheckedAt = 0;
 
   constructor(
     private readonly socket: SessionSocket,
@@ -175,60 +181,68 @@ export class ImapSession {
 
   // Next full command, or null when the peer disconnected or went silent past
   // the autologout window.
-  private async readNext(): Promise<Uint8Array | null> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), IDLE_TIMEOUT_MS);
-    });
-    try {
-      const result = await Promise.race([
-        readCommand(
-          this.reader,
-          () => this.send("+ Ready for literal data"),
-          (acc, size) => size <= (isAppendLine(acc) ? MAX_EMAIL_BYTES : NON_APPEND_LITERAL_MAX),
-        ),
-        timeout,
-      ]);
-      if (result === "timeout") {
-        await this.send("* BYE Autologout; idle for too long");
-        return null;
+  private async readNext(): Promise<Command | null> {
+    for (;;) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), IDLE_TIMEOUT_MS);
+      });
+      try {
+        const result = await Promise.race([
+          readCommand(
+            this.reader,
+            () => this.send("+ Ready for literal data"),
+            (line, size) => size <= (isAppendLine(line) ? MAX_EMAIL_BYTES : NON_APPEND_LITERAL_MAX),
+          ),
+          timeout,
+        ]);
+        if (result === "timeout") {
+          await this.send("* BYE Autologout; idle for too long");
+          return null;
+        }
+        return result;
+      } catch (err) {
+        // The literal was refused before its data was sent, or drained: the
+        // tagged NO completes the command and the connection carries on.
+        if (err instanceof LiteralTooLarge) {
+          await this.send(`${err.tag ?? "*"} NO [TOOBIG] literal too large`);
+          continue;
+        }
+        if (err instanceof ProtocolError) {
+          if (err.fatal) await this.send(`* BYE ${err.message}`);
+          await this.send(`${err.tag ?? "*"} BAD ${err.message}`);
+          if (err.fatal) return null;
+          continue;
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      return result;
-    } catch (err) {
-      if (err instanceof LiteralTooLarge) {
-        // The client hasn't sent the literal yet (no continuation was given),
-        // so it's safe to reject and keep the connection.
-        await this.send("* NO [TOOBIG] literal too large");
-        return this.readNext();
-      }
-      if (err instanceof ProtocolError) {
-        await this.send(`* BAD ${err.message}`);
-        return this.readNext();
-      }
-      throw err;
-    } finally {
-      if (timer) clearTimeout(timer);
     }
   }
 
   // ─── Dispatch ─────────────────────────────────────────────────────────────
 
-  private async handle(buf: Uint8Array): Promise<void> {
+  private async handle(cmd: Command): Promise<void> {
     let toks: Tok[];
     try {
-      toks = tokenize(buf);
+      toks = tokenize(cmd.text, cmd.literals);
     } catch (err) {
-      await this.send(`* BAD ${err instanceof Error ? err.message : "parse error"}`);
+      const msg = err instanceof Error ? err.message : "parse error";
+      await this.send(`${tagOf(cmd.text) ?? "*"} BAD ${msg}`);
       return;
     }
     const tag = tokAtom(toks[0]);
     const name = tokAtom(toks[1])?.toUpperCase();
     if (!tag || !name) {
-      await this.send("* BAD Invalid command");
+      await this.send(`${tagOf(cmd.text) ?? "*"} BAD Invalid command`);
       return;
     }
     const args = toks.slice(2);
     try {
+      if (this.state === "auth" && name !== "LOGOUT" && !(await this.accessHolds())) {
+        return await this.revoked();
+      }
       await this.dispatch(tag, name, args);
     } catch (err) {
       if (err instanceof ConnectionClosed) throw err;
@@ -245,6 +259,10 @@ export class ImapSession {
         return;
       }
       if (err instanceof ProtocolError) {
+        if (err.fatal) {
+          await this.send(`* BYE ${err.message}`);
+          this.state = "logout";
+        }
         await this.tagged(tag, "BAD", err.message);
         return;
       }
@@ -358,8 +376,13 @@ export class ImapSession {
             return this.tagged(tag, "NO", "[CANNOT] COPY is not supported; use MOVE");
           case "MOVE":
             return this.cmdMove(tag, rest, true);
-          case "EXPUNGE":
-            return this.cmdExpunge(tag, tokString(rest[0]));
+          case "EXPUNGE": {
+            const set = tokString(rest[0]);
+            if (set === null || !isSequenceSet(set)) {
+              return this.tagged(tag, "BAD", "UID EXPUNGE needs a UID set");
+            }
+            return this.cmdExpunge(tag, set);
+          }
           default:
             return this.tagged(tag, "BAD", "Unknown UID command");
         }
@@ -412,9 +435,25 @@ export class ImapSession {
     if (!login) return this.tagged(tag, "NO", "[AUTHENTICATIONFAILED] Invalid credentials");
     this.store = new ImapStore(this.env, this.db, login);
     this.state = "auth";
+    this.accessCheckedAt = Date.now();
     this.hub = new HubListener(this.env, login.userId, login.mailboxId);
     this.hub.start();
     await this.tagged(tag, "OK", `[CAPABILITY ${AUTH_CAPS.join(" ")}] Logged in`);
+  }
+
+  // A login is checked once, but a session can outlive a revoked app password,
+  // a removed share or a ban by days: re-confirm it on a throttle and adopt the
+  // current perms (a WRITE downgrade then refuses the next mutation).
+  private async accessHolds(): Promise<boolean> {
+    if (Date.now() - this.accessCheckedAt < ACCESS_RECHECK_MS) return true;
+    if (!(await this.store!.revalidate())) return false;
+    this.accessCheckedAt = Date.now();
+    return true;
+  }
+
+  private async revoked(): Promise<void> {
+    await this.send("* BYE Access revoked");
+    this.state = "logout";
   }
 
   // ─── Folder commands ──────────────────────────────────────────────────────
@@ -429,6 +468,9 @@ export class ImapSession {
     this.selected = null;
     const ref = await this.folderArg(args[0]);
     if (!ref) return this.tagged(tag, "NO", "[NONEXISTENT] No such mailbox");
+    // Clear the hub latch before the snapshot: an event landing during the load
+    // must still wake the IDLE that follows.
+    this.hub?.take();
     const view = await this.store!.loadView(ref);
     this.selected = { view, readOnly };
     const unseenIdx = view.entries.findIndex((e) => !(e.msg.flags & Flag.SEEN));
@@ -443,7 +485,6 @@ export class ImapSession {
     if (unseenIdx !== -1) await this.send(`* OK [UNSEEN ${unseenIdx + 1}] First unseen`);
     await this.send(`* OK [UIDVALIDITY ${view.state.uidValidity}] UIDs valid`);
     await this.send(`* OK [UIDNEXT ${view.state.uidNext}] Predicted next UID`);
-    this.hub?.take();
     await this.tagged(
       tag,
       "OK",
@@ -503,6 +544,18 @@ export class ImapSession {
     }
     const listVerb = verb === "LSUB" ? "LSUB" : "LIST";
     const folders = await this.store!.listFolders();
+    const names = new Set(folders.map((f) => f.name));
+    const hasChildren = (name: string) => folders.some((f) => f.name.startsWith(name + DELIM));
+    // "Work/Projects" without a "Work" folder: the parent level is listed as
+    // \Noselect so hierarchy-walking clients find the child.
+    const implied = new Set<string>();
+    for (const f of folders) {
+      const levels = f.name.split(DELIM);
+      for (let n = 1; n < levels.length; n++) {
+        const parent = levels.slice(0, n).join(DELIM);
+        if (parent && !names.has(parent)) implied.add(parent);
+      }
+    }
     for (const pattern of patterns) {
       const full = decodeMutf7(ref) + decodeMutf7(pattern);
       if (full === "") {
@@ -511,7 +564,7 @@ export class ImapSession {
       }
       for (const f of folders) {
         if (!matchesPattern(f.name, full, DELIM)) continue;
-        const attrs = ["\\HasNoChildren"];
+        const attrs = [hasChildren(f.name) ? "\\HasChildren" : "\\HasNoChildren"];
         const special = specialUseOf(f);
         if (special) attrs.push(special);
         await this.send(
@@ -519,6 +572,13 @@ export class ImapSession {
           astring(encodeMutf7(f.name)),
         );
         if (statusItems) await this.sendStatus(f, statusItems);
+      }
+      for (const name of implied) {
+        if (!matchesPattern(name, full, DELIM)) continue;
+        await this.send(
+          `* ${listVerb} (\\Noselect \\HasChildren) "${DELIM}" `,
+          astring(encodeMutf7(name)),
+        );
       }
     }
     await this.tagged(tag, "OK", `${verb} completed`);
@@ -620,7 +680,9 @@ export class ImapSession {
       // The DONE read is still outstanding, so a failed reconcile must not
       // unwind past this loop (that would leave two readers on the socket).
       try {
+        if (!(await this.accessHolds())) return await this.revoked();
         await this.sync();
+        if (this.state === "logout") return;
       } catch (err) {
         if (err instanceof ConnectionClosed) throw err;
         console.error("imap idle sync failed", err);
@@ -677,8 +739,17 @@ export class ImapSession {
     return seqs.map((n) => entries[n - 1]!);
   }
 
+  // Entries are sorted by UID, so a sequence number is a binary search away.
   private seqOf(entry: UidEntry): number {
-    return this.selected!.view.entries.indexOf(entry) + 1;
+    const entries = this.selected!.view.entries;
+    let lo = 0;
+    let hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (entries[mid]!.uid < entry.uid) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo + 1;
   }
 
   private async cmdSearch(tag: string, args: Tok[], uid: boolean): Promise<void> {
@@ -695,6 +766,8 @@ export class ImapSession {
     const hits = await evaluateSearch(node, {
       entries: sel.view.entries,
       raw: (e) => this.store!.raw(e.msg),
+      size: (e) => this.store!.size(e.msg),
+      texts: (ids) => this.store!.texts(ids),
     });
     const nums = hits.map((e) => (uid ? e.uid : this.seqOf(e)));
     await this.send(`* SEARCH${nums.length ? ` ${nums.join(" ")}` : ""}`);
@@ -736,18 +809,14 @@ export class ImapSession {
     // resolved to a UID in the target.
     const dest = await this.store!.loadView(target);
     const byMsg = new Map(dest.entries.map((e) => [e.msg.id, e.uid]));
-    const srcUids: number[] = [];
-    const dstUids: number[] = [];
+    const pairs: [number, number][] = [];
     for (const e of entries) {
       const d = byMsg.get(e.msg.id);
-      if (d === undefined) continue;
-      srcUids.push(e.uid);
-      dstUids.push(d);
+      if (d !== undefined) pairs.push([e.uid, d]);
     }
-    if (dstUids.length === entries.length) {
-      await this.send(
-        `* OK [COPYUID ${dest.state.uidValidity} ${compressSet(srcUids)} ${compressSet(dstUids)}] Moved`,
-      );
+    if (pairs.length === entries.length) {
+      const [src, dst] = copyUidSets(pairs);
+      await this.send(`* OK [COPYUID ${dest.state.uidValidity} ${src} ${dst}] Moved`);
     }
     await this.sync();
     await this.tagged(tag, "OK", `${uid ? "UID " : ""}MOVE completed`);
@@ -801,7 +870,7 @@ export class ImapSession {
             push(`INTERNALDATE "${formatDateTime(internalDate(e.msg))}"`);
             break;
           case "RFC822.SIZE":
-            push(`RFC822.SIZE ${raw ? raw.length : e.msg.sizeBytes}`);
+            push(`RFC822.SIZE ${await this.store!.size(e.msg, raw)}`);
             break;
           case "ENVELOPE":
             push("ENVELOPE ", ...renderEnvelope(tree!.headers));
@@ -846,7 +915,17 @@ export class ImapSession {
     this.hub?.take();
     if (!this.selected || !this.store) return;
     const old = this.selected.view.entries;
-    const fresh = await this.store.loadView(this.selected.view.ref);
+    let fresh: FolderView;
+    try {
+      fresh = await this.store.loadView(this.selected.view.ref);
+    } catch (err) {
+      if (!(err instanceof AppError && err.code === "not_found")) throw err;
+      // The selected folder was deleted elsewhere; there is nothing to resync to.
+      this.selected = null;
+      await this.send("* BYE Mailbox no longer exists");
+      this.state = "logout";
+      return;
+    }
     const freshUids = new Set(fresh.entries.map((e) => e.uid));
     let expunged = 0;
     for (let i = old.length - 1; i >= 0; i--) {
@@ -876,8 +955,8 @@ export class ImapSession {
 
 class ConnectionClosed extends Error {}
 
-function isAppendLine(acc: Uint8Array): boolean {
-  const head = bytesToString(acc.subarray(0, Math.min(acc.length, 200)));
+function isAppendLine(line: Uint8Array): boolean {
+  const head = bytesToString(line.subarray(0, Math.min(line.length, 200)));
   return /^\S+\s+APPEND\s/i.test(head);
 }
 
@@ -981,16 +1060,28 @@ function parseFetchItems(args: Tok[]): FetchItem[] {
   return out;
 }
 
-// `[1,2,3,7]` → "1:3,7" for COPYUID.
-function compressSet(nums: number[]): string {
-  const sorted = nums.toSorted((a, b) => a - b);
-  const out: string[] = [];
+// COPYUID's two sets pair up by position (RFC 4315), so the destination list
+// follows source-UID order unsorted, and only runs consecutive on both sides
+// collapse: [[5,11],[6,10]] → ["5,6", "11,10"]; [[1,4],[2,5]] → ["1:2", "4:5"].
+function copyUidSets(pairs: [number, number][]): [string, string] {
+  const sorted = pairs.toSorted((a, b) => a[0] - b[0]);
+  const src: string[] = [];
+  const dst: string[] = [];
   let i = 0;
   while (i < sorted.length) {
     let j = i;
-    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j]! + 1) j++;
-    out.push(i === j ? String(sorted[i]) : `${sorted[i]}:${sorted[j]}`);
+    while (
+      j + 1 < sorted.length &&
+      sorted[j + 1]![0] === sorted[j]![0] + 1 &&
+      sorted[j + 1]![1] === sorted[j]![1] + 1
+    ) {
+      j++;
+    }
+    const [s0, d0] = sorted[i]!;
+    const [s1, d1] = sorted[j]!;
+    src.push(i === j ? String(s0) : `${s0}:${s1}`);
+    dst.push(i === j ? String(d0) : `${d0}:${d1}`);
     i = j + 1;
   }
-  return out.join(",");
+  return [src.join(","), dst.join(",")];
 }

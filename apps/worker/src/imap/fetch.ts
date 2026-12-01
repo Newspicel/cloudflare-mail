@@ -2,7 +2,7 @@
 // (RFC 3501 §7.4.2) and BODY[section] byte extraction. Envelope fields are
 // passed through undecoded, as the RFC requires — clients decode encoded-words.
 
-import { type Header, headerValue, type MimePart, parseHeaderBlock } from "./mime-tree.ts";
+import { type Header, headerValue, type MimePart } from "./mime-tree.ts";
 import { astring, nstring } from "./protocol.ts";
 
 type Part = string | Uint8Array;
@@ -366,40 +366,44 @@ export function extractSection(
 }
 
 // Raw header lines (folding preserved) for the selected fields, terminated by
-// the blank line as RFC 3501 requires.
+// the blank line as RFC 3501 requires. Filtered as bytes, so 8-bit header text
+// (raw UTF-8 subjects) passes through untouched.
 function filterHeaderFields(
   raw: Uint8Array,
   part: MimePart,
   fields: string[],
   negate: boolean,
 ): Uint8Array {
-  const { bodyStart } = parseHeaderBlock(raw, part.start, part.end);
-  const block = new TextDecoder("latin1").decode(raw.subarray(part.start, bodyStart));
-  // Split into logical (folded) header lines.
-  const lines = block.split(/\r?\n/);
-  const logical: string[] = [];
-  for (const l of lines) {
-    if (l === "") continue;
-    if ((l.startsWith(" ") || l.startsWith("\t")) && logical.length) {
-      logical[logical.length - 1] += `\r\n${l}`;
-    } else logical.push(l);
-  }
   const want = new Set(fields);
-  const keep = logical.filter((l) => {
-    const colon = l.indexOf(":");
-    if (colon <= 0) return false;
-    const name = l.slice(0, colon).trim().toLowerCase();
-    return want.has(name) !== negate;
-  });
-  const text = keep.length ? `${keep.join("\r\n")}\r\n\r\n` : "\r\n";
-  return latin1Encode(text);
-}
-
-function latin1Encode(s: string): Uint8Array {
-  const out = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+  const keep: Uint8Array[] = [];
+  let keeping = false;
+  let pos = part.start;
+  while (pos < part.bodyStart) {
+    let nl = raw.indexOf(10, pos);
+    if (nl === -1 || nl >= part.bodyStart) nl = part.bodyStart;
+    const end = nl > pos && raw[nl - 1] === 13 ? nl - 1 : nl;
+    if (end === pos) break;
+    // A folded continuation line belongs to the field above it.
+    if (raw[pos] !== 0x20 && raw[pos] !== 0x09) {
+      const colon = raw.subarray(pos, end).indexOf(0x3a);
+      const name = colon > 0 ? utf8.decode(raw.subarray(pos, pos + colon)) : "";
+      keeping = colon > 0 && want.has(name.trim().toLowerCase()) !== negate;
+    }
+    if (keeping) keep.push(raw.subarray(pos, end), CRLF);
+    pos = nl + 1;
+  }
+  keep.push(CRLF);
+  const out = new Uint8Array(keep.reduce((n, b) => n + b.length, 0));
+  let off = 0;
+  for (const b of keep) {
+    out.set(b, off);
+    off += b.length;
+  }
   return out;
 }
+
+const CRLF = new Uint8Array([13, 10]);
+const utf8 = new TextDecoder();
 
 // The section name as it must be echoed back in the FETCH response.
 export function sectionLabel(section: Section): string {

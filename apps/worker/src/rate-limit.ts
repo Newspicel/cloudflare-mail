@@ -1,6 +1,6 @@
 import type { DB } from "@cfmail/db";
 import { rateLimitCounter } from "@cfmail/db/schema";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { AppError } from "./errors.ts";
 
 // Fixed-window rate limiting for abuse-sensitive app endpoints, backed by the
@@ -37,7 +37,21 @@ export async function enforceRateLimit(
     console.error(`rate limit check failed for ${key}`, err);
     return;
   }
-  if (count > max) throw new AppError("rate_limited", "rate limit exceeded");
+  if (count > max) throw new AppError("rate_limited", "Too many requests. Try again later.");
+}
+
+// Give back one hit once a checked request proved legitimate (a login that
+// verified), so honest traffic doesn't use up the window meant for abuse.
+export async function refundRateLimit(db: DB, name: string, id: string): Promise<void> {
+  const key = `${name}:${id}`;
+  try {
+    await db
+      .update(rateLimitCounter)
+      .set({ count: sql`max(${rateLimitCounter.count} - 1, 0)` })
+      .where(eq(rateLimitCounter.key, key));
+  } catch (err) {
+    console.error(`rate limit refund failed for ${key}`, err);
+  }
 }
 
 // Client IP for keying unauthenticated limits. Cloudflare sets CF-Connecting-IP

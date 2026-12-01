@@ -5,24 +5,21 @@ import {
   contactKey,
   mailbox,
   message,
-  thread,
 } from "@cfmail/db/schema";
-import { Flag, setFlag } from "@cfmail/shared/flags";
+import { Flag } from "@cfmail/shared/flags";
 import { Perm } from "@cfmail/shared/permissions";
 import type { MessageBodyDto, SmartReplyDto, TrustSenderDto } from "@cfmail/shared/responses";
 import { createBlockRequest, sendMessage } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
-import { and, count, eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { getOrCreateAuthSecret, getOrCreatePgpMasterKey } from "../config.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
-import { broadcastToUsers } from "../hub.ts";
 import { generateSmartReply } from "../mail/ai.ts";
 import { assertOwnedAttachmentKeys } from "../mail/attachment-keys.ts";
-import { collectMessageBlobKeys, deleteBlobs } from "../mail/blobs.ts";
+import { loadServedRaw } from "../mail/blobs.ts";
 import { extractCalendar } from "../mail/calendar.ts";
 import {
   bareCid,
@@ -43,13 +40,14 @@ import {
 import { buildQuote } from "../mail/quote.ts";
 import { sanitizeEmailHtml } from "../mail/sanitize.ts";
 import { sendFromMailbox } from "../mail/send.ts";
-import { recomputeThreadAfterMessageDelete, recomputeThreadUnread } from "../mail/threads.ts";
+import { deleteMessages, updateMessageFlags } from "../mail/thread-ops.ts";
 import { getTrackerRules, stripTrackers } from "../mail/trackers.ts";
 import { performUnsubscribe } from "../mail/unsubscribe.ts";
 import { fetchWkdKey } from "../mail/wkd.ts";
 import { requireUser } from "../middleware.ts";
-import { requireEntityAccess, requirePerm } from "../permissions.ts";
+import { requireEntity, requireEntityAccess, requirePerm } from "../permissions.ts";
 import { enforceRateLimit } from "../rate-limit.ts";
+import { opsCtx, validate } from "./util.ts";
 
 // ASCII-safe, filesystem-safe stem for a downloaded `.eml` (Content-Disposition
 // filename); collapses anything non-alphanumeric to a single dash.
@@ -76,7 +74,7 @@ export function messagesRoutes() {
   const r = new Hono<AppBindings>()
     .use("*", requireUser)
 
-    .post("/send", zValidator("json", sendMessage), async (c) => {
+    .post("/send", validate("json", sendMessage), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const body = c.req.valid("json");
@@ -90,43 +88,25 @@ export function messagesRoutes() {
       return c.json(result, 201);
     })
 
-    .patch("/:id", zValidator("json", patchSchema), async (c) => {
+    .patch("/:id", validate("json", patchSchema), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");
       const patch = c.req.valid("json");
 
-      // Trashing hides mail thread-wide, so it needs WRITE (matches thread-level trash);
-      // seen/starred are per-reader state and only need READ.
-      const msg = await requireEntityAccess(
-        db,
-        user.id,
-        message,
-        id,
-        patch.trash !== undefined ? Perm.WRITE : Perm.READ,
-      );
-
-      let flags = msg.flags;
-      if (patch.seen !== undefined) flags = setFlag(flags, Flag.SEEN, patch.seen);
-      if (patch.starred !== undefined) flags = setFlag(flags, Flag.STARRED, patch.starred);
-      if (patch.trash !== undefined) flags = setFlag(flags, Flag.TRASH, patch.trash);
-
-      await db.update(message).set({ flags }).where(eq(message.id, id));
-      // SEEN drives the thread's unread badge, and a trashed message drops out of
-      // the count — keep the cached total in sync after either changes.
-      if (patch.seen !== undefined || patch.trash !== undefined) {
-        const unread = await recomputeThreadUnread(db, msg.threadId);
-        // Mirror the read state to the reader's other devices (badge sync +
-        // notification dismissal) when this clears/sets the thread's last unread.
-        if (patch.seen !== undefined)
-          await broadcastToUsers(c.env, [user.id], {
-            type: "thread_read",
-            mailboxId: msg.mailboxId,
-            threadId: msg.threadId,
-            read: unread === 0,
-          });
+      // The layer checks the finer bit: TRASH needs WRITE, seen/starred READ.
+      const { access } = await requireEntity(db, user.id, message, id, Perm.READ);
+      const change = { add: 0, remove: 0 };
+      for (const [on, bit] of [
+        [patch.seen, Flag.SEEN],
+        [patch.starred, Flag.STARRED],
+        [patch.trash, Flag.TRASH],
+      ] as const) {
+        if (on === true) change.add |= bit;
+        else if (on === false) change.remove |= bit;
       }
-      return c.json({ flags });
+      const [row] = await updateMessageFlags(opsCtx(c), access, [id], change);
+      return c.json({ flags: row!.flags });
     })
 
     // Permanently drop a single message out of its thread (irreversible). Deleting
@@ -140,26 +120,9 @@ export function messagesRoutes() {
       const id = c.req.param("id");
 
       // Deleting hides mail thread-wide and can't be undone — gate on WRITE.
-      const msg = await requireEntityAccess(db, user.id, message, id, Perm.WRITE);
-
-      const keys = await collectMessageBlobKeys(db, id);
-      await deleteBlobs(c.env, keys);
-
-      const rows = await db
-        .select({ c: count() })
-        .from(message)
-        .where(eq(message.threadId, msg.threadId));
-      const remaining = (rows[0]?.c ?? 1) - 1;
-
-      await db.delete(message).where(eq(message.id, id));
-
-      if (remaining <= 0) {
-        await db.delete(thread).where(eq(thread.id, msg.threadId));
-        return c.json({ deleted: true, threadDeleted: true });
-      }
-
-      await recomputeThreadAfterMessageDelete(db, msg.threadId);
-      return c.json({ deleted: true, threadDeleted: false });
+      const { access } = await requireEntity(db, user.id, message, id, Perm.WRITE);
+      const { deletedThreadIds } = await deleteMessages(opsCtx(c), access, [id]);
+      return c.json({ deleted: true, threadDeleted: deletedThreadIds.length > 0 });
     })
 
     // Act on the message's List-Unsubscribe headers (newsletter opt-out). May POST
@@ -173,14 +136,14 @@ export function messagesRoutes() {
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.WRITE);
       if (msg.direction !== "in")
         throw new HTTPException(400, { message: "not an inbound message" });
-      return c.json(await performUnsubscribe(c.env, db, msg));
+      return c.json(await performUnsubscribe(c.env, db, user.id, msg));
     })
 
     // Submit a request to block this message's sender. The deployment-wide
     // blocklist is admin-managed (invariant: hard blocks reject inbound at intake),
     // so a reader can only *request* a block; an admin approves it. READ is enough
     // — requesting is harmless until reviewed.
-    .post("/:id/block-request", zValidator("json", createBlockRequest), async (c) => {
+    .post("/:id/block-request", validate("json", createBlockRequest), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");
@@ -260,13 +223,11 @@ export function messagesRoutes() {
       const user = c.get("user")!;
       const id = c.req.param("id");
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.READ);
-      // For decrypted inbound mail the plaintext lives at plainR2Key; the original
-      // ciphertext stays at rawR2Key (served by /:id/raw). Prefer plaintext here.
-      const bodyKey = msg.plainR2Key ?? msg.rawR2Key;
-      if (!bodyKey) throw new HTTPException(404, { message: "not found" });
-      const obj = await c.env.BLOBS.get(bodyKey);
-      if (!obj) throw new HTTPException(404, { message: "blob missing" });
-      const parsed = await parseMime(await obj.arrayBuffer());
+      // Decrypted plaintext for gateway-PGP mail; the ciphertext stays at
+      // rawR2Key (served by /:id/raw).
+      const served = await loadServedRaw(c.env, msg);
+      if (!served) throw new HTTPException(404, { message: "blob missing" });
+      const parsed = await parseMime(served);
 
       const atts = await db
         .select({
@@ -330,9 +291,14 @@ export function messagesRoutes() {
       // Read the stored raw once: used both to extract an embedded key and to
       // re-verify the signature below.
       let rawText: string | null = null;
+      let bodyText: string | undefined;
       if (msg.rawR2Key) {
         const obj = await c.env.BLOBS.get(msg.rawR2Key);
-        if (obj) rawText = new TextDecoder("latin1").decode(await obj.arrayBuffer());
+        if (obj) {
+          const buf = await obj.arrayBuffer();
+          rawText = new TextDecoder("latin1").decode(buf);
+          bodyText = (await parseMime(buf)).text;
+        }
       }
 
       // Prefer the key carried in the message; fall back to the sender's WKD.
@@ -393,6 +359,7 @@ export function messagesRoutes() {
           const masterKey = await getOrCreatePgpMasterKey(db);
           const res = await decryptVerify({
             rawText,
+            text: bodyText,
             privArmored: await unwrapSecret(masterKey, mb.pgpPrivateKeyWrapped),
             passphrase: await unwrapSecret(masterKey, mb.pgpPassphraseWrapped),
             senderPublicKey: info.publicArmored,
@@ -485,7 +452,7 @@ export function messagesRoutes() {
       const user = c.get("user")!;
       const id = c.req.param("id");
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.READ);
-      if (!msg.rawR2Key) throw new HTTPException(404, { message: "not found" });
+      if (!msg.rawR2Key) throw new HTTPException(404, { message: "Not found." });
       const obj = await c.env.BLOBS.get(msg.rawR2Key);
       if (!obj) throw new HTTPException(404, { message: "blob missing" });
       const headers: Record<string, string> = { "content-type": "message/rfc822" };
@@ -511,7 +478,7 @@ export function messagesRoutes() {
       const att = await db.query.attachment.findFirst({
         where: and(eq(attachment.id, attId), eq(attachment.messageId, id)),
       });
-      if (!att) throw new HTTPException(404, { message: "not found" });
+      if (!att) throw new HTTPException(404, { message: "Not found." });
       const obj = await c.env.BLOBS.get(att.r2Key);
       if (!obj) throw new HTTPException(404, { message: "blob missing" });
 

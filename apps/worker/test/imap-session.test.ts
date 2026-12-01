@@ -1,15 +1,32 @@
 /* eslint-disable no-await-in-loop -- protocol conversations are sequential */
-import { appPassword, message, thread, threadFolder } from "@cfmail/db/schema";
+import {
+  appPassword,
+  folder,
+  mailboxMember,
+  message,
+  thread,
+  threadFolder,
+  user as userTable,
+} from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
 import { Perm } from "@cfmail/shared/permissions";
-import { eq } from "drizzle-orm";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { eq, inArray } from "drizzle-orm";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashAppPassword } from "../src/app-passwords.ts";
 import { broadcastToUsers } from "../src/hub.ts";
 import { ImapSession } from "../src/imap/session.ts";
+import { backfillRfc822Size } from "../src/imap/store.ts";
 import { ingestRaw } from "../src/mail/ingest.ts";
 import { applyMigrationsOnce, db, e, resetDb } from "./support/app.ts";
-import { grantMember, MAILBOX_ID, MEMBER_ID, OWNER_ID, seedBase } from "./support/seed.ts";
+import {
+  grantMember,
+  MAILBOX_ID,
+  MEMBER_ID,
+  OTHER_MAILBOX_ID,
+  OWNER_ID,
+  seedBase,
+  seedThread,
+} from "./support/seed.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -256,6 +273,28 @@ describe("folders", () => {
     expect((await c.cmd('DELETE "INBOX"')).status).toBe("NO");
   });
 
+  it("DELETE of a folder wakes every mailbox whose threads it held", async () => {
+    const otherPassword = "33333-44444-55555-66666";
+    await issuePassword(OWNER_ID, otherPassword, OTHER_MAILBOX_ID);
+    const { threadId } = await seedThread(db(), OTHER_MAILBOX_ID);
+    const a = connect();
+    await a.login();
+    await a.ok('CREATE "Projects"');
+    const f = await db().query.folder.findFirst({ where: eq(folder.name, "Projects") });
+    await db()
+      .insert(threadFolder)
+      .values({ userId: OWNER_ID, threadId, folderId: f!.id, filedAt: new Date() });
+    const b = connect();
+    await b.login("other@example.com", otherPassword);
+    expect(await b.ok("SELECT INBOX")).toContain("* 0 EXISTS");
+    await b.write("A99 IDLE\r\n");
+    await b.readUntil((l) => l === "+ idling");
+    await a.ok('DELETE "Projects"');
+    await b.readUntil((l) => l === "* 1 EXISTS");
+    await b.write("DONE\r\n");
+    await b.readUntil((l) => l.startsWith("A99 "));
+  });
+
   it("reports STATUS and LIST-STATUS", async () => {
     await ingest({ subject: "one" });
     await ingest({ subject: "two", flags: Flag.SEEN });
@@ -312,6 +351,21 @@ describe("select / fetch / search", () => {
     const partial = await c.ok("UID FETCH 2 (BODY.PEEK[TEXT]<0.2>)");
     expect(partial[0]).toBe("* 2 FETCH (BODY[TEXT]<0> {2}");
     expect(partial[1]).toBe("be UID 2)");
+  });
+
+  it("passes raw 8-bit header text through HEADER.FIELDS and ENVELOPE unchanged", async () => {
+    await ingest({ subject: "Привет — Grüße €" });
+    const c = connect();
+    await c.login();
+    await c.ok("SELECT INBOX");
+    const hdr = await c.ok("FETCH 1 BODY.PEEK[HEADER.FIELDS (SUBJECT)]");
+    expect(hdr[0]).toBe(
+      `* 1 FETCH (BODY[HEADER.FIELDS (SUBJECT)] {${enc.encode("Subject: Привет — Grüße €\r\n\r\n").length}}`,
+    );
+    expect(literalBody(hdr, 1)).toBe("Subject: Привет — Grüße €\r\n\r\n)");
+    const env = await c.ok("FETCH 1 ENVELOPE");
+    expect(env[0]).toMatch(new RegExp(`\\{${enc.encode("Привет — Grüße €").length}\\}$`));
+    expect(env[1]).toMatch(/^Привет — Grüße € \(\("Alice"/);
   });
 
   it("answers SEARCH over flags, senders, dates and UIDs", async () => {
@@ -478,6 +532,18 @@ describe("store / move / expunge", () => {
     expect(sel).toContain("* 1 EXISTS");
     expect((await c.ok("FETCH 1 UID"))[0]).toBe("* 1 FETCH (UID 2)");
   });
+
+  it("answers OK when a peer already deleted the threads being moved", async () => {
+    const binned = await ingest({ subject: "to trash" });
+    const junk = await ingest({ subject: "to spam", date: "Tue, 2 Jan 2024 10:00:00 +0000" });
+    const c = connect();
+    await c.login();
+    await c.ok("SELECT INBOX");
+    await db().delete(thread).where(eq(thread.id, binned.threadId));
+    await c.ok("UID MOVE 1 Trash");
+    await db().delete(thread).where(eq(thread.id, junk.threadId));
+    await c.ok("UID MOVE 2 Spam");
+  });
 });
 
 describe("append", () => {
@@ -511,6 +577,143 @@ describe("append", () => {
     const miss = await c.cmd(`APPEND Nope {${enc.encode(raw).length}+}\r\n${raw}`);
     expect(miss.last).toMatch(/NO \[TRYCREATE\]/);
   });
+
+  it("APPEND into Trash records when the message was trashed", async () => {
+    const c = connect();
+    await c.login();
+    const raw = new TextDecoder().decode(eml({ subject: "Binned" }));
+    await c.ok(`APPEND Trash {${enc.encode(raw).length}+}\r\n${raw}`);
+    const row = await db().query.message.findFirst({ where: eq(message.subject, "Binned") });
+    expect(row!.flags & Flag.TRASH).toBe(Flag.TRASH);
+    expect(row!.trashedAt).toBeInstanceOf(Date);
+  });
+});
+
+describe("imap contract details", () => {
+  it("reports one RFC822.SIZE, the served length, and backfills it for old rows", async () => {
+    const lf =
+      "From: a@elsewhere.test\nTo: team@example.com\nSubject: LF\nDate: Mon, 1 Jan 2024 10:00:00 +0000\n\nline one\nline two\n";
+    const { messageId } = await ingestRaw(e, db(), {
+      mailboxId: MAILBOX_ID,
+      raw: enc.encode(lf).buffer as ArrayBuffer,
+      direction: "in",
+      deliveredTo: ADDRESS,
+      flags: 0,
+      receivedAt: new Date("2024-01-01T10:00:00Z"),
+      sentAt: null,
+      spam: null,
+    });
+    const crlf = await ingest({ subject: "CRLF", date: "Tue, 2 Jan 2024 10:00:00 +0000" });
+    await db()
+      .update(message)
+      .set({ rfc822Size: null })
+      .where(inArray(message.id, [messageId, crlf.messageId]));
+    // Until the backfill measures it, a size-only FETCH answers from the row
+    // rather than downloading the blob.
+    const early = connect();
+    await early.login();
+    await early.ok("SELECT INBOX");
+    const get = vi.spyOn(e.BLOBS, "get");
+    const crlfSized = await early.ok("FETCH 2 RFC822.SIZE");
+    expect(get).not.toHaveBeenCalled();
+    get.mockRestore();
+    const crlfSize = Number(/RFC822\.SIZE (\d+)/.exec(crlfSized[0]!)![1]);
+    expect((await early.ok("FETCH 2 BODY.PEEK[]"))[0]).toBe(`* 2 FETCH (BODY[] {${crlfSize}}`);
+    await backfillRfc822Size(e, db());
+    const c = connect();
+    await c.login();
+    await c.ok("SELECT INBOX");
+    const sized = await c.ok("FETCH 1 RFC822.SIZE");
+    const size = Number(/RFC822\.SIZE (\d+)/.exec(sized[0]!)![1]);
+    const body = await c.ok("FETCH 1 BODY.PEEK[]");
+    expect(body[0]).toBe(`* 1 FETCH (BODY[] {${size}}`);
+    expect(size).toBeGreaterThan(enc.encode(lf).length);
+    const row = await db().query.message.findFirst({ where: eq(message.id, messageId) });
+    expect(row!.rfc822Size).toBe(size);
+    expect((await c.ok(`SEARCH 1 LARGER ${size - 1}`))[0]).toBe("* SEARCH 1");
+    expect((await c.ok(`SEARCH 1 SMALLER ${size}`))[0]).toBe("* SEARCH");
+  });
+
+  it("pairs COPYUID source and destination UIDs by position", async () => {
+    await ingest({ subject: "alpha", date: "Tue, 2 Jan 2024 10:00:00 +0000" });
+    await ingest({ subject: "beta", date: "Mon, 1 Jan 2024 10:00:00 +0000" });
+    const c = connect();
+    await c.login();
+    await c.ok('CREATE "Projects"');
+    // beta (UID 1) leaves and returns, so it now has a higher UID than alpha.
+    await c.ok("SELECT INBOX");
+    await c.ok("UID MOVE 1 Spam");
+    await c.ok("SELECT Spam");
+    await c.ok("UID MOVE 1 INBOX");
+    await c.ok("SELECT INBOX");
+    const mv = await c.ok("UID MOVE 2:3 Projects");
+    expect(
+      mv.some((l) => /^\* OK \[COPYUID \d+ 2,3 2,1\]/.test(l)),
+      mv.join("\n"),
+    ).toBe(true);
+    await c.ok("SELECT Projects");
+    expect((await c.ok("UID FETCH 1 ENVELOPE"))[0]).toMatch(/"beta"/);
+  });
+
+  it("APPEND of revised content under the same Message-ID stores it", async () => {
+    const c = connect();
+    await c.login();
+    await c.ok('CREATE "Drafts"');
+    const v1 = new TextDecoder().decode(
+      eml({ subject: "Draft", messageId: "<d@x.test>", body: "v1" }),
+    );
+    const v2 = new TextDecoder().decode(
+      eml({ subject: "Draft", messageId: "<d@x.test>", body: "v2!" }),
+    );
+    const a = await c.ok(`APPEND Drafts {${enc.encode(v1).length}+}\r\n${v1}`);
+    expect(a[a.length - 1]).toMatch(/APPENDUID \d+ 1\]/);
+    const b = await c.ok(`APPEND Drafts {${enc.encode(v2).length}+}\r\n${v2}`);
+    expect(b[b.length - 1]).toMatch(/APPENDUID \d+ 2\]/);
+    const retry = await c.ok(`APPEND Drafts {${enc.encode(v2).length}+}\r\n${v2}`);
+    expect(retry[retry.length - 1]).toMatch(/APPENDUID \d+ 2\]/);
+    expect(await db().query.message.findMany()).toHaveLength(2);
+  });
+
+  it("says BYE when the selected folder is deleted elsewhere", async () => {
+    const c = connect();
+    await c.login();
+    await c.ok('CREATE "Work"');
+    await c.ok('SELECT "Work"');
+    await db().delete(folder).where(eq(folder.name, "Work"));
+    const r = await c.cmd("NOOP");
+    expect(r.lines).toContain("* BYE Mailbox no longer exists");
+  });
+
+  it("refuses UID EXPUNGE without a UID set", async () => {
+    const { messageId } = await ingest({ subject: "keep" });
+    const c = connect();
+    await c.login();
+    await c.ok("SELECT INBOX");
+    await c.ok("STORE 1 +FLAGS.SILENT (\\Deleted)");
+    expect((await c.cmd("UID EXPUNGE")).status).toBe("BAD");
+    expect((await c.cmd("UID EXPUNGE x")).status).toBe("BAD");
+    const row = await db().query.message.findFirst({ where: eq(message.id, messageId) });
+    const th = await db().query.thread.findFirst({ where: eq(thread.id, row!.threadId) });
+    expect(th!.trashed).toBe(false);
+    expect(await c.ok("UID EXPUNGE 1")).toContain("* 1 EXPUNGE");
+  });
+
+  it("lists folder hierarchy with \\HasChildren and \\Noselect parents", async () => {
+    const c = connect();
+    await c.login();
+    await c.ok('CREATE "Work/Projects"');
+    let top = await c.ok('LIST "" "%"');
+    expect(top).toContain('* LIST (\\Noselect \\HasChildren) "/" "Work"');
+    expect(top.some((l) => l.includes("Work/Projects"))).toBe(false);
+    expect(await c.ok('LIST "" "Work/%"')).toContain(
+      '* LIST (\\HasNoChildren) "/" "Work/Projects"',
+    );
+    expect((await c.cmd('SELECT "Work"')).status).toBe("NO");
+    await c.ok('CREATE "Work"');
+    top = await c.ok('LIST "" "%"');
+    expect(top).toContain('* LIST (\\HasChildren) "/" "Work"');
+    expect(top.some((l) => l.includes("Noselect \\HasChildren"))).toBe(false);
+  });
 });
 
 describe("rbac", () => {
@@ -532,6 +735,68 @@ describe("rbac", () => {
     // Filing into their own folder is personal organization — allowed.
     await c.ok('CREATE "Mine"');
     await c.ok("UID MOVE 1 Mine");
+  });
+});
+
+// The session re-confirms its login on a throttle; jump the clock past it.
+async function later(fn: () => Promise<void>): Promise<void> {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60_000);
+  try {
+    await fn();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe("access re-checks", () => {
+  it("ends an open session once its app password is deleted", async () => {
+    const c = connect();
+    await c.login();
+    await c.ok("SELECT INBOX");
+    await db().delete(appPassword);
+    await later(async () => {
+      await c.write("A9 NOOP\r\n");
+      expect(await c.readUntil((l) => l.startsWith("* BYE"))).toEqual(["* BYE Access revoked"]);
+      await c.done;
+    });
+  });
+
+  it("ends an open session once the user is banned", async () => {
+    const c = connect();
+    await c.login();
+    await db().update(userTable).set({ banned: true }).where(eq(userTable.id, OWNER_ID));
+    await later(async () => {
+      await c.write("A9 NOOP\r\n");
+      await c.readUntil((l) => l === "* BYE Access revoked");
+      await c.done;
+    });
+  });
+
+  it("adopts a WRITE downgrade, then ends the session when the share is removed", async () => {
+    await grantMember(db(), Perm.READ | Perm.WRITE);
+    await issuePassword(MEMBER_ID, MEMBER_PASSWORD);
+    await ingest({ subject: "shared" });
+    const c = connect();
+    await c.login(ADDRESS, MEMBER_PASSWORD);
+    await c.ok("SELECT INBOX");
+    await db().update(mailboxMember).set({ perms: Perm.READ });
+    await later(async () => {
+      expect((await c.cmd("UID MOVE 1 Trash")).last).toMatch(/NO \[NOPERM\]/);
+    });
+    // Inside IDLE no command arrives; the wake-up re-checks instead.
+    await c.write("A9 IDLE\r\n");
+    await c.readUntil((l) => l === "+ idling");
+    await db().delete(mailboxMember);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 120_000);
+    try {
+      await broadcastToUsers(e, [MEMBER_ID], { type: "mailbox_changed", mailboxId: MAILBOX_ID });
+      await c.readUntil((l) => l === "* BYE Access revoked");
+      await c.done;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -589,8 +854,29 @@ describe("session hygiene", () => {
     const c = connect();
     await c.login();
     await c.write("A5 LOGIN {100000}\r\n");
-    await c.readUntil((l) => l.startsWith("* NO [TOOBIG]"));
+    await c.readUntil((l) => l.startsWith("A5 NO [TOOBIG]"));
     expect((await c.cmd("NOOP")).status).toBe("OK");
+    // LITERAL+ data already on the wire is drained, then answered tagged.
+    await c.write(`A6 LOGIN {70000+}\r\n${"x".repeat(70000)}\r\n`);
+    await c.readUntil((l) => l.startsWith("A6 NO [TOOBIG]"));
+    expect((await c.cmd("NOOP")).status).toBe("OK");
+  });
+
+  it("answers an over-long line tagged and keeps reading, even before login", async () => {
+    const c = connect();
+    await c.greeting();
+    await c.write(`A1 NOOP ${"x".repeat(70 * 1024)}`);
+    await c.write(`${"y".repeat(1000)}\r\n`);
+    const r = await c.readUntil((l) => l.startsWith("A1 "));
+    expect(r).toEqual(["A1 BAD line too long"]);
+    expect((await c.cmd("NOOP")).status).toBe("OK");
+  });
+
+  it("tags parse errors", async () => {
+    const c = connect();
+    await c.login();
+    const r = await c.cmd("FETCH 1 (BODY[");
+    expect(r.lines).toEqual([`${r.tag} BAD unterminated list`]);
   });
 
   it("answers BAD for garbage and unknown commands", async () => {

@@ -148,6 +148,12 @@ describe("domains", () => {
     expect(created).toMatchObject({ name: "new.test", allowedKinds: 0 });
   });
 
+  it("409s adding a domain that already exists, whatever its case", async () => {
+    const res = await request(asAdmin(), "POST", "/", { name: "EXAMPLE.com" });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "domain already exists", code: "conflict" });
+  });
+
   it("creates a domain with an explicit allowedKinds bitfield", async () => {
     const res = await request(asAdmin(), "POST", "/", { name: "kinds.test", allowedKinds: 5 });
     expect(res.status).toBe(201);
@@ -204,6 +210,13 @@ describe("domains", () => {
     expect(res.status).toBe(204);
     const row = await db().query.domain.findFirst({ where: eq(domain.id, id) });
     expect(row).toBeUndefined();
+  });
+
+  it("409s deleting a domain that still hosts mailboxes", async () => {
+    const res = await request(asAdmin(), "DELETE", `/${DOMAIN_ID}`);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("team@example.com");
+    expect(await db().query.domain.findFirst({ where: eq(domain.id, DOMAIN_ID) })).toBeDefined();
   });
 
   it("404s deleting an unknown domain", async () => {

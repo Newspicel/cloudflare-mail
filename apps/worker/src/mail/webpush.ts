@@ -17,7 +17,7 @@ export interface WebPushRequest {
   body: ArrayBuffer;
 }
 
-function b64urlToBytes(s: string): Uint8Array {
+export function b64urlToBytes(s: string): Uint8Array {
   const pad = "=".repeat((4 - (s.length % 4)) % 4);
   const bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
   const out = new Uint8Array(bin.length);

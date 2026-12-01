@@ -1,6 +1,5 @@
 import { blocklist, blockRequest, user } from "@cfmail/db/schema";
 import { createBlockEntry, setDqsKey, setProtectedDomains } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { aliasedTable, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -14,6 +13,7 @@ import {
 } from "../mail/blocklist.ts";
 import { type DqsConfig, getDqsConfig, setDqsConfig, verifyDqsKey } from "../mail/dnsbl.ts";
 import { requireAdmin, requireUser } from "../middleware.ts";
+import { validate } from "./util.ts";
 
 // Admin-only blocklist + block-request review. Mounted at /api/admin/block.
 export function adminBlockRoutes() {
@@ -39,7 +39,7 @@ export function adminBlockRoutes() {
       return c.json({ entries: rows });
     })
 
-    .post("/entries", zValidator("json", createBlockEntry), async (c) => {
+    .post("/entries", validate("json", createBlockEntry), async (c) => {
       const db = dbFromCtx(c);
       const me = c.get("user")!;
       const body = c.req.valid("json");
@@ -69,7 +69,7 @@ export function adminBlockRoutes() {
     .delete("/entries/:id", async (c) => {
       const db = dbFromCtx(c);
       const res = await db.delete(blocklist).where(eq(blocklist.id, c.req.param("id")));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
     })
 
@@ -105,7 +105,7 @@ export function adminBlockRoutes() {
       const req = await db.query.blockRequest.findFirst({
         where: eq(blockRequest.id, c.req.param("id")),
       });
-      if (!req) throw new HTTPException(404, { message: "not found" });
+      if (!req) throw new HTTPException(404, { message: "Not found." });
       if (req.status !== "pending") throw new HTTPException(409, { message: "already reviewed" });
 
       const value = req.value.trim().toLowerCase();
@@ -138,14 +138,14 @@ export function adminBlockRoutes() {
         .update(blockRequest)
         .set({ status: "denied", reviewedByUserId: me.id, reviewedAt: new Date() })
         .where(eq(blockRequest.id, c.req.param("id")));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.json({ ok: true });
     })
 
     .delete("/requests/:id", async (c) => {
       const db = dbFromCtx(c);
       const res = await db.delete(blockRequest).where(eq(blockRequest.id, c.req.param("id")));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
     })
 
@@ -156,7 +156,7 @@ export function adminBlockRoutes() {
       return c.json({ domains: await getProtectedDomains(db) });
     })
 
-    .put("/protected-domains", zValidator("json", setProtectedDomains), async (c) => {
+    .put("/protected-domains", validate("json", setProtectedDomains), async (c) => {
       const db = dbFromCtx(c);
       await persistProtectedDomains(db, c.req.valid("json").domains);
       return c.json({ domains: await getProtectedDomains(db) });
@@ -171,7 +171,7 @@ export function adminBlockRoutes() {
       return c.json({ dqs: keyStatus(await getDqsConfig(db)) });
     })
 
-    .put("/dqs", zValidator("json", setDqsKey), async (c) => {
+    .put("/dqs", validate("json", setDqsKey), async (c) => {
       const db = dbFromCtx(c);
       const key = c.req.valid("json").key.trim();
       let hbl = false;

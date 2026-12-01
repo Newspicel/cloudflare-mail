@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
+import type { DB } from "@cfmail/db";
 import type { HubEvent } from "@cfmail/shared/events";
 import type { Env } from "./env.ts";
+import { mailboxAudience } from "./permissions.ts";
 
 const PING_INTERVAL_MS = 25_000;
 
@@ -94,4 +96,26 @@ export async function broadcastToUsers(env: Env, userIds: string[], evt: HubEven
       }
     }),
   );
+}
+
+// Fan events about a mailbox's shared state out to its whole audience (owner +
+// READ members). Best-effort like broadcastToUsers: an audience lookup failure
+// is logged, never thrown.
+export async function broadcastToMailbox(
+  env: Env,
+  db: DB,
+  mailboxId: string,
+  evts: HubEvent | HubEvent[],
+): Promise<void> {
+  const list = Array.isArray(evts) ? evts : [evts];
+  if (list.length === 0) return;
+  let userIds: string[];
+  try {
+    userIds = await mailboxAudience(db, mailboxId);
+  } catch (err) {
+    console.error("hub audience lookup failed", err);
+    return;
+  }
+  // eslint-disable-next-line no-await-in-loop -- events keep their order per stream
+  for (const evt of list) await broadcastToUsers(env, userIds, evt);
 }

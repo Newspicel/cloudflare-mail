@@ -195,6 +195,17 @@ describe("stripTrackers", () => {
     expect(out).toContain("bg.png");
   });
 
+  it("treats scheme-relative URLs and uppercase URL() like any other remote reference", async () => {
+    const html =
+      `<img src="//cdn.example.com/px.gif" width="1" height="1">` +
+      `<img src="//x.list-manage.com/track/open.php?u=1">` +
+      `<td style="background-image:URL(https://x.example.com/wf/open?upn=2)">x</td>`;
+    const { html: out, blocked } = await stripTrackers(html, RULES);
+    expect(blocked).toBe(3);
+    expect(out).not.toContain("<img");
+    expect(out).not.toContain("wf/open");
+  });
+
   it("is a no-op on clean markup", async () => {
     const html = `<p>plain</p><img src="https://cdn.example.com/a.png" width="300" height="100">`;
     const { html: out, blocked } = await stripTrackers(html, RULES);

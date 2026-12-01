@@ -3,7 +3,13 @@ import { makeDB } from "@cfmail/db";
 import { attachment, domain, mailbox, message, thread, user } from "@cfmail/db/schema";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../src/env.ts";
-import { collectMailboxBlobKeys, deleteBlobs } from "../src/mail/blobs.ts";
+import {
+  collectMailboxBlobKeys,
+  deleteBlobs,
+  loadServedRaw,
+  servedRaw,
+} from "../src/mail/blobs.ts";
+import { parseMime } from "../src/mail/mime.ts";
 
 const e = env as unknown as Env & { TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
 
@@ -116,5 +122,69 @@ describe("deleteBlobs", () => {
 
   it("is a no-op for an empty list", async () => {
     await expect(deleteBlobs(e, [])).resolves.toBeUndefined();
+  });
+});
+
+const enc = (s: string) => new TextEncoder().encode(s);
+const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+
+const outer = (contentType: string) =>
+  enc(
+    [
+      "From: Alice <alice@example.com>",
+      "Subject: Agenda",
+      "Date: Tue, 1 Dec 2026 10:00:00 +0000",
+      "MIME-Version: 1.0",
+      `Content-Type: ${contentType}`,
+      '\tboundary="x"',
+      "Content-Transfer-Encoding: 7bit",
+      "",
+      "ciphertext",
+      "",
+    ].join("\n"),
+  );
+
+describe("servedRaw", () => {
+  it("CRLF-normalizes plain mail and nothing else", () => {
+    expect(dec(servedRaw(enc("Subject: a\n\nbody\n")))).toBe("Subject: a\r\n\r\nbody\r\n");
+  });
+
+  it("puts a decrypted PGP/MIME entity under the outer headers", () => {
+    const entity = enc("Content-Type: text/plain; charset=utf-8\n\nNote: meeting moved\n");
+    const out = dec(
+      servedRaw(outer('multipart/encrypted; protocol="application/pgp-encrypted";'), entity),
+    );
+    expect(out).toBe(
+      [
+        "From: Alice <alice@example.com>",
+        "Subject: Agenda",
+        "Date: Tue, 1 Dec 2026 10:00:00 +0000",
+        "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Note: meeting moved",
+        "",
+      ].join("\r\n"),
+    );
+  });
+
+  it("gives inline plaintext a text/plain header block", async () => {
+    const out = servedRaw(outer("text/plain;"), enc("Agenda: budget\nsecond line"));
+    const parsed = await parseMime(out);
+    expect(parsed.subject).toBe("Agenda");
+    expect(parsed.from?.address).toBe("alice@example.com");
+    expect(parsed.text?.trim()).toBe("Agenda: budget\nsecond line");
+  });
+
+  it("loads the same bytes from R2 every time", async () => {
+    await e.BLOBS.put("raw/served/1.eml", outer("text/plain;"));
+    await e.BLOBS.put("plain/served/1.eml", enc("hello"));
+    const keys = { rawR2Key: "raw/served/1.eml", plainR2Key: "plain/served/1.eml" };
+    const a = await loadServedRaw(e, keys);
+    expect(a).toEqual(servedRaw(outer("text/plain;"), enc("hello")));
+    expect(await loadServedRaw(e, keys)).toEqual(a);
+    expect(
+      await loadServedRaw(e, { rawR2Key: "raw/served/missing.eml", plainR2Key: null }),
+    ).toBeNull();
   });
 });

@@ -1,4 +1,12 @@
-import { attachment, draft, message, thread } from "@cfmail/db/schema";
+import {
+  attachment,
+  draft,
+  mailbox,
+  message,
+  rateLimitCounter,
+  thread,
+  user,
+} from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
 import type { SendMessageInput } from "@cfmail/shared/schemas";
 import { eq } from "drizzle-orm";
@@ -8,7 +16,14 @@ import type { Env } from "../src/env.ts";
 import { AppError } from "../src/errors.ts";
 import { sendFromMailbox } from "../src/mail/send.ts";
 import { applyMigrationsOnce, db, e, resetDb } from "./support/app.ts";
-import { MAILBOX_ID, OWNER_ID, seedBase, seedThread } from "./support/seed.ts";
+import {
+  grantMember,
+  MAILBOX_ID,
+  MEMBER_ID,
+  OWNER_ID,
+  seedBase,
+  seedThread,
+} from "./support/seed.ts";
 
 // The EMAIL binding has no local simulation, so tests swap in a fake. The
 // success shape mirrors the platform's structured send (`{ messageId }`).
@@ -115,6 +130,52 @@ describe("sendFromMailbox — success", () => {
     expect(await stored?.text()).toBe("%PDF-1.4 fake");
     expect(rows[0]!.r2Key.startsWith("draft/")).toBe(false);
   });
+
+  it("records more attachment rows than fit in one D1 statement", async () => {
+    const attachments = await Promise.all(
+      Array.from({ length: 13 }, async (_, i) => ({
+        r2Key: await putDraftBlob(`f${i}.txt`, `file ${i}`, "text/plain"),
+        filename: `f${i}.txt`,
+        contentType: "text/plain",
+      })),
+    );
+    const res = await sendFromMailbox(envWith(emailOk()), db(), OWNER_ID, input({ attachments }));
+    const rows = await db().query.attachment.findMany({
+      where: eq(attachment.messageId, res.messageId),
+    });
+    expect(rows).toHaveLength(13);
+  });
+
+  it("refuses uploads too large to send, before anything is sent or stored", async () => {
+    const key = `draft/${OWNER_ID}/${crypto.randomUUID()}-big.bin`;
+    await e.BLOBS.put(key, new Uint8Array(18 * 1024 * 1024 + 1));
+    const email = emailOk();
+    const err = await sendFromMailbox(
+      envWith(email),
+      db(),
+      OWNER_ID,
+      input({
+        attachments: [{ r2Key: key, filename: "big.bin", contentType: "application/octet-stream" }],
+      }),
+    ).catch((x: unknown) => x);
+    await e.BLOBS.delete(key);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).code).toBe("unprocessable");
+    expect(email.send).not.toHaveBeenCalled();
+    expect(await sentBlobKeys()).toEqual([]);
+  });
+
+  it("adds the signature delimiter once, even when the signature carries its own", async () => {
+    await db()
+      .update(mailbox)
+      .set({ signature: "-- \nAlice A\nE2E Corp" })
+      .where(eq(mailbox.id, MAILBOX_ID));
+    const email = emailOk();
+    await sendFromMailbox(envWith(email), db(), OWNER_ID, input({ text: "x", html: "<p>x</p>" }));
+    const call = email.send.mock.calls[0]![0] as { text: string; html: string };
+    expect(call.text).toBe("x\n\n-- \nAlice A\nE2E Corp");
+    expect(call.html.match(/-- \n/g)).toHaveLength(1);
+  });
 });
 
 describe("sendFromMailbox — delivery failure cleanup", () => {
@@ -188,14 +249,14 @@ describe("scheduled-send dispatch (cron)", () => {
     text: "deferred hello",
   };
 
-  async function seedScheduledDraft(attempts = 0): Promise<string> {
+  async function seedScheduledDraft(attempts = 0, userId = OWNER_ID): Promise<string> {
     const id = `draft-${crypto.randomUUID()}`;
     await db()
       .insert(draft)
       .values({
         id,
         mailboxId: MAILBOX_ID,
-        userId: OWNER_ID,
+        userId,
         scheduledFor: new Date(Date.now() - 60_000),
         scheduledPayload: payload,
         scheduledAttempts: attempts,
@@ -211,6 +272,33 @@ describe("scheduled-send dispatch (cron)", () => {
     const rows = await db().query.message.findMany();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ direction: "out", subject: "Later" });
+  });
+
+  it("a delivered send that carries a warning leaves the author a fired reminder", async () => {
+    await db()
+      .update(mailbox)
+      .set({
+        pgpMode: "sign",
+        pgpPublicKey: "not-a-key",
+        pgpPrivateKeyWrapped: "bm90.YXJlYWxibG9i",
+        pgpPassphraseWrapped: "bm90.YXJlYWxibG9i",
+      })
+      .where(eq(mailbox.id, MAILBOX_ID));
+    const id = await seedScheduledDraft();
+    await runCron(envWith(emailOk()), new Date());
+
+    expect(await db().query.draft.findFirst({ where: eq(draft.id, id) })).toBeUndefined();
+    const [sent] = await db().query.message.findMany();
+    expect(await db().query.reminder.findMany()).toEqual([
+      expect.objectContaining({
+        userId: OWNER_ID,
+        threadId: sent!.threadId,
+        messageId: sent!.id,
+        subject: "Later",
+        status: "fired",
+        note: expect.stringContaining("without PGP"),
+      }),
+    ]);
   });
 
   it("a failing dispatch keeps the draft scheduled for retry and rolls back the send", async () => {
@@ -235,6 +323,57 @@ describe("scheduled-send dispatch (cron)", () => {
 
     expect(await db().query.draft.findFirst({ where: eq(draft.id, id) })).toBeUndefined();
     expect(await db().query.message.findMany()).toHaveLength(1);
+  });
+
+  it("two overlapping ticks send a due draft once", async () => {
+    const email = emailOk();
+    const id = await seedScheduledDraft();
+    const now = new Date();
+    await Promise.all([runCron(envWith(email), now), runCron(envWith(email), now)]);
+
+    expect(email.send).toHaveBeenCalledTimes(1);
+    expect(await db().query.draft.findFirst({ where: eq(draft.id, id) })).toBeUndefined();
+    expect(await db().query.message.findMany()).toHaveLength(1);
+  });
+
+  it("a member whose WRITE was revoked since scheduling doesn't send", async () => {
+    await grantMember(db(), 0);
+    const email = emailOk();
+    const id = await seedScheduledDraft(0, MEMBER_ID);
+    await runCron(envWith(email), new Date());
+
+    expect(email.send).not.toHaveBeenCalled();
+    const row = await db().query.draft.findFirst({ where: eq(draft.id, id) });
+    expect(row?.scheduledFor).toBeNull();
+    expect(row?.scheduledError).toContain("no longer send");
+    expect(await db().query.message.findMany()).toHaveLength(0);
+  });
+
+  it("a banned author's scheduled send is reverted, not sent", async () => {
+    await db().update(user).set({ banned: true }).where(eq(user.id, OWNER_ID));
+    const email = emailOk();
+    const id = await seedScheduledDraft();
+    await runCron(envWith(email), new Date());
+
+    expect(email.send).not.toHaveBeenCalled();
+    const row = await db().query.draft.findFirst({ where: eq(draft.id, id) });
+    expect(row?.scheduledFor).toBeNull();
+    expect(row?.scheduledError).toContain("suspended");
+  });
+
+  it("over the send rate limit it waits without spending an attempt", async () => {
+    await db()
+      .insert(rateLimitCounter)
+      .values({ key: `send:${OWNER_ID}`, count: 60, windowStart: Date.now() });
+    const email = emailOk();
+    const id = await seedScheduledDraft();
+    await runCron(envWith(email), new Date());
+
+    expect(email.send).not.toHaveBeenCalled();
+    const row = await db().query.draft.findFirst({ where: eq(draft.id, id) });
+    expect(row?.scheduledAttempts).toBe(0);
+    expect(row?.scheduledFor?.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(row?.scheduledPayload).not.toBeNull();
   });
 
   it("exhausted retries revert the row to an editable draft with the error flagged", async () => {

@@ -234,6 +234,23 @@ describe("admin mailbox delete / empty", () => {
     expect(rd?.localPart).toBe("team");
   });
 
+  it("replaces a redirect already sitting at the deleted address", async () => {
+    await db().insert(redirect).values({
+      id: "rd-stale",
+      domainId: DOMAIN_ID,
+      localPart: "team",
+      targetMailboxId: MAILBOX_ID,
+    });
+    const res = await request(asAdmin(), "DELETE", `/mailboxes/${MAILBOX_ID}`, {
+      redirectToMailboxId: OTHER_MAILBOX_ID,
+    });
+    expect(res.status).toBe(204);
+    const rows = await db().select().from(redirect).where(eq(redirect.localPart, "team"));
+    expect(rows.map((r) => r.targetMailboxId)).toEqual([OTHER_MAILBOX_ID]);
+    const row = await db().query.mailbox.findFirst({ where: eq(mailbox.id, MAILBOX_ID) });
+    expect(row?.pendingPurge).toBe("delete");
+  });
+
   it("400s redirecting a mailbox to itself", async () => {
     const res = await request(asAdmin(), "DELETE", `/mailboxes/${MAILBOX_ID}`, {
       redirectToMailboxId: MAILBOX_ID,

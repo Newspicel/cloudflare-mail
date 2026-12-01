@@ -3,6 +3,7 @@ import { mcp } from "@better-auth/mcp";
 import { passkey } from "@better-auth/passkey";
 import { type DB, makeDB, schema } from "@cfmail/db";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { createAuthMiddleware, isAPIError } from "better-auth/api";
 import { betterAuth } from "better-auth/minimal";
 import { admin } from "better-auth/plugins/admin";
 import { jwt } from "better-auth/plugins/jwt";
@@ -27,10 +28,12 @@ interface CreateAuthOpts {
   baseURL: string;
 }
 
-// App preferences ride on the session user so /api/me returns them and
-// authClient.updateUser persists them. Value is a JSON string (UserPrefs).
+// App preferences (a JSON UserPrefs string) live on the user row. They stay out
+// of the session payload, which is copied into a cookie on every request:
+// GET /api/me reads them from D1 and PATCH /api/me/preferences merges them.
+// updateUser still accepts the field for clients installed before that route.
 export const userAdditionalFields = {
-  preferences: { type: "string", required: false, input: true },
+  preferences: { type: "string", required: false, input: true, returned: false },
 } as const;
 
 // The protected resource MCP access tokens are audience-bound to. Derived from
@@ -39,11 +42,35 @@ export function mcpResource(baseURL: string): string {
   return `${baseURL}/api/mcp`;
 }
 
+// The MCP plugin only accepts an HTTPS resource, or plain HTTP on loopback; on
+// any other origin (wrangler dev reached over a LAN) MCP is off rather than
+// taking every other route down with it.
+export function mcpEnabled(baseURL: string): boolean {
+  const { protocol, hostname } = new URL(baseURL);
+  return (
+    protocol === "https:" ||
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname === "[::1]" ||
+    /^127\.\d+\.\d+\.\d+$/.test(hostname)
+  );
+}
+
+// Clients register by Client ID Metadata Document (an HTTPS URL they own),
+// never anonymously — open dynamic registration stays off. One instance per
+// isolate: the resolver's metadata cache and per-origin fetch budget live in
+// it, and a stored document stays usable through a day of upstream outage.
+const cimdPlugin = cimd({
+  fetchClientMetadataResource,
+  metadataProfile: "mcp-2026-07-28",
+  metadataStaleIfError: "24h",
+});
+
 // The Better Auth plugin list. Kept here (not inlined below) so the schema
 // drift test can ask Better Auth for the exact tables/columns these plugins
 // require and diff them against schema.ts. This is the single source of truth.
 export function authPlugins(baseURL: string) {
-  return [
+  const core = [
     admin({
       defaultRole: "user",
       adminRoles: ["admin"],
@@ -60,26 +87,66 @@ export function authPlugins(baseURL: string) {
     // signed with these keys. `/token` (a JWT for the browser session) is
     // disabled below and its header suppressed — nothing here should mint one.
     jwt({ disableSettingJwtHeader: true }),
+  ];
+  type Plugin = (typeof core)[number] | ReturnType<typeof mcp> | typeof cimdPlugin;
+  if (!mcpEnabled(baseURL)) return core as Plugin[];
+  return [
+    ...core,
     mcp({
       loginPage: "/login",
       consentPage: "/oauth/consent",
       resource: mcpResource(baseURL),
+      // No signed-in user manages OAuth clients: CIMD is the only way in.
+      clientPrivileges: () => false,
     }),
-    // Clients register by Client ID Metadata Document (an HTTPS URL they own),
-    // never anonymously — open dynamic registration stays off.
-    cimd({ fetchClientMetadataResource, metadataProfile: "mcp-2026-07-28" }),
+    cimdPlugin,
   ];
 }
 
+// Routes after which this browser holds no live session.
+const SESSION_ENDING_PATHS = new Set(["/sign-out", "/revoke-sessions"]);
+
+// Immutable once written, so one D1 read per isolate rather than per request.
+let authSecret: string | undefined;
+
+// Client management a signed-in user could otherwise reach through the
+// /api/auth passthrough; registration is CIMD only (invariant 14).
+const OAUTH_CLIENT_PATHS = [
+  "/oauth2/create-client",
+  "/oauth2/get-client",
+  "/oauth2/get-clients",
+  "/oauth2/update-client",
+  "/oauth2/client/rotate-secret",
+  "/oauth2/delete-client",
+];
+
+// The admin plugin stays for its role/ban fields, but user changes go through
+// api/users.ts: these would skip its self-demote/self-ban checks and its refusal
+// to cascade a user's mailboxes past markMailboxPurge.
+const ADMIN_WRITE_PATHS = [
+  "/admin/create-user",
+  "/admin/update-user",
+  "/admin/set-role",
+  "/admin/set-user-password",
+  "/admin/ban-user",
+  "/admin/unban-user",
+  "/admin/remove-user",
+  "/admin/impersonate-user",
+  "/admin/stop-impersonating",
+  "/admin/revoke-user-session",
+  "/admin/revoke-user-sessions",
+];
+
 export async function createAuth({ env, db, baseURL }: CreateAuthOpts) {
   const database = db ?? makeDB(env.DB);
-  const secret = await getOrCreateAuthSecret(database);
+  authSecret ??= await getOrCreateAuthSecret(database);
+  const secret = authSecret;
 
   return betterAuth({
     baseURL,
     secret,
     trustedOrigins: [baseURL],
-    disabledPaths: ["/token"],
+    disabledPaths: ["/token", ...OAUTH_CLIENT_PATHS, ...ADMIN_WRITE_PATHS],
     // Off at runtime; the bundle drop happens via the semantic-conventions
     // shim alias in wrangler.jsonc (the flag alone doesn't tree-shake it).
     telemetry: { enabled: false },
@@ -170,6 +237,15 @@ export async function createAuth({ env, db, baseURL }: CreateAuthOpts) {
       // Cloudflare's canonical client-IP header, so rate-limit buckets key on
       // the real client rather than an easily spoofed X-Forwarded-For.
       ipAddress: { ipAddressHeaders: ["cf-connecting-ip", "x-forwarded-for"] },
+    },
+    // Message bodies, attachments and proxied images are cached long-lived and
+    // privately; once the session ends, evict them so they can't be reopened.
+    hooks: {
+      after: createAuthMiddleware(async (ctx) => {
+        if (SESSION_ENDING_PATHS.has(ctx.path) && !isAPIError(ctx.context.returned)) {
+          ctx.setHeader("Clear-Site-Data", '"cache"');
+        }
+      }),
     },
     databaseHooks: {
       session: {

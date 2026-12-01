@@ -62,7 +62,7 @@ export function avatarRoutes() {
       if (!isSafe(userId) || !isSafe(id)) throw new HTTPException(400, { message: "bad key" });
 
       const obj = await c.env.BLOBS.get(`avatar/${userId}/${id}`);
-      if (!obj) throw new HTTPException(404, { message: "not found" });
+      if (!obj) throw new HTTPException(404, { message: "Not found." });
       const contentType = obj.httpMetadata?.contentType ?? "application/octet-stream";
       return new Response(obj.body, {
         headers: {

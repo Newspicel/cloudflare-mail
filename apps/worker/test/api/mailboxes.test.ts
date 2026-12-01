@@ -1,4 +1,13 @@
-import { contactKey, domain, mailbox, mailboxInvite, mailboxMember } from "@cfmail/db/schema";
+import {
+  contactKey,
+  domain,
+  mailbox,
+  mailboxInvite,
+  mailboxMember,
+  message,
+  thread,
+} from "@cfmail/db/schema";
+import { Flag } from "@cfmail/shared/flags";
 import { MailboxKind, Perm } from "@cfmail/shared/permissions";
 import { and, eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -19,6 +28,7 @@ import {
   owner,
   seedBase,
   seedContactKey,
+  seedThread,
 } from "../support/seed.ts";
 
 const asOwner = () => mountApp(mailboxesRoutes, owner);
@@ -93,6 +103,22 @@ describe("GET /", () => {
     expect(body.mailboxes.map((m) => m.id)).not.toContain(SERVICE_MAILBOX_ID);
   });
 
+  it("counts only mail newer than the cutoff while a mailbox is being emptied", async () => {
+    const old = await seedThread(db(), MAILBOX_ID, { unreadCount: 1 });
+    await seedThread(db(), MAILBOX_ID, { unreadCount: 1 });
+    await db()
+      .update(message)
+      .set({ createdAt: new Date(Date.now() - 3_600_000) })
+      .where(eq(message.id, old.messageId));
+    await db()
+      .update(mailbox)
+      .set({ pendingPurge: "empty", pendingPurgeAt: new Date(Date.now() - 600_000) })
+      .where(eq(mailbox.id, MAILBOX_ID));
+    const res = await request(asOwner(), "GET", "/");
+    const body = (await res.json()) as { mailboxes: { id: string; unread: number }[] };
+    expect(body.mailboxes.find((m) => m.id === MAILBOX_ID)?.unread).toBe(1);
+  });
+
   it("returns an empty list for a user with no mailboxes", async () => {
     const res = await request(asOutsider(), "GET", "/");
     const body = (await res.json()) as { mailboxes: unknown[] };
@@ -144,6 +170,30 @@ describe("POST /", () => {
     expect(res.status).toBe(403);
   });
 
+  it("400s a temp mailbox (only /api/temp sets an expiry)", async () => {
+    await setDomainKinds(MailboxKind.TEMP);
+    const res = await request(asAdmin(), "POST", "/", {
+      domainId: DOMAIN_ID,
+      localPart: "promo",
+      type: "temp",
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("never sets an expiry on a regular mailbox", async () => {
+    await setDomainKinds(MailboxKind.PERSONAL);
+    const res = await request(asAdmin(), "POST", "/", {
+      domainId: DOMAIN_ID,
+      localPart: "keep",
+      type: "personal",
+      ttlSeconds: 3600,
+    });
+    expect(res.status).toBe(201);
+    const { id } = (await res.json()) as { id: string };
+    const row = await db().query.mailbox.findFirst({ where: eq(mailbox.id, id) });
+    expect(row?.expiresAt).toBeNull();
+  });
+
   it("creates a mailbox as admin when the domain allows the kind", async () => {
     await setDomainKinds(MailboxKind.PERSONAL);
     const res = await request(asAdmin(), "POST", "/", {
@@ -157,6 +207,17 @@ describe("POST /", () => {
     const row = await db().query.mailbox.findFirst({ where: eq(mailbox.id, id) });
     expect(row?.localPart).toBe("mixedcase"); // lowercased
     expect(row?.ownerUserId).toBe(ADMIN_ID);
+  });
+
+  it("409s an address that is already taken", async () => {
+    await setDomainKinds(MailboxKind.PERSONAL);
+    const res = await request(asAdmin(), "POST", "/", {
+      domainId: DOMAIN_ID,
+      localPart: "Team",
+      type: "personal",
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "address already in use", code: "conflict" });
   });
 });
 
@@ -225,6 +286,17 @@ describe("PATCH /:id/settings", () => {
     expect(res.status).toBe(200);
     const row = await db().query.mailbox.findFirst({ where: eq(mailbox.id, MAILBOX_ID) });
     expect(row?.displayName).toBe("Team Inbox"); // trimmed
+  });
+
+  it("answers with the updated settings document, as GET does", async () => {
+    const res = await request(asOwner(), "PATCH", `/${MAILBOX_ID}/settings`, {
+      signature: "-- \nAnn",
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { id: string; signature: string; spamFilter: string };
+    expect(body.id).toBe(MAILBOX_ID);
+    expect(body.signature).toBe("-- \nAnn");
+    expect(body.spamFilter).toBe("standard");
   });
 
   it("400s a temp mailbox", async () => {
@@ -425,6 +497,26 @@ describe("contact keys", () => {
   });
 });
 
+const eml = (id: string, extra: string[] = []) =>
+  [
+    "From: Alice <alice@elsewhere.test>",
+    "To: team@example.com",
+    `Subject: ${extra.length ? "Re: " : ""}Plan`,
+    `Message-ID: <${id}@elsewhere.test>`,
+    "Date: Thu, 04 Mar 2021 10:00:00 +0000",
+    ...extra,
+    "",
+    `Body of ${id}`,
+  ].join("\r\n");
+// Old replies to one root share a thread (the id derives from the root).
+const reply = (id: string) =>
+  eml(id, ["In-Reply-To: <a@elsewhere.test>", "References: <a@elsewhere.test>"]);
+const importOne = async (raw: string, query = "") => {
+  const res = await request(asOwner(), "POST", `/${MAILBOX_ID}/import${query}`, raw);
+  expect(res.status).toBe(200);
+  return (await res.json()) as { messageId: string; threadId: string };
+};
+
 describe("POST /:id/import", () => {
   it("401s an anonymous caller", async () => {
     const res = await request(asAnon(), "POST", `/${MAILBOX_ID}/import`, "raw");
@@ -440,6 +532,33 @@ describe("POST /:id/import", () => {
   it("400s an empty body", async () => {
     const res = await request(asOwner(), "POST", `/${MAILBOX_ID}/import`);
     expect(res.status).toBe(400);
+  });
+
+  it("trashes an imported deleted reply on its own, with a fresh retention clock", async () => {
+    const a = await importOne(reply("a2"));
+    const b = await importOne(reply("b"), "?trashed=1&seen=0");
+    expect(b.threadId).toBe(a.threadId);
+
+    const t = await db().query.thread.findFirst({ where: eq(thread.id, a.threadId) });
+    expect(t).toMatchObject({ trashed: false, spam: false, unreadCount: 0 });
+    const msgs = await db().query.message.findMany({ where: eq(message.threadId, a.threadId) });
+    const byId = new Map(msgs.map((m) => [m.id, m]));
+    expect((byId.get(a.messageId)?.flags ?? 0) & Flag.TRASH).toBe(0);
+    expect(byId.get(a.messageId)?.trashedAt).toBeNull();
+    expect((byId.get(b.messageId)?.flags ?? 0) & Flag.TRASH).toBe(Flag.TRASH);
+    expect(byId.get(b.messageId)?.trashedAt?.getTime()).toBeGreaterThan(Date.now() - 60_000);
+  });
+
+  it("files spam only for a thread the import started", async () => {
+    const a = await importOne(reply("a2"));
+    await importOne(reply("b"), "?spam=1");
+    expect((await db().query.thread.findFirst({ where: eq(thread.id, a.threadId) }))?.spam).toBe(
+      false,
+    );
+    const c = await importOne(eml("c"), "?spam=1");
+    expect((await db().query.thread.findFirst({ where: eq(thread.id, c.threadId) }))?.spam).toBe(
+      true,
+    );
   });
 
   it("400s importing into a service mailbox", async () => {
@@ -533,6 +652,19 @@ describe("members", () => {
       where: and(eq(mailboxMember.mailboxId, MAILBOX_ID), eq(mailboxMember.userId, OUTSIDER_ID)),
     });
     expect(row?.perms).toBe(Perm.READ | Perm.WRITE);
+  });
+
+  it("400s sharing a non-group mailbox", async () => {
+    await insertMailbox("solo", { type: "personal" });
+    const res = await request(asOwner(), "POST", "/solo/members", {
+      mailboxId: "solo",
+      userId: OUTSIDER_ID,
+      read: true,
+    });
+    expect(res.status).toBe(400);
+    expect(
+      await db().query.mailboxMember.findFirst({ where: eq(mailboxMember.mailboxId, "solo") }),
+    ).toBeUndefined();
   });
 
   it("removes a member", async () => {

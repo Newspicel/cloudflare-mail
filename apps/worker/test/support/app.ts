@@ -1,9 +1,8 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { makeDB } from "@cfmail/db";
 import { Hono } from "hono";
-import { HTTPException } from "hono/http-exception";
+import { onApiError } from "../../src/api/util.ts";
 import type { AppBindings, Env } from "../../src/env.ts";
-import { AppError, httpStatus } from "../../src/errors.ts";
 
 export const e = env as unknown as Env & {
   TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1];
@@ -41,16 +40,8 @@ export function mountApp(
     await next();
   });
   app.route("/", routes());
-  // Mirror the production error shape (see api/index.ts) so tests can assert on
-  // `{ error }` bodies and status codes uniformly.
-  app.onError((err, c) => {
-    if (err instanceof HTTPException) {
-      if (err.res) return err.getResponse();
-      return c.json({ error: err.message }, err.status);
-    }
-    if (err instanceof AppError) return c.json({ error: err.message }, httpStatus(err.code));
-    return c.json({ error: "internal_error" }, 500);
-  });
+  // The production error handler itself, so bodies are the real envelope.
+  app.onError(onApiError);
   return app;
 }
 

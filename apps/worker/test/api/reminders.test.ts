@@ -1,4 +1,6 @@
+import { reminder } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
+import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { remindersRoutes } from "../../src/api/reminders.ts";
 import { applyMigrationsOnce, db, mountApp, request, resetDb } from "../support/app.ts";
@@ -6,6 +8,7 @@ import {
   grantMember,
   MAILBOX_ID,
   member,
+  OTHER_MAILBOX_ID,
   outsider,
   owner,
   seedBase,
@@ -113,5 +116,27 @@ describe("reminders", () => {
     const { id } = await create(asOwner(), threadId);
     expect((await request(asOwner(), "DELETE", `/${id}`)).status).toBe(204);
     expect((await request(asOwner(), "DELETE", `/${id}`)).status).toBe(404);
+  });
+
+  it("checks the thread itself, not the mailbox named in the body", async () => {
+    await grantMember(db(), Perm.READ, MAILBOX_ID);
+    const { threadId } = await seedThread(db(), OTHER_MAILBOX_ID);
+    const { status } = await create(mountApp(remindersRoutes, member), threadId);
+    expect(status).toBe(403);
+  });
+
+  it("takes the mailbox from the thread (the All view sends 'all')", async () => {
+    const { threadId } = await seedThread(db(), OTHER_MAILBOX_ID);
+    const { status, id } = await create(asOwner(), threadId, { mailboxId: "all" });
+    expect(status).toBe(201);
+    const row = await db().query.reminder.findFirst({ where: eq(reminder.id, id!) });
+    expect(row?.mailboxId).toBe(OTHER_MAILBOX_ID);
+  });
+
+  it("400s a messageId from another thread", async () => {
+    const { threadId } = await seedThread(db());
+    const other = await seedThread(db());
+    const { status } = await create(asOwner(), threadId, { messageId: other.messageId });
+    expect(status).toBe(400);
   });
 });

@@ -1,11 +1,13 @@
 import { EmailMessage } from "cloudflare:email";
 import type { DB } from "@cfmail/db";
 import { mailbox, ruleSendLog } from "@cfmail/db/schema";
+import { normalizeMessageId } from "@cfmail/shared/schemas";
 import { and, count, eq, gt } from "drizzle-orm";
 import type { Env } from "../env.ts";
 import { escapeHtml } from "../lib/encoding.ts";
-import { buildMime, type ParsedEmail } from "./mime.ts";
+import { buildMime, flattenAddrs, type ParsedEmail } from "./mime.ts";
 import type { RuleOutcome } from "./rules.ts";
+import type { AuthResult } from "./spam.ts";
 
 const HOUR_MS = 60 * 60 * 1000;
 const AUTO_REPLY_WINDOW_MS = 4 * 24 * HOUR_MS; // one vacation reply per sender / 4 days
@@ -20,6 +22,9 @@ export interface RuleSendContext {
   outcome: RuleOutcome;
   parsed: ParsedEmail;
   envelopeFrom: string; // SMTP MAIL FROM, for bounce detection
+  // Scored as spam or filed there by a rule: never forwarded or answered.
+  junk: boolean;
+  auth: AuthResult;
 }
 
 // Fire a matched rule's outbound actions (forward copies, vacation auto-replies)
@@ -28,6 +33,7 @@ export interface RuleSendContext {
 // already succeeded. Throttle + rate-cap state lives in `rule_send_log`.
 export async function runRuleSends(env: Env, db: DB, ctx: RuleSendContext): Promise<void> {
   const { outcome } = ctx;
+  if (ctx.junk) return;
   if (outcome.forwards.length === 0 && outcome.autoReplies.length === 0) return;
 
   // Hourly budget across all auto-sends for this mailbox.
@@ -78,9 +84,11 @@ export async function runRuleSends(env: Env, db: DB, ctx: RuleSendContext): Prom
 }
 
 // Whether an inbound message is eligible for a vacation auto-reply. Skips
-// automated/bulk/list mail, bounces, and self — the standard backscatter guards.
+// automated/bulk/list mail, bounces, self, and a From that failed DMARC (likely
+// forged) — the standard backscatter guards.
 function shouldAutoReply(ctx: RuleSendContext, headerFrom: string): boolean {
   if (headerFrom.toLowerCase() === ctx.selfAddr.toLowerCase()) return false;
+  if (ctx.auth.dmarc === "fail") return false;
 
   const env = ctx.envelopeFrom.trim().toLowerCase();
   // Empty envelope sender = a bounce/DSN; never reply (would loop or backscatter).
@@ -197,7 +205,7 @@ function buildAutoReply(
   subject: string | undefined,
   body: string,
 ): string {
-  const origId = ctx.parsed.messageId ?? undefined;
+  const origId = normalizeMessageId(ctx.parsed.messageId) ?? undefined;
   return buildMime({
     messageId: `<${crypto.randomUUID()}@${ctx.domainName}>`,
     from: { name: fromName, address: ctx.selfAddr },
@@ -220,10 +228,8 @@ function formatAddr(a: { name?: string; address?: string } | undefined): string 
   return a.name ? `${a.name} <${a.address}>` : a.address;
 }
 
-function formatAddrs(addrs: unknown): string {
-  if (!Array.isArray(addrs)) return "";
-  return addrs
-    .map((a) => formatAddr(a as { name?: string; address?: string }))
-    .filter(Boolean)
+function formatAddrs(addrs: ParsedEmail["to"]): string {
+  return flattenAddrs(addrs)
+    .map((a) => formatAddr(a))
     .join(", ");
 }

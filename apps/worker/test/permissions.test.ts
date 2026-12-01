@@ -5,7 +5,12 @@ import { ALL_PERMS, Perm } from "@cfmail/shared/permissions";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../src/env.ts";
 import { AppError } from "../src/errors.ts";
-import { requirePerm, resolveAccess } from "../src/permissions.ts";
+import {
+  accessibleMailboxAccess,
+  accessibleMailboxIds,
+  requirePerm,
+  resolveAccess,
+} from "../src/permissions.ts";
 
 const e = env as unknown as Env & { TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
 
@@ -79,7 +84,7 @@ describe("resolveAccess", () => {
       userId: OWNER_ID,
       perms: ALL_PERMS,
       isOwner: true,
-      purging: false,
+      purgeCutoff: null,
     });
   });
 
@@ -91,7 +96,7 @@ describe("resolveAccess", () => {
       userId: MEMBER_ID,
       perms: Perm.READ | Perm.WRITE,
       isOwner: false,
-      purging: false,
+      purgeCutoff: null,
     });
   });
 
@@ -158,6 +163,19 @@ describe("requirePerm — denial paths", () => {
 
   it("missing mailbox is forbidden (not a 404)", async () => {
     await expectForbidden(requirePerm(db, OWNER_ID, "does-not-exist", Perm.READ));
+  });
+});
+
+describe("accessibleMailboxIds / accessibleMailboxAccess", () => {
+  it("a membership without READ doesn't reach the combined views", async () => {
+    await grantMember(MAILBOX_ID, Perm.WRITE);
+    expect(await accessibleMailboxIds(db, MEMBER_ID)).toEqual([]);
+    expect(await accessibleMailboxIds(db, MEMBER_ID, { perm: Perm.WRITE })).toEqual([MAILBOX_ID]);
+  });
+
+  it("a zero-perm membership is no access at all", async () => {
+    await grantMember(MAILBOX_ID, 0);
+    expect(await accessibleMailboxAccess(db, MEMBER_ID)).toEqual([]);
   });
 });
 

@@ -7,7 +7,7 @@
 // guard so a hostile domain can't point us at an internal address.
 
 import { safeRedirectFetch } from "../ssrf.ts";
-import { type PublicKeyInfo, readPublicKeyInfoBinary } from "./pgp.ts";
+import { canEncryptTo, type PublicKeyInfo, readPublicKeyInfosBinary } from "./pgp.ts";
 
 const WKD_TIMEOUT_MS = 4000;
 const MAX_WKD_BYTES = 256 * 1024;
@@ -74,9 +74,14 @@ async function tryUrl(url: string, addr: string): Promise<PublicKeyInfo | null> 
     if (len > MAX_WKD_BYTES) return null;
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_WKD_BYTES) return null;
-    const info = await readPublicKeyInfoBinary(bytes);
-    // Only trust a key that actually claims the address we looked up.
-    return info.emails.includes(addr) ? info : null;
+    // Only trust a key that actually claims the address we looked up; of several,
+    // prefer one we can still encrypt to.
+    const infos = (await readPublicKeyInfosBinary(bytes)).filter((i) => i.emails.includes(addr));
+    for (const info of infos) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await canEncryptTo(info.publicArmored)) return info;
+    }
+    return infos[0] ?? null;
   } catch {
     return null;
   }

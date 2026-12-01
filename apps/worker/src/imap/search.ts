@@ -13,7 +13,7 @@ import {
   type Tok,
   tokString,
 } from "./protocol.ts";
-import { internalDate, type UidEntry } from "./store.ts";
+import { internalDate, type MessageText, type UidEntry } from "./store.ts";
 
 type Node =
   | { k: "all" }
@@ -149,13 +149,36 @@ export function parseSearchKeys(toks: Tok[]): Node {
 export interface SearchContext {
   entries: UidEntry[];
   raw: (entry: UidEntry) => Promise<Uint8Array>;
+  size: (entry: UidEntry) => Promise<number>;
+  texts: (messageIds: string[]) => Promise<Map<string, MessageText>>;
+}
+
+// Body text is loaded per batch, only when a BODY/TEXT key needs it.
+const TEXT_BATCH = 90;
+
+function needsText(n: Node): boolean {
+  switch (n.k) {
+    case "not":
+      return needsText(n.n);
+    case "or":
+      return needsText(n.a) || needsText(n.b);
+    case "and":
+      return n.list.some(needsText);
+    case "text":
+      return n.field === "body" || n.field === "text";
+    default:
+      return false;
+  }
 }
 
 // Returns the matching entries in folder order.
 export async function evaluateSearch(node: Node, ctx: SearchContext): Promise<UidEntry[]> {
   const seqs = ctx.entries.map((_, i) => i + 1);
   const uids = ctx.entries.map((e) => e.uid);
+  const sets = new Map<Node, Set<number>>();
   const headerCache = new Map<string, Map<string, string[]>>();
+  const withText = needsText(node);
+  let texts = new Map<string, MessageText>();
 
   async function headersOf(e: UidEntry): Promise<Map<string, string[]>> {
     const hit = headerCache.get(e.msg.id);
@@ -183,15 +206,19 @@ export async function evaluateSearch(node: Node, ctx: SearchContext): Promise<Ui
         return true;
       }
       case "set": {
-        const members = expandSequenceSet(n.spec, n.uid ? uids : seqs);
-        return members.includes(n.uid ? e.uid : idx + 1);
+        let members = sets.get(n);
+        if (!members) {
+          members = new Set(expandSequenceSet(n.spec, n.uid ? uids : seqs));
+          sets.set(n, members);
+        }
+        return members.has(n.uid ? e.uid : idx + 1);
       }
       case "bit":
         return ((e.msg.flags & n.bit) !== 0) === n.on;
       case "answered":
         return e.answered === n.on;
       case "text":
-        return matchText(n.field, n.s, e);
+        return matchText(n.field, n.s, e, texts.get(e.msg.id));
       case "header": {
         if (n.name === "from") return matchText("from", n.s, e);
         if (n.name === "to") return matchText("to", n.s, e);
@@ -214,13 +241,18 @@ export async function evaluateSearch(node: Node, ctx: SearchContext): Promise<Ui
         if (n.op === "on") return day === ref;
         return day >= ref;
       }
-      case "size":
-        return n.op === "larger" ? e.msg.sizeBytes > n.n : e.msg.sizeBytes < n.n;
+      case "size": {
+        const size = await ctx.size(e);
+        return n.op === "larger" ? size > n.n : size < n.n;
+      }
     }
   }
 
   const out: UidEntry[] = [];
   for (let i = 0; i < ctx.entries.length; i++) {
+    if (withText && i % TEXT_BATCH === 0) {
+      texts = await ctx.texts(ctx.entries.slice(i, i + TEXT_BATCH).map((e) => e.msg.id));
+    }
     const e = ctx.entries[i]!;
     if (await test(node, e, i)) out.push(e);
   }
@@ -239,6 +271,7 @@ function matchText(
   field: "from" | "to" | "cc" | "bcc" | "subject" | "body" | "text",
   s: string,
   e: UidEntry,
+  text?: MessageText,
 ): boolean {
   const m = e.msg;
   switch (field) {
@@ -253,10 +286,10 @@ function matchText(
     case "subject":
       return contains(m.subject, s);
     case "body":
-      return contains(m.bodyText ?? "", s);
+      return contains(text?.bodyText ?? "", s);
     case "text":
       return contains(
-        `${m.subject} ${m.fromName ?? ""} ${m.fromAddr} ${m.toText ?? ""} ${m.bodyText ?? ""}`,
+        `${m.subject} ${m.fromName ?? ""} ${m.fromAddr} ${text?.toText ?? ""} ${text?.bodyText ?? ""}`,
         s,
       );
   }

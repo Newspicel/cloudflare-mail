@@ -63,31 +63,86 @@ export async function verifyProxyUrl(
 
 // ─── HTML rewriting ─────────────────────────────────────────────────────────
 
+/** A scheme-relative `//host/x` as the https URL a client would resolve it to. */
+export function absoluteRemoteUrl(raw: string): string {
+  const t = raw.trim();
+  return t.startsWith("//") ? `https:${t}` : raw;
+}
+
 async function toProxyUrl(secret: string, raw: string): Promise<string | null> {
+  const abs = absoluteRemoteUrl(raw);
   let parsed: URL;
   try {
-    parsed = new URL(raw);
+    parsed = new URL(abs);
   } catch {
     return null; // relative / malformed — leave untouched
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-  const sig = await sign(secret, raw);
-  return `${PROXY_PATH}?u=${encodeURIComponent(strToB64url(raw))}&s=${encodeURIComponent(sig)}`;
+  const sig = await sign(secret, abs);
+  return `${PROXY_PATH}?u=${encodeURIComponent(strToB64url(abs))}&s=${encodeURIComponent(sig)}`;
 }
 
-// A srcset is `url descriptor, url descriptor, …`; rewrite each candidate URL.
-async function rewriteSrcset(secret: string, srcset: string): Promise<string> {
+// The only references left in place when not proxied: inline `cid:` and `data:`
+// images. A relative or malformed one resolves against the app's own origin
+// (the body frame inherits it), where the reader's browser fetches it with cookies.
+function staysInline(raw: string): boolean {
+  return /^\s*(?:cid|data):/i.test(raw);
+}
+
+async function rewriteRef(secret: string, raw: string): Promise<string | null> {
+  return (await toProxyUrl(secret, raw)) ?? (staysInline(raw) ? raw : null);
+}
+
+async function rewriteRefAttr(secret: string, el: Element, name: string): Promise<void> {
+  const value = el.getAttribute(name);
+  if (value === null) return;
+  const next = await rewriteRef(secret, value);
+  if (next === null) el.removeAttribute(name);
+  else if (next !== value) el.setAttribute(name, next);
+}
+
+export interface SrcsetCandidate {
+  url: string;
+  desc: string;
+}
+
+// The HTML srcset grammar: a URL is a run of non-whitespace and may contain
+// commas (CDN transforms like `w_600,h_300`); only a comma trailing the URL or
+// following its descriptors separates candidates.
+export function parseSrcset(srcset: string): SrcsetCandidate[] {
+  const out: SrcsetCandidate[] = [];
+  let i = 0;
+  while (i < srcset.length) {
+    while (i < srcset.length && /[\s,]/.test(srcset[i]!)) i++;
+    if (i >= srcset.length) break;
+    const start = i;
+    while (i < srcset.length && !/\s/.test(srcset[i]!)) i++;
+    let url = srcset.slice(start, i);
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+      out.push({ url, desc: "" });
+      continue;
+    }
+    const descStart = i;
+    while (i < srcset.length && srcset[i] !== ",") i++;
+    out.push({ url, desc: srcset.slice(descStart, i).trim() });
+  }
+  return out;
+}
+
+function joinSrcset(candidates: SrcsetCandidate[]): string {
+  return candidates.map((c) => (c.desc ? `${c.url} ${c.desc}` : c.url)).join(", ");
+}
+
+async function rewriteSrcset(secret: string, srcset: string): Promise<string | null> {
   const parts = await Promise.all(
-    srcset.split(",").map(async (candidate) => {
-      const trimmed = candidate.trim();
-      if (!trimmed) return null;
-      const [url, ...rest] = trimmed.split(/\s+/);
-      if (!url) return null;
-      const proxied = await toProxyUrl(secret, url);
-      return [proxied ?? url, ...rest].join(" ");
+    parseSrcset(srcset).map(async (c) => {
+      const url = await rewriteRef(secret, c.url);
+      return url === null ? null : { ...c, url };
     }),
   );
-  return parts.filter(Boolean).join(", ");
+  const kept = parts.filter((c): c is SrcsetCandidate => c !== null);
+  return kept.length ? joinSrcset(kept) : null;
 }
 
 // Matches `url( … )` in CSS — both `url(http://x)` and `url("http://x")`.
@@ -99,7 +154,8 @@ const CSS_IMPORT_RE = /@import[^;]+;/gi;
 /**
  * Rewrite remote URLs inside a CSS string (a `style` attribute or a `<style>`
  * block) so background images and the like load through the proxy. Drops
- * `@import` outright. Relative/`data:` URLs are left untouched.
+ * `@import` outright and turns a relative `url()` into `none`; `cid:`, `data:`
+ * and same-document `#fragment` references are left untouched.
  */
 async function rewriteCss(secret: string, css: string): Promise<string> {
   const cleaned = css.replace(CSS_IMPORT_RE, "");
@@ -110,13 +166,11 @@ async function rewriteCss(secret: string, css: string): Promise<string> {
   await Promise.all(
     [...urls].map(async (u) => {
       const proxied = await toProxyUrl(secret, u.trim());
-      if (proxied) map.set(u, proxied);
+      if (proxied) map.set(u, `url("${proxied}")`);
+      else if (!staysInline(u) && !u.trim().startsWith("#")) map.set(u, "none");
     }),
   );
-  return cleaned.replace(CSS_URL_RE, (full, _q, u) => {
-    const proxied = map.get(u);
-    return proxied ? `url("${proxied}")` : full;
-  });
+  return cleaned.replace(CSS_URL_RE, (full, _q, u) => map.get(u) ?? full);
 }
 
 /**
@@ -132,24 +186,21 @@ export async function proxyRemoteContent(html: string, secret: string): Promise<
   const res = new HTMLRewriter()
     .on("img", {
       async element(el) {
-        const src = el.getAttribute("src");
-        if (src) {
-          const proxied = await toProxyUrl(secret, src);
-          if (proxied) el.setAttribute("src", proxied);
-        }
+        await rewriteRefAttr(secret, el, "src");
         const srcset = el.getAttribute("srcset");
-        if (srcset) el.setAttribute("srcset", await rewriteSrcset(secret, srcset));
+        if (srcset !== null) {
+          const next = await rewriteSrcset(secret, srcset);
+          if (next === null) el.removeAttribute("srcset");
+          else el.setAttribute("srcset", next);
+        }
       },
     })
     .on("*", {
       async element(el) {
         const style = el.getAttribute("style");
-        if (style?.includes("url(")) el.setAttribute("style", await rewriteCss(secret, style));
-        const bg = el.getAttribute("background");
-        if (bg) {
-          const proxied = await toProxyUrl(secret, bg);
-          if (proxied) el.setAttribute("background", proxied);
-        }
+        if (style && /url\(/i.test(style))
+          el.setAttribute("style", await rewriteCss(secret, style));
+        await rewriteRefAttr(secret, el, "background");
       },
     })
     .on("style", {
@@ -187,20 +238,12 @@ function cidToUrl(raw: string, messageId: string, cidMap: Map<string, string>): 
   return attId ? `/api/messages/${messageId}/attachments/${attId}/raw` : null;
 }
 
-// Rewrite each `cid:` candidate in a `srcset` (`url descriptor, …`), leaving the
-// descriptors and any non-cid candidates untouched.
+// Rewrite each `cid:` candidate in a `srcset`, leaving the descriptors and any
+// non-cid candidates untouched.
 function rewriteCidSrcset(srcset: string, messageId: string, cidMap: Map<string, string>): string {
-  return srcset
-    .split(",")
-    .map((candidate) => {
-      const trimmed = candidate.trim();
-      if (!trimmed) return null;
-      const [url, ...rest] = trimmed.split(/\s+/);
-      const mapped = url ? cidToUrl(url, messageId, cidMap) : null;
-      return [mapped ?? url, ...rest].join(" ");
-    })
-    .filter(Boolean)
-    .join(", ");
+  return joinSrcset(
+    parseSrcset(srcset).map((c) => ({ ...c, url: cidToUrl(c.url, messageId, cidMap) ?? c.url })),
+  );
 }
 
 // Rewrite `cid:` references inside a CSS string (a `style` attribute or `<style>`
@@ -234,7 +277,7 @@ export async function rewriteInlineCids(
         const mapped = src ? cidToUrl(src, messageId, cidMap) : null;
         if (mapped) el.setAttribute("src", mapped);
         const srcset = el.getAttribute("srcset");
-        if (srcset?.includes("cid:")) {
+        if (srcset && /cid:/i.test(srcset)) {
           el.setAttribute("srcset", rewriteCidSrcset(srcset, messageId, cidMap));
         }
       },
@@ -242,7 +285,7 @@ export async function rewriteInlineCids(
     .on("*", {
       element(el) {
         const style = el.getAttribute("style");
-        if (style?.includes("cid:")) {
+        if (style && /cid:/i.test(style)) {
           el.setAttribute("style", rewriteCidCss(style, messageId, cidMap));
         }
         const bg = el.getAttribute("background");

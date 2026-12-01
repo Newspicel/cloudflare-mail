@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   b64urlToStr,
   isBlockedHost,
+  parseSrcset,
   proxyRemoteContent,
   verifyProxyUrl,
 } from "../src/mail/img-proxy.ts";
@@ -42,6 +43,13 @@ describe("proxyRemoteContent", () => {
     expect(out).toContain("2x");
   });
 
+  it("keeps commas inside a srcset URL", async () => {
+    const url = "https://res.cloudinary.com/x/image/upload/w_600,h_300,c_fill/a.jpg";
+    const out = await proxyRemoteContent(`<img srcset="${url} 2x">`, SECRET);
+    expect(b64urlToStr(decodeURIComponent(paramsOf(out).u))).toBe(url);
+    expect(out).not.toContain("h_300");
+  });
+
   it("proxies CSS url() in an inline style attribute", async () => {
     const out = await proxyRemoteContent(
       `<div style="background-image:url(https://tracker.example/bg.png)"></div>`,
@@ -70,6 +78,23 @@ describe("proxyRemoteContent", () => {
     expect(out).toContain("color:red");
   });
 
+  it("proxies a scheme-relative src as https", async () => {
+    const out = await proxyRemoteContent('<img src="//cdn.example/p.gif">', SECRET);
+    const { u, s } = paramsOf(out);
+    expect(await verifyProxyUrl(SECRET, decodeURIComponent(u), decodeURIComponent(s))).toBe(
+      "https://cdn.example/p.gif",
+    );
+  });
+
+  it("proxies an uppercase URL() in an inline style", async () => {
+    const out = await proxyRemoteContent(
+      `<td style="background-image:URL(https://tracker.example/open.gif)"></td>`,
+      SECRET,
+    );
+    expect(out).not.toContain("tracker.example");
+    expect(out).toContain("/api/messages/proxy-image?u=");
+  });
+
   it("proxies the legacy background attribute", async () => {
     const out = await proxyRemoteContent(
       `<table background="https://tracker.example/t.gif"></table>`,
@@ -77,6 +102,35 @@ describe("proxyRemoteContent", () => {
     );
     expect(out).not.toContain("tracker.example");
     expect(out).toContain("/api/messages/proxy-image?u=");
+  });
+
+  it("drops relative references that would load from the app's own origin", async () => {
+    const out = await proxyRemoteContent(
+      '<img src="x" srcset="a.png 1x, data:image/png;base64,AA 2x" alt="a">' +
+        '<img srcset="/api/x 1x"><table background="../t.gif"></table>' +
+        '<div style="background:url(/api/me) no-repeat;filter:url(#f)"></div>' +
+        "<style>.y{background:url('pixel.gif')}</style>",
+      SECRET,
+    );
+    expect(out).toBe(
+      '<img srcset="data:image/png;base64,AA 2x" alt="a">' +
+        "<img><table></table>" +
+        '<div style="background:none no-repeat;filter:url(#f)"></div>' +
+        "<style>.y{background:none}</style>",
+    );
+  });
+});
+
+describe("parseSrcset", () => {
+  it("splits on separator commas only", () => {
+    expect(
+      parseSrcset(" a.jpg 1x, https://c/w_1,h_2/b.jpg 2x ,c.jpg,, d.jpg,e,f.jpg 100w"),
+    ).toEqual([
+      { url: "a.jpg", desc: "1x" },
+      { url: "https://c/w_1,h_2/b.jpg", desc: "2x" },
+      { url: "c.jpg", desc: "" },
+      { url: "d.jpg,e,f.jpg", desc: "100w" },
+    ]);
   });
 });
 

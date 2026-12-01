@@ -19,7 +19,7 @@ import {
   registrableDomain,
   urlHashForms,
 } from "./dnsbl.ts";
-import type { ParsedEmail } from "./mime.ts";
+import { htmlToText, type ParsedEmail } from "./mime.ts";
 
 export type SpamLevel = "off" | "auth" | "standard" | "ai";
 export type SpamVerdict = "clean" | "suspicious" | "spam";
@@ -84,6 +84,13 @@ const SPAM_KEYWORDS = [
   "risk-free",
   "double your",
 ];
+
+// Whole words only, and not the start of a contraction: "you won" must not
+// match "you won't" or "you wonder", nor "act now" match "contact now".
+const SPAM_PATTERNS = SPAM_KEYWORDS.map((kw) => ({
+  kw,
+  re: new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&")}\\b(?!['’]t\\b)`),
+}));
 
 export async function evaluateSpam(
   env: Env,
@@ -247,12 +254,12 @@ export function parseAuthResults(parsed: ParsedEmail): AuthResult {
 
 function scoreHeuristics(parsed: ParsedEmail): { score: number; reasons: string[] } {
   const subject = parsed.subject ?? "";
-  const body = parsed.text ?? stripHtml(parsed.html ?? "");
+  const body = parsed.text ?? htmlToText(parsed.html ?? "");
   const haystack = `${subject}\n${body}`.toLowerCase();
   const reasons: string[] = [];
   let score = 0;
 
-  const hits = SPAM_KEYWORDS.filter((kw) => haystack.includes(kw));
+  const hits = SPAM_PATTERNS.filter((p) => p.re.test(haystack)).map((p) => p.kw);
   if (hits.length) {
     score += Math.min(hits.length, 3);
     reasons.push(`Contains spam-associated phrasing (${hits.slice(0, 3).join(", ")}).`);
@@ -282,10 +289,6 @@ function isMostlyCaps(text: string): boolean {
   if (letters.length < 8) return false;
   const upper = text.replace(/[^A-Z]/g, "").length;
   return upper / letters.length > 0.7;
-}
-
-function stripHtml(html: string): string {
-  return html.replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ");
 }
 
 // ─── Spamhaus reputation (DQS) ───────────────────────────────────────────────
@@ -347,11 +350,11 @@ const IP_ZONES: Record<IpListKind, string> = {
   pbl: "PBL",
 };
 
+// Only the host that reached our MX can be refused. The hops behind it are
+// partly sender-written and often name an end user's client address (CGNAT and
+// mobile ranges sit on XBL routinely), so their listings only score.
 function ipReject(relay: RelayIp, listing: IpListing): string | null {
-  // PBL only means "this address shouldn't be talking to an MX directly", so it
-  // is a reason to refuse only when the address *is* the host that reached us.
-  if (listing.kind === "pbl" && !relay.connecting) return null;
-  return rejectReason(relay.ip, IP_ZONES[listing.kind]);
+  return relay.connecting ? rejectReason(relay.ip, IP_ZONES[listing.kind]) : null;
 }
 
 function domainReject(hit: DomainListing, source: NameSource): string | null {
@@ -377,7 +380,6 @@ const DOMAIN_LABELS: Record<DomainListKind, string> = {
 // puts the listed domain in the link. They score lower than the sender side
 // (a newsletter can legitimately link to an abused shortener) and are capped
 // both in how many names are looked up and in what they can contribute.
-const MAX_SENDER_NAMES = 5;
 const MAX_LINK_NAMES = 4;
 const LINK_WEIGHT_FACTOR = 0.5;
 const LINK_SCORE_CAP = 3;
@@ -401,11 +403,12 @@ async function scoreDomains(
     // The name the relay gave in EHLO: a throwaway or listed hostname there is
     // a signal in its own right, and the only one some spam carries.
     [ehloHost(parsed), "ehlo"],
-  ]).slice(0, MAX_SENDER_NAMES);
+  ]);
 
-  const links = candidates(extractLinkHosts(parsed).map((h) => [h, "link"] as const))
-    .filter((c) => !senderSide.some((s) => s.name === c.name))
-    .slice(0, MAX_LINK_NAMES);
+  const links = linkCandidates(extractLinkHosts(parsed))
+    .filter((name) => !senderSide.some((s) => s.name === name))
+    .slice(0, MAX_LINK_NAMES)
+    .map((name): Candidate => ({ name, source: "link" }));
 
   const all = [...senderSide, ...links];
   const hits = await Promise.all(all.map((c) => lookupDomain(key, c.name)));
@@ -496,7 +499,7 @@ function hblReason(kind: HblKind, display: string): string {
 function contentTargets(parsed: ParsedEmail): HblTarget[] {
   const out: HblTarget[] = [];
 
-  for (const url of unique(extractUrls(parsed)).slice(0, MAX_HBL_URLS)) {
+  for (const url of extractUrls(parsed).slice(0, MAX_HBL_URLS)) {
     const values = urlHashForms(url);
     if (values.length) out.push({ context: "url", values, display: url });
   }
@@ -547,8 +550,44 @@ function bodyText(parsed: ParsedEmail): string {
   return `${parsed.text ?? ""}\n${parsed.html ?? ""}`;
 }
 
+// The links a reader can follow, most telling first: URLs in the text part,
+// then <a>/<area> targets, then every other link attribute (images, stylesheets,
+// form actions), then for HTML-only mail the URLs written out in its visible text.
+// Reading attributes rather than raw markup keeps DOCTYPE and xmlns URLs from
+// using up the capped lookups, and decodes the &amp; an attribute escapes a
+// query string with, so its hash matches the URL actually requested.
 function extractUrls(parsed: ParsedEmail): string[] {
-  return [...bodyText(parsed).matchAll(URL_RE)].map((m) => m[0].replace(/[.,;:)\]]+$/, ""));
+  const text = urlsIn(parsed.text ?? "");
+  const anchors: string[] = [];
+  const other: string[] = [];
+  for (const tag of (parsed.html ?? "").matchAll(TAG_RE)) {
+    const into = /^(?:a|area)$/i.test(tag[1]!) ? anchors : other;
+    for (const attr of tag[2]!.matchAll(LINK_ATTR_RE)) {
+      const url = absoluteUrl(decodeAmp(attr[1] ?? attr[2] ?? attr[3] ?? ""));
+      if (url) into.push(url);
+    }
+  }
+  const visible = parsed.text ? [] : urlsIn(htmlToText(parsed.html ?? ""));
+  return unique([...text, ...anchors, ...other, ...visible]);
+}
+
+function urlsIn(text: string): string[] {
+  return [...text.matchAll(URL_RE)].map((m) => m[0].replace(/[.,;:)\]]+$/, ""));
+}
+
+const TAG_RE = /<([a-z][a-z0-9]*)\b([^>]*)>/gi;
+// An attribute name may follow a quote or `/` as well as whitespace (`<a/href=…>`).
+const LINK_ATTR_RE =
+  /[\s"'/](?:href|src|action|background)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
+
+function decodeAmp(value: string): string {
+  return value.replace(/&(?:amp|#0*38|#x0*26);/gi, "&");
+}
+
+function absoluteUrl(value: string): string | null {
+  const v = value.trim();
+  if (v.startsWith("//")) return `https:${v}`;
+  return /^https?:\/\/[^\s]/i.test(v) ? v : null;
 }
 
 function extractAddresses(parsed: ParsedEmail): string[] {
@@ -571,18 +610,18 @@ function describe(hit: DomainListing, source: NameSource): string {
 }
 
 // Each host expands to itself plus the domain it sits under, deduped in order —
-// Spamhaus lists subdomains as well as registered domains.
+// Spamhaus lists subdomains as well as registered domains. A name the relay also
+// gave in EHLO keeps the EHLO tag, whose refusal rule is the stricter one.
 function candidates(hosts: readonly (readonly [string | null, NameSource])[]): Candidate[] {
-  const seen = new Set<string>();
-  const out: Candidate[] = [];
+  const out = new Map<string, Candidate>();
   for (const [host, source] of hosts) {
     for (const name of host ? lookupNames(host) : []) {
-      if (seen.has(name)) continue;
-      seen.add(name);
-      out.push({ name, source });
+      const seen = out.get(name);
+      if (!seen) out.set(name, { name, source });
+      else if (source === "ehlo") seen.source = "ehlo";
     }
   }
-  return out;
+  return [...out.values()];
 }
 
 function hostOf(address: string | undefined): string | null {
@@ -597,16 +636,27 @@ function ehloHost(parsed: ParsedEmail): string | null {
   return top.match(/^\s*from\s+([a-z0-9][a-z0-9.-]*\.[a-z]{2,})/i)?.[1] ?? null;
 }
 
-const LINK_RE = /\bhttps?:\/\/([^\s"'<>)\]]+)/gi;
-
 function extractLinkHosts(parsed: ParsedEmail): string[] {
-  const body = `${parsed.text ?? ""}\n${parsed.html ?? ""}`;
-  const out: string[] = [];
-  for (const m of body.matchAll(LINK_RE)) {
-    // Strip path/query/fragment, userinfo and port down to the bare host.
-    out.push(m[1]!.split(/[/?#]/)[0]!.split("@").at(-1)!.split(":")[0]!);
-  }
-  return out;
+  // Strip scheme, path/query/fragment, userinfo and port down to the bare host.
+  return unique(
+    extractUrls(parsed).map(
+      (url) =>
+        url
+          .replace(/^[a-z]+:\/\//i, "")
+          .split(/[/?#]/)[0]!
+          .split("@")
+          .at(-1)!
+          .split(":")[0]!,
+    ),
+  );
+}
+
+// Every distinct registered domain first, then the subdomains under them: the
+// lookups are capped, and DBL lists far more registered domains than hosts, so
+// one link's subdomain shouldn't cost another link its only check.
+function linkCandidates(hosts: string[]): string[] {
+  const names = hosts.map(lookupNames).filter((n) => n.length > 0);
+  return unique([...names.map((n) => n.at(-1)), ...names.map((n) => n[0])]);
 }
 
 interface RelayIp {
@@ -623,7 +673,7 @@ const IPV4_RE = /\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/g;
 // that actually connected and is the only one a sender can't forge — but we
 // check the hops behind it too rather than assume a particular header layout,
 // since a spam source relaying through one more machine is still a spam source.
-// Only the connecting host can be refused on PBL (see ipReject).
+// Only the connecting host can be refused (see ipReject).
 function extractRelayIps(parsed: ParsedEmail): RelayIp[] {
   const out: RelayIp[] = [];
   const received = (parsed.headers ?? []).filter((h) => h.key === "received");
@@ -668,7 +718,7 @@ async function classifyWithAI(env: Env, db: DB, input: EvaluateInput): Promise<A
   }
 
   const subject = input.parsed.subject ?? "(no subject)";
-  const body = (input.parsed.text ?? stripHtml(input.parsed.html ?? ""))
+  const body = (input.parsed.text ?? htmlToText(input.parsed.html ?? ""))
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 1500);
@@ -702,13 +752,14 @@ async function classifyWithAI(env: Env, db: DB, input: EvaluateInput): Promise<A
     return null;
   }
 
+  // Bookkeeping must not discard a verdict the model already gave.
   await recordUsage(
     db,
     input.mailboxId,
     period,
     result.usage?.prompt_tokens ?? 0,
     result.usage?.completion_tokens ?? 0,
-  );
+  ).catch((err) => console.error("spam usage record failed", err));
 
   return parseAiResponse(result.response ?? "");
 }

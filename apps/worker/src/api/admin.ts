@@ -18,7 +18,6 @@ import {
   updateRedirect,
   updateServiceMailbox,
 } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { aliasedTable, and, asc, count, desc, eq, inArray, max, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -31,7 +30,7 @@ import { markMailboxPurge } from "../mailbox-purge.ts";
 import { requireAdmin, requireUser } from "../middleware.ts";
 import { mailboxNotDeletePending } from "../permissions.ts";
 import { sha256Hex } from "./svc.ts";
-import { buildPatch } from "./util.ts";
+import { buildPatch, validate } from "./util.ts";
 
 // Admin-only mailbox & redirect management. Mounted at /api/admin.
 export function adminRoutes() {
@@ -78,7 +77,7 @@ export function adminRoutes() {
       });
     })
 
-    .post("/mailboxes", zValidator("json", adminCreateMailbox), async (c) => {
+    .post("/mailboxes", validate("json", adminCreateMailbox), async (c) => {
       const db = dbFromCtx(c);
       const me = c.get("user")!;
       const body = c.req.valid("json");
@@ -116,7 +115,7 @@ export function adminRoutes() {
       return c.json({ id }, 201);
     })
 
-    .patch("/mailboxes/:id", zValidator("json", migrateMailbox), async (c) => {
+    .patch("/mailboxes/:id", validate("json", migrateMailbox), async (c) => {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const body = c.req.valid("json");
@@ -125,7 +124,7 @@ export function adminRoutes() {
         where: eq(mailbox.id, id),
         columns: { id: true, type: true, ownerUserId: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "temp")
         throw new HTTPException(400, { message: "temp mailboxes cannot be migrated" });
 
@@ -177,7 +176,7 @@ export function adminRoutes() {
           aiTokenCap: true,
         },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
       const usage = await db.query.mailboxSpamUsage.findFirst({
         where: eq(mailboxSpamUsage.mailboxId, id),
         columns: { period: true, calls: true, tokensIn: true, tokensOut: true },
@@ -209,7 +208,7 @@ export function adminRoutes() {
       });
     })
 
-    .patch("/mailboxes/:id/settings", zValidator("json", updateMailboxSettings), async (c) => {
+    .patch("/mailboxes/:id/settings", validate("json", updateMailboxSettings), async (c) => {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const body = c.req.valid("json");
@@ -218,7 +217,7 @@ export function adminRoutes() {
         where: eq(mailbox.id, id),
         columns: { type: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "temp")
         throw new HTTPException(400, { message: "temp mailboxes are not editable" });
 
@@ -237,7 +236,7 @@ export function adminRoutes() {
       return c.json({ ok: true });
     })
 
-    .delete("/mailboxes/:id", zValidator("json", adminDeleteMailbox), async (c) => {
+    .delete("/mailboxes/:id", validate("json", adminDeleteMailbox), async (c) => {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const body = c.req.valid("json");
@@ -246,7 +245,7 @@ export function adminRoutes() {
         where: eq(mailbox.id, id),
         columns: { id: true, domainId: true, localPart: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
 
       let target: { id: string; type: string } | undefined;
       if (body.redirectToMailboxId) {
@@ -267,12 +266,18 @@ export function adminRoutes() {
       // delete-pending mailbox (mailboxNotDeletePending), so its inbound resolves
       // to the target while the cron drains the old threads in the background.
       if (target) {
-        await db.insert(redirect).values({
-          id: crypto.randomUUID(),
-          domainId: mb.domainId,
-          localPart: mb.localPart,
-          targetMailboxId: target.id,
-        });
+        await db
+          .insert(redirect)
+          .values({
+            id: crypto.randomUUID(),
+            domainId: mb.domainId,
+            localPart: mb.localPart,
+            targetMailboxId: target.id,
+          })
+          .onConflictDoUpdate({
+            target: [redirect.domainId, redirect.localPart],
+            set: { targetMailboxId: target.id },
+          });
       }
       // Mark for background purge; the cron drains the threads, then drops the row.
       await markMailboxPurge(db, id, "delete");
@@ -287,10 +292,10 @@ export function adminRoutes() {
         where: eq(mailbox.id, id),
         columns: { id: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
 
       // Mark for background purge: the cron drains the threads (the mailbox stays).
-      // Its threads read as gone immediately (resolveAccess marks it `purging`).
+      // Its older threads read as gone immediately (resolveAccess sets `purgeCutoff`).
       await markMailboxPurge(db, id, "empty");
       return c.body(null, 204);
     })
@@ -345,7 +350,7 @@ export function adminRoutes() {
       });
     })
 
-    .post("/service", zValidator("json", createServiceMailbox), async (c) => {
+    .post("/service", validate("json", createServiceMailbox), async (c) => {
       const db = dbFromCtx(c);
       const me = c.get("user")!;
       const body = c.req.valid("json");
@@ -381,7 +386,7 @@ export function adminRoutes() {
         where: and(eq(mailbox.id, id), eq(mailbox.type, "service")),
         columns: { id: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
       const key = randomToken(32);
       await db
         .update(mailbox)
@@ -390,7 +395,7 @@ export function adminRoutes() {
       return c.json({ key });
     })
 
-    .patch("/service/:id", zValidator("json", updateServiceMailbox), async (c) => {
+    .patch("/service/:id", validate("json", updateServiceMailbox), async (c) => {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const body = c.req.valid("json");
@@ -398,7 +403,7 @@ export function adminRoutes() {
         where: and(eq(mailbox.id, id), eq(mailbox.type, "service")),
         columns: { id: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
 
       const patch = buildPatch<typeof mailbox.$inferInsert>(body, {
         displayName: (v: string | null) => (v?.trim() ? v.trim() : null),
@@ -417,7 +422,7 @@ export function adminRoutes() {
         where: and(eq(mailbox.id, id), eq(mailbox.type, "service")),
         columns: { id: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
       // Same background purge as regular mailboxes — the cron drains and drops it.
       await markMailboxPurge(db, id, "delete");
       return c.body(null, 204);
@@ -456,7 +461,7 @@ export function adminRoutes() {
       });
     })
 
-    .post("/redirects", zValidator("json", createRedirect), async (c) => {
+    .post("/redirects", validate("json", createRedirect), async (c) => {
       const db = dbFromCtx(c);
       const body = c.req.valid("json");
       const localPart = body.localPart.toLowerCase();
@@ -494,7 +499,7 @@ export function adminRoutes() {
       return c.json({ ok: true }, 201);
     })
 
-    .patch("/redirects/:id", zValidator("json", updateRedirect), async (c) => {
+    .patch("/redirects/:id", validate("json", updateRedirect), async (c) => {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const body = c.req.valid("json");
@@ -512,7 +517,7 @@ export function adminRoutes() {
         .update(redirect)
         .set({ targetMailboxId: target.id })
         .where(eq(redirect.id, id));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.json({ ok: true });
     })
 
@@ -520,7 +525,7 @@ export function adminRoutes() {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const res = await db.delete(redirect).where(eq(redirect.id, id));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
     });
 

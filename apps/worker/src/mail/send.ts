@@ -15,20 +15,36 @@ import { and, count, eq, inArray } from "drizzle-orm";
 import { getOrCreatePgpMasterKey } from "../config.ts";
 import type { Env } from "../env.ts";
 import { AppError } from "../errors.ts";
-import { broadcastToUsers } from "../hub.ts";
+import { broadcastToMailbox } from "../hub.ts";
 import { escapeHtml } from "../lib/encoding.ts";
-import { addrsToText, bodyForIndex, buildMime, snippet, type ThreadingHeaders } from "./mime.ts";
+import { servedRaw } from "./blobs.ts";
+import {
+  addrsToText,
+  bodyForIndex,
+  buildMime,
+  htmlToText,
+  snippet,
+  type ThreadingHeaders,
+} from "./mime.ts";
 import {
   buildEncryptedMime,
   buildSignedMime,
+  canEncryptTo,
   type MailContent,
   type PgpHeaders,
   unwrapSecret,
 } from "./pgp.ts";
+import type { BuiltQuote } from "./quote.ts";
+import { chunk } from "./thread-ops.ts";
 import { bumpThread, resolveThreadId } from "./threads.ts";
 import { fetchWkdKey } from "./wkd.ts";
 
 const utf8Encoder = new TextEncoder();
+// Base64 grows attachments by a third; this keeps the whole message under the
+// 25 MiB a mail may be.
+const MAX_ATTACHMENT_BYTES = 18 * 1024 * 1024;
+// 8 bound columns per attachment row, under D1's 100-parameter cap.
+const ATTACHMENT_ROWS_PER_INSERT = 12;
 
 export async function sendFromMailbox(
   env: Env,
@@ -37,7 +53,7 @@ export async function sendFromMailbox(
   userId: string | null,
   input: SendMessageInput,
   // Reply/forward quote, resolved server-side (see mail/quote.ts).
-  quote?: { html: string; text: string },
+  quote?: BuiltQuote,
 ): Promise<{ messageId: string; threadId: string; pgpWarning?: string }> {
   const mb = await db.query.mailbox.findFirst({
     where: eq(mailbox.id, input.mailboxId),
@@ -69,8 +85,11 @@ export async function sendFromMailbox(
     ? { name: fromName, email: fromAddr }
     : fromAddr;
   const replyToAddr = mb.replyTo ?? undefined;
-  const signature = mb.signature ?? undefined;
-  let text = appendSignatureText(input.text, signature);
+  const signature = signatureBody(mb.signature);
+  // An HTML-only body gets a text alternative derived from it; one with no text
+  // at all (just an image) goes out HTML-only, not as a lone signature.
+  const bodyText = input.text?.trim() || !input.html ? input.text : htmlToText(input.html);
+  let text = bodyText || !input.html ? appendSignatureText(bodyText, signature) : undefined;
   let html = appendSignatureHtml(input.html, signature);
   if (quote) {
     // A quote is HTML; synthesize an HTML part from the plain composed body when
@@ -83,20 +102,58 @@ export async function sendFromMailbox(
     html = `${baseHtml}${quote.html}`;
   }
 
-  const attachmentBytes: AttachmentBytes[] = await Promise.all(
+  const warnings: string[] = [];
+  const uploads = await Promise.all(
     (input.attachments ?? []).map(async (att) => {
       const obj = await env.BLOBS.get(att.r2Key);
       if (!obj) throw new AppError("bad_request", `attachment missing: ${att.r2Key}`);
-      const buf = await obj.arrayBuffer();
-      return {
-        filename: att.filename,
-        contentType: att.contentType,
-        data: new Uint8Array(buf),
-        inline: att.inline ?? false,
-        contentId: att.contentId,
-      };
+      return { att, obj };
     }),
   );
+  const uploadBytes = uploads.reduce((n, u) => n + u.obj.size, 0);
+  if (uploadBytes > MAX_ATTACHMENT_BYTES) {
+    throw new AppError(
+      "unprocessable",
+      "Attachments are too large to send. Keep them under 18 MB in total.",
+    );
+  }
+  // The original's files ride along on a forward (and its quoted cid: images on
+  // a reply). They stay in the original's `att/` namespace, so they never pass
+  // through the client's draft-key checks or the draft cleanup. When they would
+  // push the message over the size limit, the quote goes out without them.
+  let quotedAtts = quote?.attachments ?? [];
+  if (uploadBytes + quotedAtts.reduce((n, a) => n + a.sizeBytes, 0) > MAX_ATTACHMENT_BYTES) {
+    quotedAtts = [];
+    warnings.push("The original's attachments were too large to include.");
+  }
+  const [uploaded, quoted] = await Promise.all([
+    Promise.all(
+      uploads.map(async ({ att, obj }) => ({
+        filename: att.filename,
+        contentType: att.contentType,
+        data: new Uint8Array(await obj.arrayBuffer()),
+        inline: att.inline ?? false,
+        contentId: att.contentId,
+      })),
+    ),
+    Promise.all(
+      quotedAtts.map(async (att) => {
+        const obj = await env.BLOBS.get(att.r2Key);
+        if (!obj) return null;
+        return {
+          filename: att.filename,
+          contentType: att.contentType,
+          data: new Uint8Array(await obj.arrayBuffer()),
+          inline: att.inline,
+          contentId: att.contentId ?? undefined,
+        };
+      }),
+    ),
+  ]);
+  const attachmentBytes: AttachmentBytes[] = [
+    ...uploaded,
+    ...quoted.filter((a): a is NonNullable<typeof a> => a !== null),
+  ];
 
   const allRecipients = [...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])];
 
@@ -117,10 +174,11 @@ export async function sendFromMailbox(
     !!mb.pgpPrivateKeyWrapped &&
     !!mb.pgpPassphraseWrapped;
 
-  let messageIdHdr = `<${messageId}@${dom.name}>`;
+  const messageIdHdr = `<${messageId}@${dom.name}>`;
 
   // Build the PGP payload up front (key lookup/WKD + MIME assembly can fail)
-  // so persistence below only precedes the actual delivery attempt.
+  // so persistence below only precedes the actual delivery attempt. PGP never
+  // blocks the send (invariant 8): a failure here sends a plain message.
   let pgpMail: PgpMail | null = null;
   if (pgpEnabled) {
     pgpMail = await buildPgpMail(db, {
@@ -140,9 +198,13 @@ export async function sendFromMailbox(
       allRecipients,
       messageIdHdr,
       date: sentAt,
+    }).catch((err: unknown) => {
+      console.error(`PGP failed for mailbox ${mb.id}; sending unsigned`, err);
+      warnings.push("Sent without PGP — signing failed.");
+      return null;
     });
+    if (pgpMail?.warning) warnings.push(pgpMail.warning);
   }
-  const pgpWarning = pgpMail?.warning;
 
   const threading: ThreadingHeaders = { messageId: messageIdHdr };
   if (input.inReplyTo) threading.inReplyTo = input.inReplyTo;
@@ -158,18 +220,22 @@ export async function sendFromMailbox(
     trustHeaders: true,
   });
 
-  const raw = buildMime({
-    ...threading,
-    from: { name: fromName, address: fromAddr },
-    to: input.to,
-    cc: input.cc,
-    bcc: input.bcc,
-    replyTo: replyToAddr,
-    subject: input.subject,
-    text,
-    html,
-    attachments: attachmentBytes,
-  });
+  const archive = (id: string) =>
+    buildMime({
+      ...threading,
+      messageId: id,
+      from: { name: fromName, address: fromAddr },
+      to: input.to,
+      cc: input.cc,
+      bcc: input.bcc,
+      replyTo: replyToAddr,
+      subject: input.subject,
+      text,
+      html,
+      attachments: attachmentBytes,
+    });
+  const raw = archive(messageIdHdr);
+  const rawBytes = utf8Encoder.encode(raw);
 
   const rawKey = `raw/${mb.id}/sent/${messageId}.eml`;
   // Same `att/<messageId>/...` layout the receive path writes (invariant 6), so
@@ -207,7 +273,8 @@ export async function sendFromMailbox(
       receivedAt: null,
       sentAt,
       rawR2Key: rawKey,
-      sizeBytes: utf8Encoder.encode(raw).byteLength,
+      sizeBytes: rawBytes.byteLength,
+      rfc822Size: servedRaw(rawBytes).byteLength,
       pgpEncrypted: pgpMail?.encrypted ?? false,
       pgpSigned: pgpMail?.signed ?? false,
     }),
@@ -251,10 +318,17 @@ export async function sendFromMailbox(
       });
       returnedMessageId = res?.messageId;
     } else {
-      const envelopeAddrs = [...new Set(allRecipients.map((a) => a.address))];
-      await Promise.all(
-        envelopeAddrs.map((to) => env.EMAIL.send(new EmailMessage(fromAddr, to, pgpMail!.raw))),
+      // One raw send per recipient. Once any has gone out the record stays —
+      // rolling it back would make the retry deliver duplicates to the others.
+      const sends = pgpMail.deliveries.flatMap((d) => d.to.map((to) => ({ to, raw: d.raw })));
+      const results = await Promise.allSettled(
+        sends.map((s) => env.EMAIL.send(new EmailMessage(fromAddr, s.to, s.raw))),
       );
+      const failed = sends.filter((_, i) => results[i]!.status === "rejected").map((s) => s.to);
+      if (failed.length && failed.length === sends.length) {
+        throw (results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason;
+      }
+      if (failed.length) warnings.push(`Not delivered to ${failed.join(", ")}.`);
     }
   } catch (err) {
     // Delivery failed — undo the just-persisted record so the caller's retry
@@ -264,55 +338,86 @@ export async function sendFromMailbox(
     throw new AppError("upstream", `send failed: ${detail}`);
   }
 
-  // The platform may assign its own Message-ID on structured sends; adopt it so
-  // inbound replies (In-Reply-To of what the recipient saw) thread correctly.
-  if (returnedMessageId) {
-    const normalized = returnedMessageId.startsWith("<")
-      ? returnedMessageId
-      : `<${returnedMessageId}>`;
-    if (normalized !== messageIdHdr) {
-      messageIdHdr = normalized;
-      await db.update(message).set({ messageIdHdr }).where(eq(message.id, messageId));
+  // Delivered. Nothing below may fail the send: the caller would retry it and
+  // the recipients would get it twice.
+  const afterDelivery = async (step: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (err) {
+      console.error(`sent message ${messageId}: ${step} failed`, err);
     }
+  };
+
+  // The platform may assign its own Message-ID on structured sends; adopt it so
+  // inbound replies (In-Reply-To of what the recipient saw) thread correctly,
+  // and re-archive the Sent copy so IMAP clients see that ID too.
+  const adopted =
+    returnedMessageId &&
+    (returnedMessageId.startsWith("<") ? returnedMessageId : `<${returnedMessageId}>`);
+  if (adopted && adopted !== messageIdHdr) {
+    await afterDelivery("adopting the platform Message-ID", async () => {
+      const archived = utf8Encoder.encode(archive(adopted));
+      const httpMetadata = { contentType: "message/rfc822" };
+      // Blob first, then the row with the exact new sizes: the row never names
+      // bytes the blob doesn't hold yet, and IMAP never has a size to backfill.
+      await env.BLOBS.put(rawKey, archived, { httpMetadata });
+      await db
+        .update(message)
+        .set({
+          messageIdHdr: adopted,
+          sizeBytes: archived.byteLength,
+          rfc822Size: servedRaw(archived).byteLength,
+        })
+        .where(eq(message.id, messageId))
+        .catch(async (err: unknown) => {
+          await env.BLOBS.put(rawKey, rawBytes, { httpMetadata });
+          throw err;
+        });
+    });
   }
 
   await Promise.all([
-    bumpThread(
-      db,
-      threadId,
-      sentAt,
-      [{ name: fromName, address: fromAddr }, ...allRecipients],
-      0,
-      true,
+    afterDelivery("thread bump", () =>
+      bumpThread(
+        db,
+        threadId,
+        sentAt,
+        [{ name: fromName, address: fromAddr }, ...allRecipients],
+        0,
+        true,
+      ),
     ),
     userId
-      ? broadcastToUsers(env, [userId], {
+      ? broadcastToMailbox(env, db, mb.id, {
           type: "message_sent",
           mailboxId: mb.id,
           messageId,
           threadId,
         })
       : Promise.resolve(),
+    // Follow-up reminder: "remind me if no reply in N days". Personal to the
+    // sender, so skipped for key-authed service sends (no user). The cron fires
+    // it after the window; an inbound reply on this thread cancels it
+    // (mail/receive.ts).
+    userId && input.followUpDays
+      ? afterDelivery("follow-up reminder", async () => {
+          await db.insert(reminder).values({
+            id: crypto.randomUUID(),
+            userId,
+            mailboxId: mb.id,
+            threadId,
+            messageId,
+            kind: "follow_up",
+            remindAt: new Date(sentAt.getTime() + input.followUpDays! * 24 * 60 * 60 * 1000),
+            subject: input.subject,
+          });
+        })
+      : Promise.resolve(),
   ]);
 
-  // Follow-up reminder: "remind me if no reply in N days". Personal to the
-  // sender, so skipped for key-authed service sends (no user). The cron fires it
-  // after the window; an inbound reply on this thread cancels it (mail/receive.ts).
-  if (userId && input.followUpDays) {
-    const remindAt = new Date(sentAt.getTime() + input.followUpDays * 24 * 60 * 60 * 1000);
-    await db.insert(reminder).values({
-      id: crypto.randomUUID(),
-      userId,
-      mailboxId: mb.id,
-      threadId,
-      messageId,
-      kind: "follow_up",
-      remindAt,
-      subject: input.subject,
-    });
-  }
-
-  return pgpWarning ? { messageId, threadId, pgpWarning } : { messageId, threadId };
+  return warnings.length
+    ? { messageId, threadId, pgpWarning: warnings.join(" ") }
+    : { messageId, threadId };
 }
 
 interface AttachmentBytes {
@@ -339,17 +444,18 @@ async function persistSentAttachments(
       env.BLOBS.put(keys[idx]!, att.data, { httpMetadata: { contentType: att.contentType } }),
     ),
   );
-  await db.insert(attachment).values(
-    atts.map((att, idx) => ({
-      id: crypto.randomUUID(),
-      messageId,
-      filename: att.filename,
-      contentType: att.contentType,
-      sizeBytes: att.data.byteLength,
-      r2Key: keys[idx]!,
-      inline: att.inline ?? false,
-      contentId: att.contentId ?? null,
-    })),
+  const rows = atts.map((att, idx) => ({
+    id: crypto.randomUUID(),
+    messageId,
+    filename: att.filename,
+    contentType: att.contentType,
+    sizeBytes: att.data.byteLength,
+    r2Key: keys[idx]!,
+    inline: att.inline ?? false,
+    contentId: att.contentId ?? null,
+  }));
+  await Promise.all(
+    chunk(rows, ATTACHMENT_ROWS_PER_INSERT).map((part) => db.insert(attachment).values(part)),
   );
 }
 
@@ -377,7 +483,8 @@ interface PgpSendArgs {
 }
 
 interface PgpMail {
-  raw: string;
+  // Each raw goes only to its own envelope recipients.
+  deliveries: { raw: string; to: string[] }[];
   encrypted: boolean;
   signed: boolean;
   warning?: string;
@@ -407,54 +514,67 @@ async function cleanupFailedSend(
   }
 }
 
-// Build a signed or sign+encrypted PGP/MIME message for raw per-recipient
-// delivery. Encryption needs a public key for every recipient; when one is
-// missing we fall back to signed-only (never block the send) and warn.
+// Build signed or sign+encrypted PGP/MIME for raw per-recipient delivery.
+// Encryption needs a usable public key for every recipient; when one is missing,
+// expired, revoked or unusable we fall back to signed-only (never block the
+// send) and warn.
 async function buildPgpMail(db: DB, args: PgpSendArgs): Promise<PgpMail> {
   const masterKey = await getOrCreatePgpMasterKey(db);
   const privArmored = await unwrapSecret(masterKey, args.pgpPrivateKeyWrapped);
   const passphrase = await unwrapSecret(masterKey, args.pgpPassphraseWrapped);
 
-  const uniqAddrs = [...new Set(args.allRecipients.map((a) => a.address.toLowerCase()))];
-  const contacts = uniqAddrs.length
-    ? await db.query.contactKey.findMany({
-        where: and(eq(contactKey.mailboxId, args.mailboxId), inArray(contactKey.email, uniqAddrs)),
-        columns: { email: true, publicKey: true },
-      })
-    : [];
-  const keyByEmail = new Map(contacts.map((c) => [c.email, c.publicKey]));
+  // Envelope recipients, deduped case-insensitively (first spelling wins).
+  const envelope = new Map<string, string>();
+  for (const a of args.allRecipients) {
+    const k = a.address.toLowerCase();
+    if (!envelope.has(k)) envelope.set(k, a.address);
+  }
+  const uniqAddrs = [...envelope.keys()];
+  const keyByEmail = new Map<string, string>();
 
-  // For recipients with no key on file, try their WKD so encryption can proceed
-  // without the user manually importing keys. Best-effort and parallel — a miss
-  // just leaves them keyless (signed-only fallback below). Auto-saved as a contact
-  // key (unverified) so the next send is instant.
-  if (args.pgpMode === "sign_encrypt" && args.pgpAutoFetch) {
-    const missing = uniqAddrs.filter((a) => !keyByEmail.has(a));
-    if (missing.length) {
+  if (args.pgpMode === "sign_encrypt" && uniqAddrs.length) {
+    const contacts = await db.query.contactKey.findMany({
+      where: and(eq(contactKey.mailboxId, args.mailboxId), inArray(contactKey.email, uniqAddrs)),
+      columns: { email: true, publicKey: true, expiresAt: true },
+    });
+    await Promise.all(
+      contacts.map(async (c) => {
+        if (await usable(c.publicKey, c.expiresAt)) keyByEmail.set(c.email, c.publicKey);
+      }),
+    );
+
+    // For recipients with no key on file, try their WKD so encryption can proceed
+    // without the user manually importing keys. Best-effort and parallel — a miss
+    // just leaves them keyless (signed-only fallback below). Auto-saved as a contact
+    // key (unverified) so the next send is instant. A stored key that went stale
+    // is left for the owner to replace.
+    if (args.pgpAutoFetch) {
+      const stored = new Set(contacts.map((c) => c.email));
       await Promise.all(
-        missing.map(async (addr) => {
-          const info = await fetchWkdKey(addr).catch(() => null);
-          if (!info) return;
-          keyByEmail.set(addr, info.publicArmored);
-          await db
-            .insert(contactKey)
-            .values({
-              id: crypto.randomUUID(),
-              mailboxId: args.mailboxId,
-              email: addr,
-              publicKey: info.publicArmored,
-              fingerprint: info.fingerprint,
-              source: "wkd",
-              expiresAt: info.expiresAt ? new Date(info.expiresAt) : null,
-            })
-            .onConflictDoNothing();
-        }),
+        uniqAddrs
+          .filter((a) => !stored.has(a))
+          .map(async (addr) => {
+            const info = await fetchWkdKey(addr).catch(() => null);
+            if (!info) return;
+            const expiresAt = info.expiresAt ? new Date(info.expiresAt) : null;
+            if (await usable(info.publicArmored, expiresAt))
+              keyByEmail.set(addr, info.publicArmored);
+            await db
+              .insert(contactKey)
+              .values({
+                id: crypto.randomUUID(),
+                mailboxId: args.mailboxId,
+                email: addr,
+                publicKey: info.publicArmored,
+                fingerprint: info.fingerprint,
+                source: "wkd",
+                expiresAt,
+              })
+              .onConflictDoNothing();
+          }),
       );
     }
   }
-
-  const allHaveKeys = uniqAddrs.length > 0 && uniqAddrs.every((a) => keyByEmail.has(a));
-  const encrypt = args.pgpMode === "sign_encrypt" && allHaveKeys;
 
   const headers: PgpHeaders = {
     from: { name: args.fromName, address: args.fromAddr },
@@ -473,22 +593,53 @@ async function buildPgpMail(db: DB, args: PgpSendArgs): Promise<PgpMail> {
     attachments: args.attachmentBytes,
   };
 
-  if (encrypt) {
-    // Encrypt to every recipient key plus our own, so the sender can read the
-    // archived copy and each recipient can decrypt the same blob.
-    const recipientKeys = [...new Set([...keyByEmail.values(), args.pgpPublicKey])];
-    const raw = await buildEncryptedMime(headers, content, privArmored, passphrase, recipientKeys);
-    return { raw, encrypted: true, signed: true };
+  let warning: string | undefined;
+  if (args.pgpMode === "sign_encrypt") {
+    if (uniqAddrs.length && uniqAddrs.every((a) => keyByEmail.has(a))) {
+      try {
+        return { deliveries: await encryptedDeliveries(), encrypted: true, signed: true };
+      } catch (err) {
+        console.error(`PGP encryption failed for mailbox ${args.mailboxId}`, err);
+        warning = "Sent signed-only — PGP encryption failed.";
+      }
+    } else {
+      warning = "Sent signed-only — no usable PGP key on file for one or more recipients.";
+    }
   }
   const raw = await buildSignedMime(headers, content, privArmored, passphrase);
   return {
-    raw,
+    deliveries: [{ raw, to: [...envelope.values()] }],
     encrypted: false,
     signed: true,
-    ...(args.pgpMode === "sign_encrypt"
-      ? { warning: "Sent signed-only — no PGP key on file for one or more recipients." }
-      : {}),
+    ...(warning ? { warning } : {}),
   };
+
+  // Every ciphertext names its recipients' key IDs, so To/Cc share one message
+  // and each Bcc recipient gets their own: nobody can read the Bcc list off the
+  // packets. Each is also encrypted to our own key, so the sender can read it.
+  async function encryptedDeliveries(): Promise<PgpMail["deliveries"]> {
+    const encryptTo = async (addrs: string[]) => ({
+      raw: await buildEncryptedMime(headers, content, privArmored, passphrase, [
+        ...new Set([...addrs.map((a) => keyByEmail.get(a)!), args.pgpPublicKey]),
+      ]),
+      to: addrs.map((a) => envelope.get(a)!),
+    });
+    const visible = [
+      ...new Set([...args.input.to, ...(args.input.cc ?? [])].map((a) => a.address.toLowerCase())),
+    ];
+    const hidden = uniqAddrs.filter((a) => !visible.includes(a));
+    return Promise.all([
+      ...(visible.length ? [encryptTo(visible)] : []),
+      ...hidden.map((a) => encryptTo([a])),
+    ]);
+  }
+}
+
+// A recipient key we'd still encrypt to: not past its recorded expiry, and
+// accepted by openpgp (not revoked, has a valid encryption subkey).
+function usable(armored: string, expiresAt: Date | null): Promise<boolean> {
+  if (expiresAt && expiresAt.getTime() <= Date.now()) return Promise.resolve(false);
+  return canEncryptTo(armored);
 }
 
 // The outbound From address. Defaults to the mailbox's own address; an explicit
@@ -508,6 +659,11 @@ function resolveFromAddr(
     throw new AppError("bad_request", "from address must be the mailbox or a plus-alias of it");
   }
   return override;
+}
+
+// The "-- " delimiter is added here; a signature pasted with its own loses it.
+function signatureBody(signature: string | null): string | undefined {
+  return signature?.replace(/^\s*--[ \t]*(?:\r?\n|$)/, "") || undefined;
 }
 
 function appendSignatureText(

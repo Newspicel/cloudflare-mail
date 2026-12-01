@@ -15,7 +15,7 @@ export function attachmentsRoutes() {
     .post("/upload", async (c) => {
       const user = c.get("user")!;
       const contentType = c.req.header("content-type") ?? "application/octet-stream";
-      const filename = c.req.header("x-filename") ?? "upload.bin";
+      const filename = decodeFilename(c.req.header("x-filename"));
 
       const body = await c.req.raw.arrayBuffer();
       if (!body.byteLength) throw new HTTPException(400, { message: "empty" });
@@ -35,10 +35,10 @@ export function attachmentsRoutes() {
       const user = c.get("user")!;
       const key = c.req.query("key") ?? "";
       if (!key.startsWith(`draft/${user.id}/`)) {
-        throw new HTTPException(403, { message: "forbidden" });
+        throw new HTTPException(403, { message: "You don't have permission to do that." });
       }
       const obj = await c.env.BLOBS.get(key);
-      if (!obj) throw new HTTPException(404, { message: "not found" });
+      if (!obj) throw new HTTPException(404, { message: "Not found." });
       const type = obj.httpMetadata?.contentType ?? "";
       if (!/^image\/(png|jpeg|gif|webp|avif)$/i.test(type)) {
         throw new HTTPException(415, { message: "unsupported" });
@@ -70,7 +70,7 @@ export function attachmentsRoutes() {
         .where(eq(attachment.id, id))
         .limit(1);
       const row = rows[0];
-      if (!row) throw new HTTPException(404, { message: "not found" });
+      if (!row) throw new HTTPException(404, { message: "Not found." });
 
       await requirePerm(db, user.id, row.mailboxId, Perm.READ);
       const obj = await c.env.BLOBS.get(row.r2Key);
@@ -79,6 +79,17 @@ export function attachmentsRoutes() {
     });
 
   return r;
+}
+
+// X-Filename is percent-encoded UTF-8 (header bytes are Latin-1); a raw name
+// that doesn't decode is taken as sent.
+function decodeFilename(raw: string | undefined): string {
+  let name = raw ?? "";
+  try {
+    name = decodeURIComponent(name);
+  } catch {}
+  const printable = [...name].filter((ch) => ch >= " " && ch !== "\x7f").join("");
+  return printable.trim() || "upload.bin";
 }
 
 function sanitize(name: string): string {

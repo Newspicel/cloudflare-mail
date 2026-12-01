@@ -249,6 +249,9 @@ describe("admin-block protected domains", () => {
   });
 });
 
+const stored = () =>
+  db().query.systemConfig.findFirst({ where: eq(systemConfig.key, "spamhaus_dqs_key") });
+
 describe("spamhaus dqs key", () => {
   const KEY = "dqskey1234567890";
 
@@ -274,9 +277,6 @@ describe("spamhaus dqs key", () => {
   beforeEach(async () => {
     await db().delete(systemConfig).where(eq(systemConfig.key, "spamhaus_dqs_key"));
   });
-
-  const stored = () =>
-    db().query.systemConfig.findFirst({ where: eq(systemConfig.key, "spamhaus_dqs_key") });
 
   it("reports no key by default", async () => {
     const res = await request(asAdmin(), "GET", "/dqs");

@@ -6,6 +6,7 @@ import {
   mailbox,
   mailboxMember,
   message,
+  redirect,
   systemConfig,
   thread,
   user,
@@ -267,19 +268,86 @@ describe("handleInbound — full pipeline", () => {
   });
 });
 
-describe("handleInbound — service mailboxes", () => {
-  async function seedService(mode: "duplex" | "send"): Promise<void> {
-    await db.insert(mailbox).values({
-      id: "mailbox-svc",
-      domainId: DOMAIN_ID,
-      localPart: "svc",
-      type: "service",
-      ownerUserId: OWNER_ID,
-      serviceMode: mode,
-      spamFilter: "off",
-    });
-  }
+function dupMail(body: string): string {
+  return [
+    "From: Sender <sender@elsewhere.com>",
+    `To: ${ADDRESS}`,
+    "Subject: Twice",
+    "Message-ID: <dup-1@elsewhere.com>",
+    "",
+    body,
+    "",
+  ].join("\r\n");
+}
 
+describe("handleInbound — redelivery", () => {
+  it("stores a message delivered again (alias, retry) once", async () => {
+    const first = stubInbound({ from: "sender@elsewhere.com", to: ADDRESS, raw: dupMail("Same") });
+    await handleInbound(first, e);
+    const again = stubInbound({
+      from: "sender@elsewhere.com",
+      to: "me+alias@example.com",
+      raw: dupMail("Same"),
+    });
+    await handleInbound(again, e);
+    expect(first.rejected).toBeUndefined();
+    expect(again.rejected).toBeUndefined();
+    const rows = await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) });
+    expect(rows).toHaveLength(1);
+    const th = await db.query.thread.findFirst({ where: eq(thread.id, rows[0]!.threadId) });
+    expect(th?.msgCount).toBe(1);
+  });
+
+  it("does not let a reused Message-ID shadow different content", async () => {
+    const from = "sender@elsewhere.com";
+    await handleInbound(stubInbound({ from, to: ADDRESS, raw: dupMail("First body") }), e);
+    await handleInbound(stubInbound({ from, to: ADDRESS, raw: dupMail("Other body") }), e);
+    const rows = await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) });
+    expect(rows).toHaveLength(2);
+  });
+});
+
+describe("handleInbound — gateway PGP failure", () => {
+  it("delivers PGP mail when the mailbox key won't unwrap", async () => {
+    await db
+      .update(mailbox)
+      .set({ pgpMode: "sign", pgpPrivateKeyWrapped: "garbage", pgpPassphraseWrapped: "garbage" })
+      .where(eq(mailbox.id, MAILBOX_ID));
+    const raw = [
+      "From: sender@elsewhere.com",
+      `To: ${ADDRESS}`,
+      "Subject: Secret",
+      "",
+      "-----BEGIN PGP MESSAGE-----",
+      "",
+      "hQEMA0xxxxxxxxxx",
+      "-----END PGP MESSAGE-----",
+      "",
+    ].join("\r\n");
+    const msg = stubInbound({ from: "sender@elsewhere.com", to: ADDRESS, raw });
+    await handleInbound(msg, e);
+    expect(msg.rejected).toBeUndefined();
+    const rows = await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.pgpEncrypted).toBe(true);
+    expect(rows[0]!.pgpVerify).toBe("unknown");
+    expect(rows[0]!.plainR2Key).toBeNull();
+  });
+});
+
+async function seedService(mode: "duplex" | "send"): Promise<void> {
+  await db.insert(mailbox).values({
+    id: "mailbox-svc",
+    domainId: DOMAIN_ID,
+    localPart: "svc",
+    type: "service",
+    ownerUserId: OWNER_ID,
+    serviceMode: mode,
+    spamFilter: "off",
+  });
+}
+
+describe("handleInbound — service mailboxes", () => {
   it("hard-bounces inbound to a send-only service mailbox", async () => {
     await seedService("send");
     const msg = stubInbound({ from: "someone@elsewhere.com", to: "svc@example.com" });
@@ -367,6 +435,18 @@ describe("handleInbound — spam filtering (default standard level)", () => {
   });
 });
 
+// dmarc=pass by default: domain reputation still runs, the IP check doesn't,
+// so the ZEN case passes "none" to exercise it.
+const listedMail = (from: string, dmarc = "pass") =>
+  stubInbound({
+    from,
+    to: ADDRESS,
+    raw:
+      `Received: from evil.test (unknown [199.168.89.90]) by mx.cloudflare.net\r\n` +
+      `Authentication-Results: mx; spf=pass; dkim=pass; dmarc=${dmarc}\r\n` +
+      `From: <${from}>\r\nTo: <${ADDRESS}>\r\nSubject: hi\r\n\r\nbody\r\n`,
+  });
+
 describe("handleInbound — Spamhaus DQS", () => {
   const KEY = "testkey123456789";
 
@@ -392,23 +472,12 @@ describe("handleInbound — Spamhaus DQS", () => {
     await e.DB.prepare("DELETE FROM system_config WHERE key = 'spamhaus_dqs_key'").run();
   });
 
-  // dmarc=pass by default: domain reputation still runs, the IP check doesn't,
-  // so the ZEN case passes "none" to exercise it.
-  const listedMail = (from: string, dmarc = "pass") =>
-    stubInbound({
-      from,
-      to: ADDRESS,
-      raw:
-        `Received: from evil.test (unknown [199.168.89.90]) by mx.cloudflare.net\r\n` +
-        `Authentication-Results: mx; spf=pass; dkim=pass; dmarc=${dmarc}\r\n` +
-        `From: <${from}>\r\nTo: <${ADDRESS}>\r\nSubject: hi\r\n\r\nbody\r\n`,
-    });
-
+  // Invariant 10: only a listed *registered* sender domain on mail failing DMARC refuses.
   it("rejects a DBL-listed sender without storing the message", async () => {
-    await enableDqs({ "dbl-dqs.blt.spamhaus.net/dbl": ["127.0.1.2"] });
-    const msg = listedMail("test@dbl-dqs.blt.spamhaus.net");
+    await enableDqs({ "listed.test/dbl": ["127.0.1.2"] });
+    const msg = listedMail("test@listed.test", "fail");
     await handleInbound(msg, e);
-    expect(msg.rejected).toMatch(/dbl-dqs\.blt\.spamhaus\.net is listed by Spamhaus \(DBL\)/);
+    expect(msg.rejected).toMatch(/listed\.test is listed by Spamhaus \(DBL\)/);
     expect(await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) })).toEqual(
       [],
     );
@@ -429,5 +498,50 @@ describe("handleInbound — Spamhaus DQS", () => {
     expect(
       await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) }),
     ).toHaveLength(1);
+  });
+});
+
+describe("handleInbound — redirect onto a mailbox being deleted", () => {
+  it("bounces instead of storing into the doomed mailbox", async () => {
+    await db.insert(redirect).values({
+      id: "red-1",
+      domainId: DOMAIN_ID,
+      localPart: "alias",
+      targetMailboxId: MAILBOX_ID,
+    });
+    await db.update(mailbox).set({ pendingPurge: "delete" }).where(eq(mailbox.id, MAILBOX_ID));
+    const msg = stubInbound({ from: "someone@elsewhere.com", to: "alias@example.com" });
+    await handleInbound(msg, e);
+    expect(msg.rejected).toBe("Address not found");
+    expect(await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) })).toEqual(
+      [],
+    );
+  });
+});
+
+describe("handleInbound — spam scoring is best-effort", () => {
+  it("delivers unscored when a spam-side D1 read fails", async () => {
+    const flaky = new Proxy(e.DB, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            if (query.includes('"system_config"')) throw new Error("D1_ERROR: overloaded");
+            return target.prepare(query);
+          };
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const msg = stubInbound({
+      from: "someone@elsewhere.com",
+      to: ADDRESS,
+      raw: `From: <someone@elsewhere.com>\r\nTo: <${ADDRESS}>\r\nSubject: hi\r\n\r\nbody\r\n`,
+    });
+    await handleInbound(msg, { ...e, DB: flaky } as Env);
+    expect(msg.rejected).toBeUndefined();
+    const rows = await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.spamVerdict).toBeNull();
   });
 });

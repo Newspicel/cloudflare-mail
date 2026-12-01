@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { bimiLogo } from "@cfmail/db/schema";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  cachedBimiLogo,
   domainOfAddress,
   fetchBimiIndicator,
   normalizeDomain,
   sanitizeSvg,
 } from "../src/mail/bimi.ts";
+import { applyMigrationsOnce, db } from "./support/app.ts";
 
 const LOGO =
   '<svg xmlns="http://www.w3.org/2000/svg" baseProfile="tiny-ps" viewBox="0 0 64 64"><title>Acme</title><rect width="64" height="64" fill="#f60"/></svg>';
@@ -77,6 +80,9 @@ describe("sanitizeSvg", () => {
     expect(clean).not.toMatch(/onload/i);
     expect(clean).not.toMatch(/javascript:/i);
     expect(clean).toContain("<rect");
+    expect(sanitizeSvg('<svg x="1"onload="steal()"><rect/></svg>')).toBe(
+      '<svg x="1"><rect/></svg>',
+    );
   });
 
   it("refuses anything that reaches off the document", () => {
@@ -88,6 +94,29 @@ describe("sanitizeSvg", () => {
     expect(
       sanitizeSvg('<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><svg/>'),
     ).toBeNull();
+    for (const hostile of [
+      '<svg><style>@import "https://track.example/r.css";</style></svg>',
+      '<svg><filter><feImage href="https://track.example/p.png"/></filter></svg>',
+      '<svg><use xlink:href="https://track.example/s.svg#a"/></svg>',
+      '<svg><a href="https://brand.example/"><rect/></a></svg>',
+      "<svg><rect fill=\"url('//track.example/p.svg')\"/></svg>",
+      "<svg><style>rect{fill:u\\72l(https://track.example/p)}</style></svg>",
+      '<svg><rect fill="&#117;rl(https://track.example/p)"/></svg>',
+      '<svg><img src="https://track.example/p.png"/></svg>',
+      '<svg><link rel="stylesheet" href="#x"/></svg>',
+      '<svg><use x="1"href="https://t.example/a.svg#a"/></svg>',
+      '<svg><filter><feImage/href="https://track.example/p.png"/></filter></svg>',
+    ]) {
+      expect(sanitizeSvg(hostile), hostile).toBeNull();
+    }
+  });
+
+  it("keeps same-document references", () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">' +
+      '<defs><linearGradient id="g"/><path id="p" d="M0 0h1"/></defs>' +
+      '<rect fill="url(#g)"/><use xlink:href="#p"/></svg>';
+    expect(sanitizeSvg(svg)).toBe(svg);
   });
 
   it("refuses an empty result", () => {
@@ -149,9 +178,79 @@ describe("fetchBimiIndicator", () => {
     expect(await fetchBimiIndicator("example.com")).toBeNull();
   });
 
+  it("falls back to the organizational domain when the host publishes nothing", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL) => {
+      const url = new URL(String(input));
+      if (url.hostname !== "cloudflare-dns.com") {
+        return new Response(LOGO, { headers: { "content-type": "image/svg+xml" } });
+      }
+      const name = url.searchParams.get("name") ?? "";
+      asked.push(name);
+      const record =
+        name === "default._bimi.brand.com" ? "v=BIMI1; l=https://cdn.example/l.svg" : null;
+      return Response.json({
+        Status: record ? 0 : 3,
+        Answer: record ? [{ name, type: 16, TTL: 60, data: `"${record}"` }] : [],
+      });
+    });
+    expect((await fetchBimiIndicator("email.brand.com"))?.svg).toContain("<rect");
+    expect(asked).toEqual(["default._bimi.email.brand.com", "default._bimi.brand.com"]);
+  });
+
+  it("does not fall back past a host's deliberate opt-out", async () => {
+    const { fetched } = stub({ record: "v=BIMI1; l=" });
+    expect(await fetchBimiIndicator("email.brand.com")).toBeNull();
+    expect(fetched()).toEqual([]);
+  });
+
+  it("stops reading an indicator streamed past the size cap", async () => {
+    let pulled = 0;
+    let cancelled = false;
+    const chunk = new TextEncoder().encode(`<svg>${" ".repeat(8 * 1024)}`);
+    stub({ record: "v=BIMI1; l=https://cdn.example/logo.svg" });
+    const dns = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: string | URL) => {
+      if (new URL(String(input)).hostname === "cloudflare-dns.com") return dns(input);
+      const body = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          pulled++;
+          ctrl.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, { headers: { "content-type": "image/svg+xml" } });
+    });
+    expect(await fetchBimiIndicator("example.com")).toBeNull();
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThan(10);
+  });
+
   it("does not fetch an indicator hosted on an internal address", async () => {
     const { fetched } = stub({ record: "v=BIMI1; l=https://127.0.0.1/logo.svg" });
     expect(await fetchBimiIndicator("example.com")).toBeNull();
     expect(fetched()).toEqual([]);
+  });
+});
+
+describe("cachedBimiLogo", () => {
+  beforeAll(applyMigrationsOnce);
+
+  it("holds a logo cached under looser rules to the current sanitizer", async () => {
+    const svg = '<svg><style>@import "https://track.example/r.css";</style><rect/></svg>';
+    const row = {
+      domain: "stale-rules.example",
+      status: "ok" as const,
+      svg,
+      fetchedAt: new Date(),
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+    await db()
+      .insert(bimiLogo)
+      .values(row)
+      .onConflictDoUpdate({ target: bimiLogo.domain, set: row });
+    expect(await cachedBimiLogo(db(), "stale-rules.example")).toBeNull();
   });
 });

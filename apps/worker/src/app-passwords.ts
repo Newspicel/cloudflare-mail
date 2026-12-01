@@ -6,13 +6,13 @@
 
 import type { DB } from "@cfmail/db";
 import { appPassword, domain, mailbox, user } from "@cfmail/db/schema";
-import { has, Perm } from "@cfmail/shared/permissions";
+import { has, isBanActive, Perm } from "@cfmail/shared/permissions";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { and, eq, or } from "drizzle-orm";
 import { AppError } from "./errors.ts";
 import { getDqsConfig, lookupAuthBl } from "./mail/dnsbl.ts";
 import { resolveAccess } from "./permissions.ts";
-import { enforceRateLimit } from "./rate-limit.ts";
+import { enforceRateLimit, refundRateLimit } from "./rate-limit.ts";
 
 // No 0/1/i/l/o so the password survives being read aloud or retyped.
 const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -59,11 +59,16 @@ export interface LoginThrottle {
 }
 
 const IMAP_THROTTLE: LoginThrottle = { scope: "imap-login", max: 10, ipMax: 30 };
+const THROTTLE_WINDOW_MS = 15 * 60 * 1000;
 
 // IMAP login: `username` is the mailbox address (or the user's sign-in email),
-// `password` an app password issued for that user+mailbox. Access is
-// re-checked through permissions.ts on every login, so a revoked membership
-// stops working immediately. Throttled per username and per client IP.
+// `password` an app password issued for that user+mailbox. Access and bans are
+// re-checked on every login, so a revoked membership or a banned account stops
+// working immediately. Throttled per client IP and per username from that IP —
+// keying the username alone would let anyone lock its owner out with bogus
+// attempts. Every attempt is counted up front (bounding scrypt work, even for
+// parallel connections) and a successful login gives its hits back, so clients
+// that reconnect often never trip the limit.
 export async function loginWithAppPassword(
   db: DB,
   username: string,
@@ -74,16 +79,18 @@ export async function loginWithAppPassword(
   const name = username.trim().toLowerCase();
   const secret = normalizeAppPassword(password);
   if (!name || !secret) return null;
-  await enforceRateLimit(db, throttle.scope, name, throttle.max, 15 * 60 * 1000);
+  const nameKey = clientIp ? `${name}|${clientIp}` : name;
+  const ipScope = `${throttle.scope}-ip`;
+  await enforceRateLimit(db, throttle.scope, nameKey, throttle.max, THROTTLE_WINDOW_MS);
   if (clientIp) {
-    await enforceRateLimit(db, `${throttle.scope}-ip`, clientIp, throttle.ipMax, 15 * 60 * 1000);
+    await enforceRateLimit(db, ipScope, clientIp, throttle.ipMax, THROTTLE_WINDOW_MS);
     // Spamhaus AuthBL: hosts seen brute-forcing mail credentials elsewhere. Our
     // own rate limit only reacts after 30 attempts from this IP; AuthBL turns
     // those away on the first one. Best-effort — an unset key or a failed lookup
     // simply doesn't block anyone.
     const dqs = await getDqsConfig(db);
     if (dqs && (await lookupAuthBl(dqs.key, clientIp))) {
-      throw new AppError("forbidden", "this network is blocked for credential abuse");
+      throw new AppError("forbidden", "This network is blocked for credential abuse.");
     }
   }
 
@@ -99,6 +106,8 @@ export async function loginWithAppPassword(
       hash: appPassword.hash,
       localPart: mailbox.localPart,
       domainName: domain.name,
+      banned: user.banned,
+      banExpires: user.banExpires,
     })
     .from(appPassword)
     .innerJoin(mailbox, eq(mailbox.id, appPassword.mailboxId))
@@ -111,11 +120,16 @@ export async function loginWithAppPassword(
 
   for (const c of candidates) {
     if (!(await verifyPassword({ hash: c.hash, password: secret }))) continue;
+    if (isBanActive(c)) throw new AppError("forbidden", "This account is suspended.");
     const access = await resolveAccess(db, c.userId, c.mailboxId);
     if (!access || !has(access.perms, Perm.READ)) {
-      throw new AppError("forbidden", "mailbox access has been revoked");
+      throw new AppError("forbidden", "Mailbox access has been revoked.");
     }
-    await db.update(appPassword).set({ lastUsedAt: new Date() }).where(eq(appPassword.id, c.id));
+    await Promise.all([
+      db.update(appPassword).set({ lastUsedAt: new Date() }).where(eq(appPassword.id, c.id)),
+      refundRateLimit(db, throttle.scope, nameKey),
+      clientIp ? refundRateLimit(db, ipScope, clientIp) : undefined,
+    ]);
     return {
       id: c.id,
       userId: c.userId,

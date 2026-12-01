@@ -17,6 +17,7 @@
 import type { DB } from "@cfmail/db";
 import type { ImapFolderKind } from "@cfmail/db/enums";
 import {
+  appPassword,
   domain,
   folder,
   imapFolder,
@@ -25,19 +26,38 @@ import {
   message,
   thread,
   threadFolder,
+  user,
 } from "@cfmail/db/schema";
-import { Flag, has, Perm } from "@cfmail/shared";
-import { and, asc, eq, inArray, isNotNull, or, type SQL, sql } from "drizzle-orm";
+import { Flag, has, isBanActive, normalizeMessageId, Perm } from "@cfmail/shared";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, or, type SQL, sql } from "drizzle-orm";
+import { getConfig, setConfig } from "../config.ts";
 import type { Env } from "../env.ts";
 import { AppError, wrapUnique } from "../errors.ts";
-import { broadcastToUsers } from "../hub.ts";
-import { collectMessageBlobKeys, deleteBlobs } from "../mail/blobs.ts";
+import { broadcastToMailbox, broadcastToUsers } from "../hub.ts";
+import { loadServedRaw } from "../mail/blobs.ts";
 import { ingestRaw } from "../mail/ingest.ts";
 import { parseMime } from "../mail/mime.ts";
-import { recomputeThreadAfterMessageDelete } from "../mail/threads.ts";
-import { ensureCrlf } from "./mime-tree.ts";
+import {
+  ACTIVE_THREAD,
+  activeFor,
+  deleteMessages,
+  type FlagChange,
+  filedBy,
+  fileThreads,
+  LIVE_MSG,
+  type OpsCtx,
+  SPAM_THREAD,
+  type ThreadPatch,
+  TRASHED_MSG,
+  unfileThreads,
+  updateMessageFlags,
+  updateThreads,
+} from "../mail/thread-ops.ts";
+import { resolveAccess } from "../permissions.ts";
 
 export interface Account {
+  // The app_password row the session logged in with.
+  id: string;
   userId: string;
   mailboxId: string;
   address: string;
@@ -63,21 +83,23 @@ export function specialUseOf(ref: FolderRef): string | null {
   return SYSTEM_FOLDERS.find((s) => s.kind === ref.kind)?.specialUse ?? null;
 }
 
-// The message columns the session works from; the raw body comes from R2.
+// The message columns the session works from, held for every folder member on
+// each reconcile — so no body text here; the raw body comes from R2 and SEARCH
+// loads the indexed text on demand (`texts`).
 export interface MessageRow {
   id: string;
   threadId: string;
   direction: "in" | "out";
   flags: number;
-  sizeBytes: number;
+  // The exact length of what `raw()` serves; null on rows from before it was
+  // recorded, filled in on first read.
+  rfc822Size: number | null;
   subject: string;
   fromAddr: string;
   fromName: string | null;
   toAddrs: { name?: string; address: string }[];
   ccAddrs: { name?: string; address: string }[] | null;
   bccAddrs: { name?: string; address: string }[] | null;
-  toText: string | null;
-  bodyText: string | null;
   messageIdHdr: string | null;
   inReplyTo: string | null;
   receivedAt: Date | null;
@@ -85,6 +107,12 @@ export interface MessageRow {
   createdAt: Date;
   rawR2Key: string | null;
   plainR2Key: string | null;
+  sizeBytes: number;
+}
+
+export interface MessageText {
+  bodyText: string | null;
+  toText: string | null;
 }
 
 export interface UidEntry {
@@ -118,7 +146,7 @@ const FLAG_BITS: Record<Exclude<ImapFlag, "\\Answered">, number> = {
 };
 const IMAP_BITS = Flag.SEEN | Flag.STARRED | Flag.DELETED | Flag.DRAFT;
 
-export function internalDate(m: MessageRow): Date {
+export function internalDate(m: Pick<MessageRow, "receivedAt" | "sentAt" | "createdAt">): Date {
   return m.receivedAt ?? m.sentAt ?? m.createdAt;
 }
 
@@ -142,10 +170,6 @@ export function flagBits(flags: string[]): number {
   return bits;
 }
 
-const LIVE = sql`(${message.flags} & ${Flag.TRASH}) = 0`;
-const TRASHED = sql`(${message.flags} & ${Flag.TRASH}) = ${Flag.TRASH}`;
-const ACTIVE = and(eq(thread.trashed, false), eq(thread.spam, false))!;
-
 // D1 caps bound parameters per statement; keep every IN list under it.
 const CHUNK = 90;
 function chunk<T>(arr: T[], size = CHUNK): T[][] {
@@ -155,11 +179,37 @@ function chunk<T>(arr: T[], size = CHUNK): T[][] {
 }
 
 export class ImapStore {
+  private readonly ops: OpsCtx;
+
   constructor(
     private readonly env: Env,
     private readonly db: DB,
     readonly account: Account,
-  ) {}
+  ) {
+    this.ops = { env, db };
+  }
+
+  // Re-confirm a long-lived login: the app password still exists, the user is
+  // not banned, and permissions.ts still grants READ. Adopts the current perms.
+  async revalidate(): Promise<boolean> {
+    const [row] = await this.db
+      .select({ banned: user.banned, banExpires: user.banExpires })
+      .from(appPassword)
+      .innerJoin(user, eq(user.id, appPassword.userId))
+      .where(
+        and(
+          eq(appPassword.id, this.account.id),
+          eq(appPassword.userId, this.account.userId),
+          eq(appPassword.mailboxId, this.account.mailboxId),
+        ),
+      )
+      .limit(1);
+    if (!row || isBanActive(row)) return false;
+    const access = await resolveAccess(this.db, this.account.userId, this.account.mailboxId);
+    if (!access || !has(access.perms, Perm.READ)) return false;
+    this.account.perms = access.perms;
+    return true;
+  }
 
   private requireWrite(): void {
     if (!has(this.account.perms, Perm.WRITE)) {
@@ -235,7 +285,20 @@ export class ImapStore {
     if (ref.kind !== "folder" || !ref.folderId) {
       throw new AppError("forbidden", "system folders cannot be deleted");
     }
-    // thread_folder + imap_folder rows cascade on the FK.
+    // Unfile first so every mailbox the folder held threads of hears they're
+    // back in view; the imap_folder row cascades on the FK.
+    const filed = await this.db
+      .select({ threadId: threadFolder.threadId })
+      .from(threadFolder)
+      .where(
+        and(eq(threadFolder.folderId, ref.folderId), eq(threadFolder.userId, this.account.userId)),
+      );
+    await unfileThreads(
+      this.ops,
+      this.account.userId,
+      filed.map((f) => f.threadId),
+      ref.folderId,
+    );
     await this.db
       .delete(folder)
       .where(and(eq(folder.id, ref.folderId), eq(folder.userId, this.account.userId)));
@@ -264,23 +327,18 @@ export class ImapStore {
 
   private membershipFilter(ref: FolderRef): SQL {
     const mine = eq(message.mailboxId, this.account.mailboxId);
-    const notFiled = sql`not exists (select 1 from ${threadFolder} where ${threadFolder.threadId} = ${thread.id} and ${threadFolder.userId} = ${this.account.userId})`;
+    const active = activeFor(this.account.userId);
     switch (ref.kind) {
       case "inbox":
-        return and(mine, ACTIVE, notFiled, LIVE, eq(message.direction, "in"))!;
+        return and(mine, active, LIVE_MSG, eq(message.direction, "in"))!;
       case "sent":
-        return and(mine, ACTIVE, notFiled, LIVE, eq(message.direction, "out"))!;
+        return and(mine, active, LIVE_MSG, eq(message.direction, "out"))!;
       case "spam":
-        return and(mine, eq(thread.spam, true), eq(thread.trashed, false))!;
+        return and(mine, SPAM_THREAD)!;
       case "trash":
-        return and(mine, or(eq(thread.trashed, true), and(ACTIVE, TRASHED)))!;
+        return and(mine, or(eq(thread.trashed, true), and(ACTIVE_THREAD, TRASHED_MSG)))!;
       case "folder":
-        return and(
-          mine,
-          ACTIVE,
-          LIVE,
-          sql`exists (select 1 from ${threadFolder} where ${threadFolder.threadId} = ${thread.id} and ${threadFolder.userId} = ${this.account.userId} and ${threadFolder.folderId} = ${ref.folderId})`,
-        )!;
+        return and(mine, ACTIVE_THREAD, LIVE_MSG, filedBy(this.account.userId, ref.folderId!))!;
     }
   }
 
@@ -291,15 +349,13 @@ export class ImapStore {
         threadId: message.threadId,
         direction: message.direction,
         flags: message.flags,
-        sizeBytes: message.sizeBytes,
+        rfc822Size: message.rfc822Size,
         subject: message.subject,
         fromAddr: message.fromAddr,
         fromName: message.fromName,
         toAddrs: message.toAddrs,
         ccAddrs: message.ccAddrs,
         bccAddrs: message.bccAddrs,
-        toText: message.toText,
-        bodyText: message.bodyText,
         messageIdHdr: message.messageIdHdr,
         inReplyTo: message.inReplyTo,
         receivedAt: message.receivedAt,
@@ -307,6 +363,7 @@ export class ImapStore {
         createdAt: message.createdAt,
         rawR2Key: message.rawR2Key,
         plainR2Key: message.plainR2Key,
+        sizeBytes: message.sizeBytes,
       })
       .from(message)
       .innerJoin(thread, eq(thread.id, message.threadId))
@@ -324,6 +381,13 @@ export class ImapStore {
       columns: { id: true, uidValidity: true, uidNext: true },
     });
     if (existing) return existing;
+    if (ref.kind === "folder") {
+      const live = await this.db.query.folder.findFirst({
+        where: and(eq(folder.id, ref.folderId!), eq(folder.userId, this.account.userId)),
+        columns: { id: true },
+      });
+      if (!live) throw new AppError("not_found", "no such mailbox");
+    }
     // Seconds since the epoch fits the 32-bit UIDVALIDITY and is fresh per
     // (re)creation; concurrent first loads collapse via the unique key.
     await this.db
@@ -352,12 +416,15 @@ export class ImapStore {
   // gets a higher UID. Returns the sorted view.
   async loadView(ref: FolderRef): Promise<FolderView> {
     const state = await this.folderState(ref);
-    const [rows, mapped, answeredRows] = await Promise.all([
+    // Mappings before members: a message another session maps in between then
+    // looks fresh (its insert is absorbed below) instead of looking departed.
+    // uidNext is re-read after the mappings so it stays above every mapped UID.
+    const mapped = await this.db
+      .select({ uid: imapUid.uid, messageId: imapUid.messageId })
+      .from(imapUid)
+      .where(eq(imapUid.imapFolderId, state.id));
+    const [rows, answeredRows, current] = await Promise.all([
       this.members(ref),
-      this.db
-        .select({ uid: imapUid.uid, messageId: imapUid.messageId })
-        .from(imapUid)
-        .where(eq(imapUid.imapFolderId, state.id)),
       this.db
         .select({ inReplyTo: message.inReplyTo })
         .from(message)
@@ -368,7 +435,12 @@ export class ImapStore {
             isNotNull(message.inReplyTo),
           ),
         ),
+      this.db.query.imapFolder.findFirst({
+        where: eq(imapFolder.id, state.id),
+        columns: { uidNext: true },
+      }),
     ]);
+    if (current) state.uidNext = Math.max(state.uidNext, current.uidNext);
     const answered = new Set(answeredRows.map((r) => r.inReplyTo!));
     const present = new Set(rows.map((r) => r.id));
     const uidByMsg = new Map(mapped.map((r) => [r.messageId, r.uid]));
@@ -436,84 +508,105 @@ export class ImapStore {
   // endpoint). A missing blob degrades to a stub built from the row so a FETCH
   // never fails the whole batch.
   async raw(msg: MessageRow): Promise<Uint8Array> {
-    const key = msg.plainR2Key ?? msg.rawR2Key;
-    if (key) {
-      const obj = await this.env.BLOBS.get(key);
-      if (obj) return ensureCrlf(new Uint8Array(await obj.arrayBuffer()));
+    const served =
+      (await loadServedRaw(this.env, msg)) ??
+      stubRaw(msg, (await this.texts([msg.id])).get(msg.id)?.bodyText ?? null);
+    if (msg.rfc822Size === null) {
+      await this.db
+        .update(message)
+        .set({ rfc822Size: served.length })
+        .where(
+          and(
+            eq(message.id, msg.id),
+            eq(message.mailboxId, this.account.mailboxId),
+            isNull(message.rfc822Size),
+          ),
+        );
+      msg.rfc822Size = served.length;
     }
-    const lines = [
-      `From: ${msg.fromName ? `${msg.fromName} <${msg.fromAddr}>` : msg.fromAddr}`,
-      `To: ${msg.toAddrs.map((a) => a.address).join(", ")}`,
-      `Subject: ${msg.subject}`,
-      `Date: ${internalDate(msg).toUTCString()}`,
-      ...(msg.messageIdHdr ? [`Message-ID: ${msg.messageIdHdr}`] : []),
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      msg.bodyText ?? "",
-      "",
-    ];
-    return new TextEncoder().encode(lines.join("\r\n"));
+    return served;
+  }
+
+  // RFC822.SIZE: the length of exactly what `raw()` serves, so FETCH and SEARCH
+  // agree with BODY[]. A row from before that was recorded (until the cron's
+  // backfill reaches it) answers with its stored length, exact unless the blob
+  // has bare LFs; only a decrypted PGP body has to be loaded to be measured.
+  async size(msg: MessageRow, raw?: Uint8Array | null): Promise<number> {
+    if (msg.rfc822Size !== null) return msg.rfc822Size;
+    if (raw) return raw.length;
+    return msg.plainR2Key ? (await this.raw(msg)).length : msg.sizeBytes;
+  }
+
+  // The indexed text columns, for SEARCH BODY/TEXT and the stub above.
+  async texts(ids: string[]): Promise<Map<string, MessageText>> {
+    const out = new Map<string, MessageText>();
+    for (const part of chunk(ids)) {
+      const rows = await this.db
+        .select({ id: message.id, bodyText: message.bodyText, toText: message.toText })
+        .from(message)
+        .where(and(eq(message.mailboxId, this.account.mailboxId), inArray(message.id, part)));
+      for (const r of rows) out.set(r.id, r);
+    }
+    return out;
   }
 
   // ─── Flags ────────────────────────────────────────────────────────────────
 
   // Apply a STORE to the given messages. Only \Seen/\Flagged/\Deleted/\Draft
-  // persist; anything else is ignored. Returns the new flag bits per message.
+  // persist; anything else is ignored. Returns the new flag bits per message
+  // (messages another session already expunged are left out).
   async storeFlags(
     entries: UidEntry[],
     mode: "set" | "add" | "remove",
     flags: string[],
   ): Promise<Map<string, number>> {
     const bits = flagBits(flags);
-    const ids = entries.map((e) => e.msg.id);
     const out = new Map<string, number>();
-    if (ids.length === 0) return out;
-    let expr: SQL;
-    let apply: (f: number) => number;
-    if (mode === "add") {
-      expr = sql`${message.flags} | ${bits}`;
-      apply = (f) => f | bits;
-    } else if (mode === "remove") {
-      expr = sql`${message.flags} & ${~bits}`;
-      apply = (f) => f & ~bits;
-    } else {
-      expr = sql`(${message.flags} & ${~IMAP_BITS}) | ${bits}`;
-      apply = (f) => (f & ~IMAP_BITS) | bits;
-    }
-    await Promise.all(
-      chunk(ids).map((part) =>
-        this.db
-          .update(message)
-          .set({ flags: expr })
-          .where(and(eq(message.mailboxId, this.account.mailboxId), inArray(message.id, part))),
-      ),
-    );
+    if (entries.length === 0) return out;
+    const change =
+      mode === "add"
+        ? { add: bits }
+        : mode === "remove"
+          ? { remove: bits }
+          : { remove: IMAP_BITS, add: bits };
+    const rows = await this.flag(entries, change);
+    const byId = new Map(rows.map((r) => [r.messageId, r.flags]));
     for (const e of entries) {
-      const next = apply(e.msg.flags);
+      const next = byId.get(e.msg.id);
+      if (next === undefined) continue;
       e.msg.flags = next;
       out.set(e.msg.id, next);
     }
-    // \Seen drives the thread unread badge the web app shows.
-    const touchesSeen = mode === "set" || (bits & Flag.SEEN) !== 0;
-    if (touchesSeen) await this.recomputeUnread([...new Set(entries.map((e) => e.msg.threadId))]);
-    await this.notify();
     return out;
   }
 
-  private async recomputeUnread(threadIds: string[]): Promise<void> {
-    await Promise.all(
-      chunk(threadIds).map((part) =>
-        this.db
-          .update(thread)
-          .set({
-            unreadCount: sql`(select count(*) from ${message} m where m.thread_id = ${thread.id} and m.direction = 'in' and (m.flags & ${Flag.SEEN}) = 0 and (m.flags & ${Flag.TRASH}) = 0)`,
-          })
-          .where(inArray(thread.id, part)),
-      ),
-    );
+  // The shared flag write, tolerating a batch that vanished under a peer's
+  // expunge: IMAP answers for what is left rather than failing the command.
+  private async flag(entries: UidEntry[], change: FlagChange) {
+    if (entries.length === 0) return [];
+    try {
+      return await updateMessageFlags(
+        this.ops,
+        this.account,
+        entries.map((e) => e.msg.id),
+        change,
+      );
+    } catch (err) {
+      if (err instanceof AppError && err.code === "not_found") return [];
+      throw err;
+    }
   }
 
   // ─── Moves / deletes ──────────────────────────────────────────────────────
+
+  // updateThreads, tolerating threads a peer already deleted, like `flag`.
+  private async threads(ids: string[], patch: ThreadPatch): Promise<void> {
+    try {
+      await updateThreads(this.ops, this.account, ids, patch);
+    } catch (err) {
+      if (!(err instanceof AppError && err.code === "not_found")) throw err;
+    }
+  }
 
   // Trash the given messages: whole threads when every live message of the
   // thread is included (so the cron's retention applies), else per-message
@@ -532,7 +625,7 @@ export class ImapStore {
       const rows = await this.db
         .select({ threadId: message.threadId, c: sql<number>`count(*)` })
         .from(message)
-        .where(and(inArray(message.threadId, part), LIVE))
+        .where(and(inArray(message.threadId, part), LIVE_MSG))
         .groupBy(message.threadId);
       for (const r of rows) liveCounts.set(r.threadId, Number(r.c));
     }
@@ -543,59 +636,33 @@ export class ImapStore {
       if (liveHere >= (liveCounts.get(tid) ?? 0)) wholeThreads.push(tid);
       else flagOnly.push(...list.map((e) => e.msg.id));
     }
-    const now = new Date();
-    await Promise.all([
-      ...chunk(wholeThreads).map((part) =>
-        this.db
-          .update(thread)
-          .set({ trashed: true, trashedAt: now, spam: false })
-          .where(inArray(thread.id, part)),
-      ),
-      ...chunk(flagOnly).map((part) =>
-        this.db
-          .update(message)
-          .set({ flags: sql`(${message.flags} | ${Flag.TRASH}) & ${~Flag.DELETED}` })
-          .where(inArray(message.id, part)),
-      ),
-      ...chunk(entries.map((e) => e.msg.id)).map((part) =>
-        this.db
-          .update(message)
-          .set({ flags: sql`${message.flags} & ${~Flag.DELETED}` })
-          .where(inArray(message.id, part)),
-      ),
-    ]);
-    await this.recomputeUnread(threadIds);
+    if (wholeThreads.length) {
+      await this.threads(wholeThreads, { trashed: true });
+    }
+    const single = new Set(flagOnly);
+    await this.flag(
+      entries.filter((e) => single.has(e.msg.id)),
+      { add: Flag.TRASH, remove: Flag.DELETED },
+    );
+    await this.flag(
+      entries.filter((e) => !single.has(e.msg.id)),
+      { remove: Flag.DELETED },
+    );
   }
 
   // Bring messages back into the active views: clear per-message trash marks,
   // un-trash/un-spam their threads, and unfile them from any custom folder.
-  private async restore(entries: UidEntry[]): Promise<void> {
-    const ids = entries.map((e) => e.msg.id);
+  // Out of Trash/Spam that is shared state (the caller required WRITE); from
+  // anywhere else the messages were live in active threads already.
+  private async restore(source: FolderRef, entries: UidEntry[]): Promise<void> {
     const threadIds = [...new Set(entries.map((e) => e.msg.threadId))];
-    await Promise.all([
-      ...chunk(ids).map((part) =>
-        this.db
-          .update(message)
-          .set({ flags: sql`${message.flags} & ${~(Flag.TRASH | Flag.DELETED)}` })
-          .where(inArray(message.id, part)),
-      ),
-      ...chunk(threadIds).map((part) =>
-        this.db
-          .update(thread)
-          .set({ trashed: false, trashedAt: null, spam: false })
-          .where(
-            and(inArray(thread.id, part), or(eq(thread.trashed, true), eq(thread.spam, true))),
-          ),
-      ),
-      ...chunk(threadIds).map((part) =>
-        this.db
-          .delete(threadFolder)
-          .where(
-            and(eq(threadFolder.userId, this.account.userId), inArray(threadFolder.threadId, part)),
-          ),
-      ),
-    ]);
-    await this.recomputeUnread(threadIds);
+    if (source.kind === "trash" || source.kind === "spam") {
+      await this.flag(entries, { remove: Flag.TRASH | Flag.DELETED });
+      await this.threads(threadIds, { trashed: false, spam: false });
+    } else {
+      await this.flag(entries, { remove: Flag.DELETED });
+    }
+    await unfileThreads(this.ops, this.account.userId, threadIds);
   }
 
   async moveMessages(source: FolderRef, entries: UidEntry[], target: FolderRef): Promise<void> {
@@ -608,20 +675,8 @@ export class ImapStore {
         break;
       case "spam": {
         this.requireWrite();
-        await Promise.all([
-          ...chunk(threadIds).map((part) =>
-            this.db
-              .update(thread)
-              .set({ spam: true, trashed: false, trashedAt: null })
-              .where(inArray(thread.id, part)),
-          ),
-          ...chunk(entries.map((e) => e.msg.id)).map((part) =>
-            this.db
-              .update(message)
-              .set({ flags: sql`${message.flags} & ${~(Flag.TRASH | Flag.DELETED)}` })
-              .where(inArray(message.id, part)),
-          ),
-        ]);
+        await this.threads(threadIds, { spam: true });
+        await this.flag(entries, { remove: Flag.TRASH | Flag.DELETED });
         break;
       }
       case "inbox":
@@ -632,33 +687,16 @@ export class ImapStore {
           throw new AppError("bad_request", "messages cannot move between INBOX and Sent");
         }
         if (source.kind === "trash" || source.kind === "spam") this.requireWrite();
-        await this.restore(entries);
+        await this.restore(source, entries);
         break;
       }
       case "folder": {
         if (source.kind === "trash" || source.kind === "spam") this.requireWrite();
-        await this.restore(entries);
-        const now = new Date();
-        await Promise.all(
-          threadIds.map((threadId) =>
-            this.db
-              .insert(threadFolder)
-              .values({
-                userId: this.account.userId,
-                threadId,
-                folderId: target.folderId!,
-                filedAt: now,
-              })
-              .onConflictDoUpdate({
-                target: [threadFolder.userId, threadFolder.threadId],
-                set: { folderId: target.folderId!, filedAt: now },
-              }),
-          ),
-        );
+        await this.restore(source, entries);
+        await fileThreads(this.ops, this.account.userId, target.folderId!, threadIds);
         break;
       }
     }
-    await this.notify();
   }
 
   // EXPUNGE: \Deleted messages leave the folder. From the active folders that
@@ -667,42 +705,24 @@ export class ImapStore {
     if (entries.length === 0) return;
     this.requireWrite();
     if (ref.kind === "trash" || ref.kind === "spam") {
-      await this.destroy(entries);
+      await deleteMessages(
+        this.ops,
+        this.account,
+        entries.map((e) => e.msg.id),
+      ).catch((err) => {
+        if (!(err instanceof AppError && err.code === "not_found")) throw err;
+      });
     } else {
       await this.trash(entries);
-    }
-    await this.notify();
-  }
-
-  private async destroy(entries: UidEntry[]): Promise<void> {
-    const threadIds = [...new Set(entries.map((e) => e.msg.threadId))];
-    for (const e of entries) {
-      const keys = await collectMessageBlobKeys(this.db, e.msg.id);
-      await deleteBlobs(this.env, keys);
-    }
-    await Promise.all(
-      chunk(entries.map((e) => e.msg.id)).map((part) =>
-        this.db.delete(message).where(inArray(message.id, part)),
-      ),
-    );
-    for (const threadId of threadIds) {
-      const left = await this.db
-        .select({ c: sql<number>`count(*)` })
-        .from(message)
-        .where(eq(message.threadId, threadId));
-      if (Number(left[0]?.c ?? 0) === 0) {
-        await this.db.delete(thread).where(eq(thread.id, threadId));
-      } else {
-        await recomputeThreadAfterMessageDelete(this.db, threadId);
-      }
     }
   }
 
   // ─── APPEND ───────────────────────────────────────────────────────────────
 
   // Store a client-supplied message through the normal ingest pipeline and
-  // place it per the target folder. Re-appending a Message-ID the mailbox
-  // already holds is a no-op (clients retry APPEND after timeouts).
+  // place it per the target folder. Re-appending the very same bytes into a
+  // folder that already shows them is a no-op (clients retry APPEND after
+  // timeouts); a matching Message-ID alone is not — revised drafts keep theirs.
   async append(
     ref: FolderRef,
     raw: Uint8Array,
@@ -710,18 +730,16 @@ export class ImapStore {
     date: Date | null,
   ): Promise<{ messageId: string; duplicate: boolean }> {
     this.requireWrite();
-    const buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+    // The session hands over the literal in a buffer of its own; only a view
+    // into something larger needs copying out.
+    const buf = (
+      raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+        ? raw.buffer
+        : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+    ) as ArrayBuffer;
     const parsed = await parseMime(buf);
-    if (parsed.messageId) {
-      const dup = await this.db.query.message.findFirst({
-        where: and(
-          eq(message.mailboxId, this.account.mailboxId),
-          eq(message.messageIdHdr, parsed.messageId),
-        ),
-        columns: { id: true },
-      });
-      if (dup) return { messageId: dup.id, duplicate: true };
-    }
+    const dup = await this.sameMessage(ref, parsed.messageId, raw);
+    if (dup) return { messageId: dup, duplicate: true };
     const own = this.account.address.toLowerCase();
     const from = (parsed.from?.address ?? "").trim().toLowerCase();
     const direction: "in" | "out" =
@@ -744,37 +762,131 @@ export class ImapStore {
       spam: null,
     });
     if (ref.kind === "spam") {
-      await this.db
-        .update(thread)
-        .set({ spam: true, trashed: false, trashedAt: null })
-        .where(eq(thread.id, result.threadId));
+      await updateThreads(this.ops, this.account, [result.threadId], { spam: true });
     } else if (ref.kind === "folder") {
-      const now = new Date();
-      await this.db
-        .insert(threadFolder)
-        .values({
-          userId: this.account.userId,
-          threadId: result.threadId,
-          folderId: ref.folderId!,
-          filedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [threadFolder.userId, threadFolder.threadId],
-          set: { folderId: ref.folderId!, filedAt: now },
-        });
+      await fileThreads(this.ops, this.account.userId, ref.folderId!, [result.threadId]);
     }
-    await this.notify();
+    await broadcastToMailbox(this.env, this.db, this.account.mailboxId, {
+      type: "mailbox_changed",
+      mailboxId: this.account.mailboxId,
+    });
     return { messageId: result.messageId, duplicate: false };
   }
 
-  // One coarse event per mutation: the web app refetches the mailbox, and any
-  // other IMAP session of this user re-reconciles its selected folder.
+  // A message in `ref` with this Message-ID (raw or normalized) whose stored
+  // bytes are identical to `raw`.
+  private async sameMessage(
+    ref: FolderRef,
+    messageIdHdr: string | undefined,
+    raw: Uint8Array,
+  ): Promise<string | null> {
+    if (!messageIdHdr) return null;
+    const ids = [...new Set([messageIdHdr, normalizeMessageId(messageIdHdr) ?? messageIdHdr])];
+    const candidates = await this.db
+      .select({ id: message.id, rawR2Key: message.rawR2Key })
+      .from(message)
+      .innerJoin(thread, eq(thread.id, message.threadId))
+      .where(and(this.membershipFilter(ref), inArray(message.messageIdHdr, ids)))
+      .limit(10);
+    for (const c of candidates) {
+      if (!c.rawR2Key) continue;
+      const head = await this.env.BLOBS.head(c.rawR2Key);
+      if (head?.size !== raw.byteLength) continue;
+      const obj = await this.env.BLOBS.get(c.rawR2Key);
+      if (!obj) continue;
+      const stored = new Uint8Array(await obj.arrayBuffer());
+      if (stored.every((b, i) => b === raw[i])) return c.id;
+    }
+    return null;
+  }
+
+  // Folders are the user's own: their other sessions and devices re-list.
   private async notify(): Promise<void> {
     await broadcastToUsers(this.env, [this.account.userId], {
       type: "mailbox_changed",
       mailboxId: this.account.mailboxId,
     });
   }
+}
+
+type StubFields = Pick<
+  MessageRow,
+  | "fromName"
+  | "fromAddr"
+  | "toAddrs"
+  | "subject"
+  | "messageIdHdr"
+  | "receivedAt"
+  | "sentAt"
+  | "createdAt"
+>;
+
+function stubRaw(msg: StubFields, bodyText: string | null): Uint8Array {
+  const lines = [
+    `From: ${msg.fromName ? `${msg.fromName} <${msg.fromAddr}>` : msg.fromAddr}`,
+    `To: ${msg.toAddrs.map((a) => a.address).join(", ")}`,
+    `Subject: ${msg.subject}`,
+    `Date: ${internalDate(msg).toUTCString()}`,
+    ...(msg.messageIdHdr ? [`Message-ID: ${msg.messageIdHdr}`] : []),
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    bodyText ?? "",
+    "",
+  ];
+  return new TextEncoder().encode(lines.join("\r\n"));
+}
+
+const SIZE_BACKFILL_KEY = "rfc822_size_backfill";
+const SIZE_BACKFILL_BATCH = 100;
+
+// Measure what `raw()` serves for rows stored before rfc822_size existed, a
+// bounded batch per cron tick, walking message ids with a cursor in
+// system_config so no tick rescans what an earlier one measured.
+export async function backfillRfc822Size(env: Env, db: DB): Promise<void> {
+  const cursor = (await getConfig(db, SIZE_BACKFILL_KEY)) ?? "";
+  if (cursor === "done") return;
+  const rows = await db
+    .select({
+      id: message.id,
+      rawR2Key: message.rawR2Key,
+      plainR2Key: message.plainR2Key,
+      fromName: message.fromName,
+      fromAddr: message.fromAddr,
+      toAddrs: message.toAddrs,
+      subject: message.subject,
+      messageIdHdr: message.messageIdHdr,
+      receivedAt: message.receivedAt,
+      sentAt: message.sentAt,
+      createdAt: message.createdAt,
+    })
+    .from(message)
+    .where(and(gt(message.id, cursor), isNull(message.rfc822Size)))
+    .orderBy(asc(message.id))
+    .limit(SIZE_BACKFILL_BATCH);
+  const writes = [];
+  for (const r of rows) {
+    let served = await loadServedRaw(env, r);
+    if (!served) {
+      const [t] = await db
+        .select({ bodyText: message.bodyText })
+        .from(message)
+        .where(eq(message.id, r.id));
+      served = stubRaw(r, t?.bodyText ?? null);
+    }
+    writes.push(
+      db
+        .update(message)
+        .set({ rfc822Size: served.length })
+        .where(and(eq(message.id, r.id), isNull(message.rfc822Size))),
+    );
+  }
+  const [first, ...rest] = writes;
+  if (first) await db.batch([first, ...rest]);
+  await setConfig(
+    db,
+    SIZE_BACKFILL_KEY,
+    rows.length < SIZE_BACKFILL_BATCH ? "done" : rows[rows.length - 1]!.id,
+  );
 }
 
 // Resolve a mailbox's full address for the account object / APPEND direction.

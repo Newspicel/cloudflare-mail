@@ -1,16 +1,16 @@
-import { message, reminder } from "@cfmail/db/schema";
+import { message, reminder, thread } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import type { ReminderListDto } from "@cfmail/shared/responses";
 import { createReminder, updateReminder } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { requireUser } from "../middleware.ts";
-import { requirePerm } from "../permissions.ts";
+import { requireEntityAccess } from "../permissions.ts";
 import { serializeReminder } from "./serialize.ts";
+import { validate } from "./util.ts";
 
 export function remindersRoutes() {
   const r = new Hono<AppBindings>()
@@ -28,17 +28,26 @@ export function remindersRoutes() {
       return c.json({ reminders: rows.map(serializeReminder) } satisfies ReminderListDto);
     })
 
-    .post("/", zValidator("json", createReminder), async (c) => {
+    .post("/", validate("json", createReminder), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const body = c.req.valid("json");
-      await requirePerm(db, user.id, body.mailboxId, Perm.READ);
+      // The thread decides the mailbox: body.mailboxId may be the All view's
+      // sentinel, and trusting it would let any thread id ride a mailbox's grant.
+      const th = await requireEntityAccess(db, user.id, thread, body.threadId, Perm.READ);
+      if (body.messageId) {
+        const msg = await db.query.message.findFirst({
+          where: and(eq(message.id, body.messageId), eq(message.threadId, th.id)),
+          columns: { id: true },
+        });
+        if (!msg) throw new HTTPException(400, { message: "message is not in that thread" });
+      }
 
       // Snapshot the latest message's subject so the bell + push need no join.
       const latest = await db
         .select({ subject: message.subject })
         .from(message)
-        .where(eq(message.threadId, body.threadId))
+        .where(and(eq(message.threadId, th.id), eq(message.mailboxId, th.mailboxId)))
         .orderBy(desc(message.createdAt))
         .limit(1);
 
@@ -48,8 +57,8 @@ export function remindersRoutes() {
         .values({
           id,
           userId: user.id,
-          mailboxId: body.mailboxId,
-          threadId: body.threadId,
+          mailboxId: th.mailboxId,
+          threadId: th.id,
           messageId: body.messageId ?? null,
           kind: "manual",
           remindAt: new Date(body.remindAt),
@@ -61,7 +70,7 @@ export function remindersRoutes() {
       return c.json({ reminder: serializeReminder(row) }, 201);
     })
 
-    .patch("/:id", zValidator("json", updateReminder), async (c) => {
+    .patch("/:id", validate("json", updateReminder), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");

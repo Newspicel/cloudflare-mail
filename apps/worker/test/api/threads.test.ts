@@ -1,9 +1,10 @@
-import { folder, mailbox, message, thread, threadFolder } from "@cfmail/db/schema";
+import { draft, folder, mailbox, message, thread, threadFolder } from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
 import { Perm } from "@cfmail/shared/permissions";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { threadsRoutes } from "../../src/api/threads.ts";
+import { markMailboxPurge } from "../../src/mailbox-purge.ts";
 import { applyMigrationsOnce, type DB, db, mountApp, request, resetDb } from "../support/app.ts";
 import {
   grantMember,
@@ -241,6 +242,26 @@ describe("threads list", () => {
     expect(b2.nextCursor).toBeNull();
   });
 
+  it("treats a zero, negative or non-numeric limit as the default", async () => {
+    const a = await seedMsgThread(db(), { lastMsgAt: new Date(1_000_000) });
+    const b = await seedMsgThread(db(), { lastMsgAt: new Date(2_000_000) });
+    const bodies = await Promise.all(
+      ["0", "-1", "abc"].map(async (limit) => {
+        const res = await request(
+          asOwner(),
+          "GET",
+          `/?mailboxId=${MAILBOX_ID}&view=all&limit=${limit}`,
+        );
+        expect(res.status).toBe(200);
+        return (await res.json()) as { threads: { id: string }[]; nextCursor: string | null };
+      }),
+    );
+    for (const body of bodies) {
+      expect(body.threads.map((t) => t.id)).toEqual([b.threadId, a.threadId]);
+      expect(body.nextCursor).toBeNull();
+    }
+  });
+
   it("lets a member with READ list", async () => {
     await grantMember(db(), Perm.READ);
     await seedMsgThread(db(), { direction: "in" });
@@ -421,14 +442,19 @@ describe("mark all read", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ threads: 2 });
 
-    for (const { threadId } of [a, b]) {
-      expect(await unreadOf(threadId)).toBe(0);
-      expect(await seenFlags(threadId)).toEqual([true]);
-    }
-    for (const { threadId } of [spam, trashed, elsewhere]) {
-      expect(await unreadOf(threadId)).toBe(1);
-      expect(await seenFlags(threadId)).toEqual([false]);
-    }
+    const states = await Promise.all(
+      [a, b, spam, trashed, elsewhere].map(async ({ threadId }) => [
+        await unreadOf(threadId),
+        await seenFlags(threadId),
+      ]),
+    );
+    expect(states).toEqual([
+      [0, [true]],
+      [0, [true]],
+      [1, [false]],
+      [1, [false]],
+      [1, [false]],
+    ]);
 
     // A second pass finds nothing left to flip.
     const again = await request(asOwner(), "POST", "/read-all", {
@@ -540,5 +566,74 @@ describe("thread delete", () => {
     const { threadId } = await seedMsgThread(db(), { direction: "in" });
     const res = await request(asMember(), "DELETE", `/${threadId}`);
     expect(res.status).toBe(403);
+  });
+});
+
+describe("combined view RBAC", () => {
+  it("leaves out mailboxes the member holds no READ on (list, counts, read-all)", async () => {
+    await grantMember(db(), Perm.READ, MAILBOX_ID);
+    await grantMember(db(), Perm.WRITE, OTHER_MAILBOX_ID);
+    const readable = await seedMsgThread(db(), { direction: "in", unreadCount: 1 });
+    const sendAs = await seedMsgThread(db(), {
+      direction: "in",
+      unreadCount: 1,
+      mailboxId: OTHER_MAILBOX_ID,
+    });
+
+    const list = await request(asMember(), "GET", "/?mailboxId=all&view=all");
+    const body = (await list.json()) as { threads: { id: string }[] };
+    expect(body.threads.map((t) => t.id)).toEqual([readable.threadId]);
+
+    await db()
+      .insert(draft)
+      .values({ id: "draft-send-as", mailboxId: OTHER_MAILBOX_ID, userId: member.id });
+    const counts = await request(asMember(), "GET", "/counts?mailboxId=all");
+    const { counts: c } = (await counts.json()) as {
+      counts: { all: { total: number }; drafts: { total: number } };
+    };
+    expect(c.all.total).toBe(1);
+    expect(c.drafts.total).toBe(1);
+
+    const res = await request(asMember(), "POST", "/read-all", { mailboxId: "all", view: "inbox" });
+    expect(await res.json()).toEqual({ threads: 0 });
+    expect(await unreadOf(sendAs.threadId)).toBe(1);
+  });
+});
+
+describe("a mailbox being emptied", () => {
+  it("lists and counts only threads holding mail delivered after the cutoff", async () => {
+    const cutoff = new Date(Date.now() - 60_000);
+    const old = await seedMsgThread(db());
+    await db()
+      .update(message)
+      .set({ createdAt: new Date(cutoff.getTime() - 60_000) })
+      .where(eq(message.id, old.messageId));
+    const fresh = await seedMsgThread(db());
+    await db()
+      .update(mailbox)
+      .set({ pendingPurge: "empty", pendingPurgeAt: cutoff })
+      .where(eq(mailbox.id, MAILBOX_ID));
+
+    const list = await request(asOwner(), "GET", `/?mailboxId=${MAILBOX_ID}&view=all`);
+    const body = (await list.json()) as { threads: { id: string }[] };
+    expect(body.threads.map((t) => t.id)).toEqual([fresh.threadId]);
+
+    const counts = await request(asOwner(), "GET", `/counts?mailboxId=${MAILBOX_ID}`);
+    const { counts: c } = (await counts.json()) as { counts: { all: { total: number } } };
+    expect(c.all.total).toBe(1);
+  });
+
+  it("keeps mail delivered in the same second as the empty", async () => {
+    const old = await seedMsgThread(db());
+    await db()
+      .update(message)
+      .set({ createdAt: new Date(Date.now() - 60_000) })
+      .where(eq(message.id, old.messageId));
+    await markMailboxPurge(db(), MAILBOX_ID, "empty");
+    const fresh = await seedMsgThread(db());
+
+    const list = await request(asOwner(), "GET", `/?mailboxId=${MAILBOX_ID}&view=all`);
+    const body = (await list.json()) as { threads: { id: string }[] };
+    expect(body.threads.map((t) => t.id)).toEqual([fresh.threadId]);
   });
 });

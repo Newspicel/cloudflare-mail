@@ -1,7 +1,6 @@
 import { draft } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import { createDraft, scheduleDraft, updateDraft } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -10,9 +9,9 @@ import type { AppBindings } from "../env.ts";
 import { assertOwnedAttachmentKeys } from "../mail/attachment-keys.ts";
 import { requireUser } from "../middleware.ts";
 import { ALL_MAILBOXES, accessibleMailboxIds, requirePerm } from "../permissions.ts";
-import { cursorBefore, decodeCursor, nextCursor } from "./pagination.ts";
+import { cursorBefore, decodeCursor, nextCursor, parseLimit } from "./pagination.ts";
 import { serializeDraft } from "./serialize.ts";
-import { buildPatch } from "./util.ts";
+import { buildPatch, validate } from "./util.ts";
 
 export function draftsRoutes() {
   const r = new Hono<AppBindings>()
@@ -27,10 +26,14 @@ export function draftsRoutes() {
 
       // "All" view: every draft the user authored, minus mailboxes opted out of
       // All Mail. Drafts are already scoped to the author, so the mailbox list is
-      // only a view filter — no per-mailbox permission check.
+      // only a view filter: any membership counts, so a send-as (WRITE-only)
+      // member still finds their drafts and scheduled sends.
       let scope: ReturnType<typeof eq> | ReturnType<typeof and>;
       if (mailboxId === ALL_MAILBOXES) {
-        const ids = await accessibleMailboxIds(db, user.id, { combinedView: true });
+        const ids = await accessibleMailboxIds(db, user.id, {
+          combinedView: true,
+          anyMembership: true,
+        });
         if (ids.length === 0) return c.json({ drafts: [], nextCursor: null });
         scope = and(eq(draft.userId, user.id), inArray(draft.mailboxId, ids));
       } else {
@@ -38,7 +41,7 @@ export function draftsRoutes() {
         scope = and(eq(draft.mailboxId, mailboxId), eq(draft.userId, user.id));
       }
 
-      const limit = Math.min(Number(c.req.query("limit") ?? 50), 200);
+      const limit = parseLimit(c.req.query("limit"));
       const cursor = decodeCursor(c.req.query("cursor"));
       const rows = await db
         .select()
@@ -59,7 +62,7 @@ export function draftsRoutes() {
       return c.json({ draft: serializeDraft(row) });
     })
 
-    .post("/", zValidator("json", createDraft), async (c) => {
+    .post("/", validate("json", createDraft), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const body = c.req.valid("json");
@@ -92,12 +95,12 @@ export function draftsRoutes() {
       return c.json({ draft: serializeDraft(row) }, 201);
     })
 
-    .patch("/:id", zValidator("json", updateDraft), async (c) => {
+    .patch("/:id", validate("json", updateDraft), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");
       const body = c.req.valid("json");
-      await loadOwn(db, id, user.id);
+      const current = await loadOwn(db, id, user.id);
       if (body.attachments !== undefined) assertOwnedAttachmentKeys(user.id, body.attachments);
 
       const patch = buildPatch<typeof draft.$inferInsert>(body, {
@@ -112,6 +115,19 @@ export function draftsRoutes() {
         attachments: true,
       });
       patch.updatedAt = new Date();
+      // Moving the draft to another sending mailbox needs the same WRITE bar as
+      // creating it there; a pending schedule was pinned to the old mailbox, so
+      // it reverts to an ordinary draft.
+      if (body.mailboxId !== undefined && body.mailboxId !== current.mailboxId) {
+        await requirePerm(db, user.id, body.mailboxId, Perm.WRITE);
+        patch.mailboxId = body.mailboxId;
+        if (current.scheduledFor) {
+          patch.scheduledFor = null;
+          patch.scheduledPayload = null;
+          patch.scheduledAttempts = 0;
+          patch.scheduledError = null;
+        }
+      }
       // format drives the `markdown` flag; quote fans out to two columns — both
       // are one-to-many so they stay out of the field map.
       if (body.format !== undefined) {
@@ -124,7 +140,7 @@ export function draftsRoutes() {
       }
 
       const [row] = await db.update(draft).set(patch).where(eq(draft.id, id)).returning();
-      if (!row) throw new HTTPException(404, { message: "not found" });
+      if (!row) throw new HTTPException(404, { message: "Not found." });
       return c.json({ draft: serializeDraft(row) });
     })
 
@@ -132,7 +148,7 @@ export function draftsRoutes() {
     // record (so it stays visible/cancelable in the Drafts list); the cron replays
     // the stored payload at the chosen time and deletes the draft. WRITE on the
     // mailbox is the same bar as an immediate send.
-    .post("/:id/schedule", zValidator("json", scheduleDraft), async (c) => {
+    .post("/:id/schedule", validate("json", scheduleDraft), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");
@@ -154,7 +170,7 @@ export function draftsRoutes() {
         })
         .where(eq(draft.id, id))
         .returning();
-      if (!updated) throw new HTTPException(404, { message: "not found" });
+      if (!updated) throw new HTTPException(404, { message: "Not found." });
       return c.json({ draft: serializeDraft(updated) });
     })
 
@@ -176,7 +192,7 @@ export function draftsRoutes() {
         })
         .where(eq(draft.id, id))
         .returning();
-      if (!updated) throw new HTTPException(404, { message: "not found" });
+      if (!updated) throw new HTTPException(404, { message: "Not found." });
       return c.json({ draft: serializeDraft(updated) });
     })
 
@@ -204,6 +220,6 @@ export function draftsRoutes() {
 
 async function loadOwn(db: ReturnType<typeof dbFromCtx>, id: string, userId: string) {
   const row = await db.query.draft.findFirst({ where: eq(draft.id, id) });
-  if (!row || row.userId !== userId) throw new HTTPException(404, { message: "not found" });
+  if (!row || row.userId !== userId) throw new HTTPException(404, { message: "Not found." });
   return row;
 }

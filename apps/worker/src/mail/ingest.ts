@@ -2,13 +2,15 @@ import type { DB } from "@cfmail/db";
 import type { PgpKeyEvent, PgpVerify } from "@cfmail/db/enums";
 import { attachment, message, thread } from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
-import { splitMessageIds } from "@cfmail/shared/schemas";
-import { eq } from "drizzle-orm";
+import { normalizeMessageId, splitMessageIds, trimReferences } from "@cfmail/shared/schemas";
+import { and, eq } from "drizzle-orm";
 import type { Env } from "../env.ts";
+import { deleteBlobs, servedRaw } from "./blobs.ts";
 import {
   addrsToText,
   bodyForIndex,
   extractUnsubscribe,
+  flattenAddrs,
   isAutoReply,
   type ParsedEmail,
   parseMime,
@@ -16,7 +18,7 @@ import {
 } from "./mime.ts";
 import { extractOtp } from "./otp.ts";
 import { type AuthResult, parseAuthResults, type SpamEvaluation } from "./spam.ts";
-import { bumpThread, resolveThreadId } from "./threads.ts";
+import { bumpThreadQuery, resolveThreadId } from "./threads.ts";
 
 export const MAX_EMAIL_BYTES = 25 * 1024 * 1024;
 
@@ -59,6 +61,7 @@ export interface IngestResult {
   threadId: string;
   isNewThread: boolean;
   joinedByHeader: boolean;
+  autoReply: boolean;
 }
 
 // Shared core behind both the live `email` handler and the import endpoint:
@@ -68,158 +71,184 @@ export interface IngestResult {
 export async function ingestRaw(env: Env, db: DB, opts: IngestOptions): Promise<IngestResult> {
   const { mailboxId, raw, spam } = opts;
   const size = raw.byteLength;
-
-  const rawKey = `raw/${mailboxId}/${crypto.randomUUID()}.eml`;
-  await env.BLOBS.put(rawKey, raw, { httpMetadata: { contentType: "message/rfc822" } });
-
-  // For decrypted inbound mail, archive the plaintext .eml separately; the body
-  // endpoint reads it while the original ciphertext stays at rawKey.
-  let plainKey: string | null = null;
-  if (opts.pgp?.plainRaw) {
-    plainKey = `plain/${mailboxId}/${crypto.randomUUID()}.eml`;
-    await env.BLOBS.put(plainKey, opts.pgp.plainRaw, {
-      httpMetadata: { contentType: "message/rfc822" },
-    });
-  }
-
   const parsed = opts.parsed ?? (await parseMime(raw));
-
   const messageId = crypto.randomUUID();
-  const toAddrs = (parsed.to ?? []).map((a) => normalizeAddr(a));
-  const ccAddrs = (parsed.cc ?? []).map((a) => normalizeAddr(a));
-  const fromAddr = parsed.from?.address ?? "";
-  const fromName = parsed.from?.name ?? undefined;
 
-  const fromParticipant: { name?: string; address: string } = { address: fromAddr };
-  if (fromName) fromParticipant.name = fromName;
-  const participants = [fromParticipant, ...toAddrs, ...ccAddrs].filter((p) => p.address);
-
-  // Both headers are msg-id lists; In-Reply-To gets one column, so keep the
-  // first id. Splitting here is what lets threading match them at all, and what
-  // keeps the chain a later reply copies out of this row valid.
-  const references = parsed.references ? splitMessageIds(parsed.references) : null;
-  const inReplyTo = parsed.inReplyTo ? (splitMessageIds(parsed.inReplyTo)[0] ?? null) : null;
-  const autoReply = opts.direction === "in" && isAutoReply(parsed);
-  const { threadId, joinedByHeader } = await resolveThreadId(db, {
-    mailboxId,
-    subject: parsed.subject ?? "",
-    autoReply,
-    inReplyTo,
-    references,
-    participants,
-    fromAddr,
-    // Our own outbound mail is trusted; imported "out" copies likewise carry
-    // headers we don't need to corroborate against a spoofing sender.
-    trustHeaders: opts.direction === "out",
-  });
-
-  const existingThread = await db.query.thread.findFirst({
-    where: eq(thread.id, threadId),
-    columns: { msgCount: true },
-  });
-  const isNewThread = (existingThread?.msgCount ?? 0) === 0;
-
-  // A brand-new thread is auto-filed under Spam — never yank an existing
-  // legitimate conversation into the spam folder over a single message. The one
-  // exception is a header-based join of unauthenticated mail: those splices are
-  // attacker-influenced. Import passes spam=null, so nothing is ever filed.
-  const fileSpam =
-    !!opts.forceSpam ||
-    (!!spam?.folderSpam && (isNewThread || (joinedByHeader && !isAuthenticated(spam.auth))));
-
-  const bodyIndex = bodyForIndex(parsed.text, parsed.html);
-  const unsub = extractUnsubscribe(parsed);
-  const otp =
-    opts.direction === "in"
-      ? extractOtp(parsed, spam?.auth ?? parseAuthResults(parsed), bodyIndex)
-      : null;
-
-  await db.insert(message).values({
-    id: messageId,
-    mailboxId,
-    threadId,
-    direction: opts.direction,
-    messageIdHdr: parsed.messageId ?? null,
-    inReplyTo,
-    references,
-    fromName: fromName ?? null,
-    fromAddr,
-    deliveredTo: opts.deliveredTo,
-    toAddrs,
-    ccAddrs: ccAddrs.length ? ccAddrs : null,
-    bccAddrs: null,
-    subject: parsed.subject ?? "",
-    autoReply,
-    snippet: snippet(bodyIndex),
-    bodyText: bodyIndex,
-    toText: addrsToText([...toAddrs, ...ccAddrs]),
-    flags: opts.flags,
-    receivedAt: opts.receivedAt,
-    sentAt: opts.sentAt,
-    rawR2Key: rawKey,
-    sizeBytes: size,
-    spamVerdict: spam?.verdict ?? null,
-    spamScore: spam?.score ?? null,
-    spamReasons: spam?.reasons.length ? spam.reasons : null,
-    spamAuth: spam ? spam.auth : null,
-    listUnsubscribe: unsub.listUnsubscribe,
-    listUnsubscribePost: unsub.listUnsubscribePost,
-    otpCode: otp?.code ?? null,
-    otpDomain: otp?.domain ?? null,
-    otpOrigin: otp?.origin ?? null,
-    pgpEncrypted: opts.pgp?.encrypted ?? false,
-    pgpSigned: opts.pgp?.signed ?? false,
-    pgpVerify: opts.pgp?.verify ?? null,
-    pgpSignedBy: opts.pgp?.signedBy ?? null,
-    pgpKeyEvent: opts.pgp?.keyEvent ?? null,
-    plainR2Key: plainKey,
-  });
-
-  if (fileSpam) {
-    await db.update(thread).set({ spam: true }).where(eq(thread.id, threadId));
-  }
-
-  await Promise.all(
-    (parsed.attachments ?? []).map(async (att, idx) => {
-      const attKey = `att/${messageId}/${idx}-${sanitizeFilename(att.filename ?? `file-${idx}`)}`;
+  // Blobs go first and the rows in one batch after: a failure anywhere leaves
+  // neither a row without its blob nor (after the cleanup) a blob without a row.
+  const written: string[] = [];
+  const put = (key: string, bytes: ArrayBuffer | Uint8Array, contentType: string) => {
+    written.push(key);
+    return env.BLOBS.put(key, bytes, { httpMetadata: { contentType } });
+  };
+  let threadId: string | null = null;
+  let isNewThread = false;
+  try {
+    const rawKey = `raw/${mailboxId}/${crypto.randomUUID()}.eml`;
+    // For decrypted inbound mail, archive the plaintext separately; the body
+    // endpoint reads it while the original ciphertext stays at rawKey.
+    const plainKey = opts.pgp?.plainRaw ? `plain/${mailboxId}/${crypto.randomUUID()}.eml` : null;
+    const attRows = (parsed.attachments ?? []).map((att, idx) => {
       const bytes =
         typeof att.content === "string"
           ? utf8Encoder.encode(att.content)
           : new Uint8Array(att.content);
-      await env.BLOBS.put(attKey, bytes, {
-        httpMetadata: { contentType: att.mimeType ?? "application/octet-stream" },
-      });
-      await db.insert(attachment).values({
-        id: crypto.randomUUID(),
-        messageId,
-        filename: att.filename ?? `file-${idx}`,
-        contentType: att.mimeType ?? "application/octet-stream",
-        sizeBytes: bytes.byteLength,
-        r2Key: attKey,
-        inline: att.disposition === "inline",
-        contentId: att.contentId ?? null,
-      });
-    }),
-  );
+      return {
+        bytes,
+        row: {
+          id: crypto.randomUUID(),
+          messageId,
+          filename: att.filename ?? `file-${idx}`,
+          contentType: att.mimeType ?? "application/octet-stream",
+          sizeBytes: bytes.byteLength,
+          r2Key: `att/${messageId}/${idx}-${sanitizeFilename(att.filename ?? `file-${idx}`)}`,
+          inline: att.disposition === "inline",
+          contentId: att.contentId ?? null,
+        },
+      };
+    });
+    // Settle every put before any cleanup can run, so none lands after it.
+    const puts = await Promise.allSettled([
+      put(rawKey, raw, "message/rfc822"),
+      ...(plainKey && opts.pgp?.plainRaw
+        ? [put(plainKey, opts.pgp.plainRaw, "message/rfc822")]
+        : []),
+      ...attRows.map((a) => put(a.row.r2Key, a.bytes, a.row.contentType)),
+    ]);
+    const failed = puts.find((p) => p.status === "rejected");
+    if (failed) throw failed.reason;
 
-  // Unread badge only moves for inbound mail that arrives unseen.
-  const unreadDelta = opts.direction === "in" && !(opts.flags & Flag.SEEN) ? 1 : 0;
-  const at = opts.receivedAt ?? opts.sentAt ?? new Date();
-  await bumpThread(db, threadId, at, participants, unreadDelta, !!opts.live);
+    const toAddrs = flattenAddrs(parsed.to);
+    const ccAddrs = flattenAddrs(parsed.cc);
+    const replyToAddrs = opts.direction === "in" ? flattenAddrs(parsed.replyTo) : [];
+    const fromAddr = parsed.from?.address ?? "";
+    const fromName = parsed.from?.name ?? undefined;
 
-  return { messageId, threadId, isNewThread, joinedByHeader };
+    const fromParticipant: { name?: string; address: string } = { address: fromAddr };
+    if (fromName) fromParticipant.name = fromName;
+    const participants = [fromParticipant, ...toAddrs, ...ccAddrs].filter((p) => p.address);
+
+    // Both headers are msg-id lists; In-Reply-To gets one column, so keep the
+    // first id. Splitting here is what lets threading match them at all, and what
+    // keeps the chain a later reply copies out of this row valid.
+    const references = parsed.references
+      ? trimReferences(splitMessageIds(parsed.references))
+      : null;
+    const inReplyTo = parsed.inReplyTo ? (splitMessageIds(parsed.inReplyTo)[0] ?? null) : null;
+    const autoReply = opts.direction === "in" && isAutoReply(parsed);
+    const resolved = await resolveThreadId(db, {
+      mailboxId,
+      subject: parsed.subject ?? "",
+      autoReply,
+      inReplyTo,
+      references,
+      participants,
+      fromAddr,
+      // Our own outbound mail is trusted; imported "out" copies likewise carry
+      // headers we don't need to corroborate against a spoofing sender.
+      trustHeaders: opts.direction === "out",
+    });
+    const tid = resolved.threadId;
+    threadId = tid;
+
+    const existingThread = await db.query.thread.findFirst({
+      where: eq(thread.id, tid),
+      columns: { msgCount: true, participants: true, trashed: true },
+    });
+    isNewThread = (existingThread?.msgCount ?? 0) === 0;
+
+    // A brand-new thread is auto-filed under Spam — never yank an existing
+    // legitimate conversation into the spam folder over a single message. The one
+    // exception is a header- or subject-based join of unauthenticated mail: those
+    // splices are attacker-influenced. Import passes spam=null, so nothing is ever filed.
+    const fileSpam =
+      !!opts.forceSpam ||
+      (!!spam?.folderSpam &&
+        (isNewThread ||
+          ((resolved.joinedByHeader || resolved.joinedBySubject) && !isAuthenticated(spam.auth))));
+
+    const bodyIndex = bodyForIndex(parsed.text, parsed.html);
+    const unsub = extractUnsubscribe(parsed);
+    const otp =
+      opts.direction === "in"
+        ? extractOtp(parsed, spam?.auth ?? parseAuthResults(parsed), bodyIndex)
+        : null;
+
+    // Unread badge only moves for inbound mail that arrives unseen.
+    const unreadDelta = opts.direction === "in" && !(opts.flags & Flag.SEEN) ? 1 : 0;
+    const at = opts.receivedAt ?? opts.sentAt ?? new Date();
+
+    await db.batch([
+      db.insert(message).values({
+        id: messageId,
+        mailboxId,
+        threadId: tid,
+        direction: opts.direction,
+        messageIdHdr: normalizeMessageId(parsed.messageId),
+        inReplyTo,
+        references,
+        fromName: fromName ?? null,
+        fromAddr,
+        deliveredTo: opts.deliveredTo,
+        toAddrs,
+        ccAddrs: ccAddrs.length ? ccAddrs : null,
+        replyToAddrs: replyToAddrs.length ? replyToAddrs : null,
+        bccAddrs: null,
+        subject: parsed.subject ?? "",
+        autoReply,
+        snippet: snippet(bodyIndex),
+        bodyText: bodyIndex,
+        toText: addrsToText([...toAddrs, ...ccAddrs]),
+        flags: opts.flags,
+        trashedAt: opts.flags & Flag.TRASH ? new Date() : null,
+        receivedAt: opts.receivedAt,
+        sentAt: opts.sentAt,
+        rawR2Key: rawKey,
+        sizeBytes: size,
+        rfc822Size: servedRaw(new Uint8Array(raw), opts.pgp?.plainRaw).byteLength,
+        spamVerdict: spam?.verdict ?? null,
+        spamScore: spam?.score ?? null,
+        spamReasons: spam?.reasons.length ? spam.reasons : null,
+        spamAuth: spam ? spam.auth : null,
+        listUnsubscribe: unsub.listUnsubscribe,
+        listUnsubscribePost: unsub.listUnsubscribePost,
+        otpCode: otp?.code ?? null,
+        otpDomain: otp?.domain ?? null,
+        otpOrigin: otp?.origin ?? null,
+        pgpEncrypted: opts.pgp?.encrypted ?? false,
+        pgpSigned: opts.pgp?.signed ?? false,
+        pgpVerify: opts.pgp?.verify ?? null,
+        pgpSignedBy: opts.pgp?.signedBy ?? null,
+        pgpKeyEvent: opts.pgp?.keyEvent ?? null,
+        plainR2Key: plainKey,
+      }),
+      ...attRows.map((a) => db.insert(attachment).values(a.row)),
+      ...(fileSpam ? [db.update(thread).set({ spam: true }).where(eq(thread.id, tid))] : []),
+      bumpThreadQuery(db, tid, existingThread, at, participants, unreadDelta, !!opts.live),
+    ]);
+
+    return {
+      messageId,
+      threadId: tid,
+      isNewThread,
+      joinedByHeader: resolved.joinedByHeader,
+      autoReply,
+    };
+  } catch (err) {
+    await Promise.allSettled([
+      deleteBlobs(env, written),
+      threadId && isNewThread
+        ? db.delete(thread).where(and(eq(thread.id, threadId), eq(thread.msgCount, 0)))
+        : null,
+    ]);
+    throw err;
+  }
 }
 
-// The sender is authenticated when DMARC passes, or both SPF and DKIM pass.
-// Unauthenticated mail is treated as potentially forged for spam-filing.
+// Only an aligned DMARC pass vouches for the From (invariant 11): SPF and DKIM
+// can both pass for an attacker's own domain while the forged From fails.
 export function isAuthenticated(auth: AuthResult): boolean {
-  return auth.dmarc === "pass" || (auth.spf === "pass" && auth.dkim === "pass");
-}
-
-function normalizeAddr(a: { name?: string; address?: string }): { name?: string; address: string } {
-  const out: { name?: string; address: string } = { address: a.address ?? "" };
-  if (a.name) out.name = a.name;
-  return out;
+  return auth.dmarc === "pass";
 }
 
 function sanitizeFilename(name: string): string {

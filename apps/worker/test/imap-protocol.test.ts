@@ -6,6 +6,7 @@ import {
   expandSequenceSet,
   formatDateTime,
   LineReader,
+  LiteralTooLarge,
   matchesPattern,
   ProtocolError,
   parseDate,
@@ -83,7 +84,8 @@ describe("readCommand", () => {
       async () => {},
       () => true,
     );
-    expect(dec.decode(cmd!)).toBe("A1 NOOP");
+    expect(dec.decode(cmd!.text)).toBe("A1 NOOP");
+    expect(cmd!.literals).toEqual([]);
   });
 
   it("sends a continuation for synchronizing literals and splices the bytes", async () => {
@@ -97,9 +99,10 @@ describe("readCommand", () => {
       () => true,
     );
     expect(conts).toHaveLength(1);
-    expect(dec.decode(cmd!)).toBe("A1 APPEND INBOX {5}\r\nhello (\\Seen)");
-    const toks = tokenize(cmd!);
-    expect(toks[3]?.t).toBe("lit");
+    expect(dec.decode(cmd!.text)).toBe("A1 APPEND INBOX {5} (\\Seen)");
+    expect(cmd!.literals.map((l) => dec.decode(l))).toEqual(["hello"]);
+    const toks = tokenize(cmd!.text, cmd!.literals);
+    expect(toks[3]?.t === "lit" && dec.decode(toks[3].v)).toBe("hello");
     expect(toks[4]?.t).toBe("list");
   });
 
@@ -114,7 +117,8 @@ describe("readCommand", () => {
       () => true,
     );
     expect(conts).toBe(0);
-    expect(dec.decode(cmd!)).toBe("A1 APPEND INBOX {5+}\r\nhello");
+    expect(dec.decode(cmd!.text)).toBe("A1 APPEND INBOX {5+}");
+    expect(cmd!.literals.map((l) => dec.decode(l))).toEqual(["hello"]);
   });
 
   it("returns null at end of stream", async () => {
@@ -126,6 +130,50 @@ describe("readCommand", () => {
         () => true,
       ),
     ).toBeNull();
+  });
+});
+
+describe("LineReader", () => {
+  it("drops an over-long line through its LF, reporting its tag, and reads on", async () => {
+    const r = streamOf(`A7 STORE ${"1,".repeat(40_000)}`, "1 +FLAGS (\\Seen)\r\nA8 NOOP\r\n");
+    const err = await r.readLine().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtocolError);
+    expect((err as ProtocolError).tag).toBe("A7");
+    expect((err as ProtocolError).fatal).toBe(false);
+    expect(dec.decode((await r.readLine())!)).toBe("A8 NOOP");
+  });
+
+  it("treats an over-long line announcing LITERAL+ data as fatal", async () => {
+    const r = streamOf(`A1 X ${"y".repeat(70_000)}`, " {3+}\r\nabc\r\n");
+    const err = await r.readLine().catch((e: unknown) => e);
+    expect((err as ProtocolError).fatal).toBe(true);
+  });
+
+  it("assembles a literal split over many chunks", async () => {
+    const body = "z".repeat(10_000);
+    const parts = ["A1 APPEND INBOX {10000+}\r\n"];
+    for (let i = 0; i < body.length; i += 7) parts.push(body.slice(i, i + 7));
+    parts.push("\r\n");
+    const cmd = await readCommand(
+      streamOf(...parts),
+      async () => {},
+      () => true,
+    );
+    expect(cmd!.literals[0]!.byteLength).toBe(10_000);
+    expect(cmd!.literals[0]!.buffer.byteLength).toBe(10_000);
+    expect(dec.decode(cmd!.literals[0])).toBe(body);
+  });
+
+  it("tags a refused literal and drains LITERAL+ data", async () => {
+    const r = streamOf("A4 APPEND INBOX {5+}\r\nhello\r\nA5 NOOP\r\n");
+    const err = await readCommand(
+      r,
+      async () => {},
+      () => false,
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LiteralTooLarge);
+    expect((err as LiteralTooLarge).tag).toBe("A4");
+    expect(dec.decode((await r.readLine())!)).toBe("A5 NOOP");
   });
 });
 
@@ -143,6 +191,7 @@ describe("expandSequenceSet", () => {
   });
   it("works on sparse UID sets", () => {
     expect(expandSequenceSet("10:*", [3, 10, 12, 40])).toEqual([10, 12, 40]);
+    expect(expandSequenceSet("40,4:11,1", [3, 10, 12, 40])).toEqual([10, 40]);
   });
 });
 

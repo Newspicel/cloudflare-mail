@@ -1,7 +1,6 @@
 import { attachment, domain, mailbox, message } from "@cfmail/db/schema";
 import { serviceSend } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
-import { and, asc, desc, eq, gt, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -11,6 +10,7 @@ import type { AppBindings } from "../env.ts";
 import { parseMime } from "../mail/mime.ts";
 import { sendFromMailbox } from "../mail/send.ts";
 import { mailboxNotDeletePending } from "../permissions.ts";
+import { validate } from "./util.ts";
 
 const PAGE_SIZE = 50;
 
@@ -67,7 +67,7 @@ export function svcRoutes() {
       });
     })
 
-    .post("/send", zValidator("json", serviceSend), async (c) => {
+    .post("/send", validate("json", serviceSend), async (c) => {
       const db = dbFromCtx(c);
       const mb = c.get("serviceMailbox")!;
       const body = c.req.valid("json");
@@ -76,82 +76,70 @@ export function svcRoutes() {
     })
 
     // Poll messages, newest first. Without `after`, returns the newest page.
-    // With `after=<id>`, returns the next page of messages strictly newer than
-    // that id (oldest-first) so a client can drain without gaps; advance the
-    // cursor to `nextCursor` each round.
-    .get(
-      "/messages",
-      zValidator("query", z.object({ after: z.string().optional() })),
-      async (c) => {
-        const db = dbFromCtx(c);
-        const mb = c.get("serviceMailbox")!;
-        const { after } = c.req.valid("query");
+    // With `after=<id>`, returns the next page of messages stored after that one
+    // (oldest-first) so a client can drain without gaps; advance the cursor to
+    // `nextCursor` each round. Keyed on rowid — insertion order — because
+    // createdAt has second resolution and ids are random.
+    .get("/messages", validate("query", z.object({ after: z.string().optional() })), async (c) => {
+      const db = dbFromCtx(c);
+      const mb = c.get("serviceMailbox")!;
+      const { after } = c.req.valid("query");
 
-        let cursor: { createdAt: Date; id: string } | null = null;
-        if (after) {
-          const cur = await db.query.message.findFirst({
-            where: and(eq(message.id, after), eq(message.mailboxId, mb.id)),
-            columns: { createdAt: true, id: true },
-          });
-          if (!cur) throw new HTTPException(400, { message: "unknown cursor" });
-          cursor = cur;
-        }
-
-        const where = cursor
-          ? and(
-              eq(message.mailboxId, mb.id),
-              or(
-                gt(message.createdAt, cursor.createdAt),
-                and(eq(message.createdAt, cursor.createdAt), gt(message.id, cursor.id)),
-              ),
-            )
-          : eq(message.mailboxId, mb.id);
-
-        const rows = await db
-          .select({
-            id: message.id,
-            direction: message.direction,
-            fromName: message.fromName,
-            fromAddr: message.fromAddr,
-            toAddrs: message.toAddrs,
-            ccAddrs: message.ccAddrs,
-            subject: message.subject,
-            snippet: message.snippet,
-            receivedAt: message.receivedAt,
-            sentAt: message.sentAt,
-            createdAt: message.createdAt,
-          })
+      const rowid = sql<number>`${message}.rowid`;
+      let cursor: number | null = null;
+      if (after) {
+        const cur = await db
+          .select({ rowid })
           .from(message)
-          .where(where)
-          .orderBy(
-            cursor ? asc(message.createdAt) : desc(message.createdAt),
-            cursor ? asc(message.id) : desc(message.id),
-          )
-          .limit(PAGE_SIZE);
+          .where(and(eq(message.id, after), eq(message.mailboxId, mb.id)))
+          .get();
+        if (!cur) throw new HTTPException(400, { message: "unknown cursor" });
+        cursor = cur.rowid;
+      }
 
-        // Newest id in this batch — the cursor to poll with next time.
-        const newest = rows.reduce<(typeof rows)[number] | null>(
-          (acc, row) => (!acc || row.createdAt > acc.createdAt ? row : acc),
-          null,
-        );
+      const where =
+        cursor === null
+          ? eq(message.mailboxId, mb.id)
+          : and(eq(message.mailboxId, mb.id), gt(rowid, cursor));
 
-        return c.json({
-          messages: rows.map((m) => ({
-            id: m.id,
-            direction: m.direction,
-            from: { name: m.fromName ?? undefined, address: m.fromAddr },
-            to: m.toAddrs,
-            cc: m.ccAddrs ?? [],
-            subject: m.subject,
-            snippet: m.snippet,
-            receivedAt: m.receivedAt,
-            sentAt: m.sentAt,
-            createdAt: m.createdAt,
-          })),
-          nextCursor: newest?.id ?? after ?? null,
-        });
-      },
-    )
+      const rows = await db
+        .select({
+          id: message.id,
+          direction: message.direction,
+          fromName: message.fromName,
+          fromAddr: message.fromAddr,
+          toAddrs: message.toAddrs,
+          ccAddrs: message.ccAddrs,
+          subject: message.subject,
+          snippet: message.snippet,
+          receivedAt: message.receivedAt,
+          sentAt: message.sentAt,
+          createdAt: message.createdAt,
+        })
+        .from(message)
+        .where(where)
+        .orderBy(cursor === null ? desc(rowid) : asc(rowid))
+        .limit(PAGE_SIZE);
+
+      // Newest row in this batch — the cursor to poll with next time.
+      const newest = cursor === null ? rows[0] : rows.at(-1);
+
+      return c.json({
+        messages: rows.map((m) => ({
+          id: m.id,
+          direction: m.direction,
+          from: { name: m.fromName ?? undefined, address: m.fromAddr },
+          to: m.toAddrs,
+          cc: m.ccAddrs ?? [],
+          subject: m.subject,
+          snippet: m.snippet,
+          receivedAt: m.receivedAt,
+          sentAt: m.sentAt,
+          createdAt: m.createdAt,
+        })),
+        nextCursor: newest?.id ?? after ?? null,
+      });
+    })
 
     .get("/messages/:id", async (c) => {
       const db = dbFromCtx(c);
@@ -173,7 +161,7 @@ export function svcRoutes() {
           rawR2Key: true,
         },
       });
-      if (!msg) throw new HTTPException(404, { message: "not found" });
+      if (!msg) throw new HTTPException(404, { message: "Not found." });
 
       let text: string | undefined;
       let html: string | undefined;

@@ -6,22 +6,29 @@ import {
   folder,
   label,
   mailbox,
-  mailboxMember,
+  message,
   messageLabel,
   redirect,
   reminder,
   threadFolder,
 } from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
-import { and, eq, inArray } from "drizzle-orm";
+import { normalizeMessageId } from "@cfmail/shared/schemas";
+import { and, eq, gte, inArray } from "drizzle-orm";
 import { getOrCreatePgpMasterKey } from "../config.ts";
 import type { Env } from "../env.ts";
-import { broadcastToUsers } from "../hub.ts";
-import { mailboxNotDeletePending } from "../permissions.ts";
+import { broadcastToMailbox, broadcastToUsers } from "../hub.ts";
+import { mailboxAudience, mailboxNotDeletePending } from "../permissions.ts";
 import { generateMessageInsights } from "./ai.ts";
 import { isSenderBlocked } from "./blocklist.ts";
 import { type IngestOptions, ingestRaw, isAuthenticated, MAX_EMAIL_BYTES } from "./ingest.ts";
-import { bodyForIndex, parseMime, streamToArrayBuffer } from "./mime.ts";
+import {
+  bodyForIndex,
+  flattenAddrs,
+  type ParsedEmail,
+  parseMime,
+  streamToArrayBuffer,
+} from "./mime.ts";
 import {
   decryptVerify,
   detectPgp,
@@ -33,7 +40,7 @@ import {
 import { notifyMailbox } from "./push.ts";
 import { runRuleSends } from "./rule-sends.ts";
 import { evaluateRules, type RuleOutcome } from "./rules.ts";
-import { evaluateSpam, type SpamEvaluation } from "./spam.ts";
+import { evaluateSpam, parseAuthResults, type SpamEvaluation } from "./spam.ts";
 import { fetchWkdKey } from "./wkd.ts";
 
 const latin1Decoder = new TextDecoder("latin1");
@@ -106,7 +113,7 @@ export async function handleInbound(
       reds.find((r) => r.localPart === baseLocal) ?? reds.find((r) => r.localPart === "*");
     if (red) {
       mb = await db.query.mailbox.findFirst({
-        where: eq(mailbox.id, red.targetMailboxId),
+        where: and(eq(mailbox.id, red.targetMailboxId), mailboxNotDeletePending),
         columns: {
           id: true,
           type: true,
@@ -169,58 +176,72 @@ export async function handleInbound(
   let pgp: IngestOptions["pgp"];
   if (mb.pgpMode !== "off") {
     const rawText = latin1Decoder.decode(raw);
-    const shape = detectPgp(rawText);
+    const shape = detectPgp(rawText, parsed.text);
     let wkdCaptured = false;
     if ((shape.encrypted || shape.signed) && mb.pgpPrivateKeyWrapped && mb.pgpPassphraseWrapped) {
-      const fromAddr = parsed.from?.address?.toLowerCase();
-      const contact = fromAddr
-        ? await db.query.contactKey.findFirst({
-            where: and(eq(contactKey.mailboxId, mb.id), eq(contactKey.email, fromAddr)),
-            columns: { publicKey: true },
-          })
-        : null;
-      // When a message is signed but we have no key to check it, try the sender's
-      // WKD so verification succeeds on first contact instead of going "unknown".
-      let senderKey = contact?.publicKey ?? null;
-      if (!senderKey && fromAddr && shape.signed && mb.pgpAutoFetch) {
-        const wkd = await fetchWkdKey(fromAddr).catch(() => null);
-        if (wkd) {
-          senderKey = wkd.publicArmored;
-          wkdCaptured = await storeDiscoveredKey(db, mb.id, fromAddr, wkd);
+      try {
+        const fromAddr = parsed.from?.address?.toLowerCase();
+        const contact = fromAddr
+          ? await db.query.contactKey.findFirst({
+              where: and(eq(contactKey.mailboxId, mb.id), eq(contactKey.email, fromAddr)),
+              columns: { publicKey: true },
+            })
+          : null;
+        // When a message is signed but we have no key to check it, try the sender's
+        // WKD so verification succeeds on first contact instead of going "unknown".
+        let senderKey = contact?.publicKey ?? null;
+        if (!senderKey && fromAddr && shape.signed && mb.pgpAutoFetch) {
+          const wkd = await fetchWkdKey(fromAddr).catch(() => null);
+          if (wkd) {
+            senderKey = wkd.publicArmored;
+            wkdCaptured = await storeDiscoveredKey(db, mb.id, fromAddr, wkd).catch(() => false);
+          }
         }
-      }
-      const masterKey = await getOrCreatePgpMasterKey(db);
-      const privArmored = await unwrapSecret(masterKey, mb.pgpPrivateKeyWrapped);
-      const passphrase = await unwrapSecret(masterKey, mb.pgpPassphraseWrapped);
-      const res = await decryptVerify({
-        rawText,
-        privArmored,
-        passphrase,
-        senderPublicKey: senderKey,
-      });
-      pgp = {
-        encrypted: res.encrypted,
-        signed: res.signed,
-        verify: res.verify,
-        signedBy: res.signedBy,
-      };
-      if (res.decryptedRaw) {
-        // Keep the outer envelope/threading headers but swap in the decrypted
-        // body. PGP/MIME decrypts to a full MIME entity (re-parse for body +
-        // attachments); inline PGP decrypts to bare plaintext (use it verbatim —
-        // no second MIME parse).
-        if (res.decryptedMime) {
-          const inner = await parseMime(res.decryptedRaw);
-          effectiveParsed = {
-            ...parsed,
-            text: inner.text,
-            html: inner.html,
-            attachments: inner.attachments,
-          };
-        } else {
-          effectiveParsed = { ...parsed, text: res.decryptedRaw, html: undefined, attachments: [] };
+        const masterKey = await getOrCreatePgpMasterKey(db);
+        const privArmored = await unwrapSecret(masterKey, mb.pgpPrivateKeyWrapped);
+        const passphrase = await unwrapSecret(masterKey, mb.pgpPassphraseWrapped);
+        const res = await decryptVerify({
+          rawText,
+          text: parsed.text,
+          privArmored,
+          passphrase,
+          senderPublicKey: senderKey,
+        });
+        pgp = {
+          encrypted: res.encrypted,
+          signed: res.signed,
+          verify: res.verify,
+          signedBy: res.signedBy,
+        };
+        if (res.decryptedRaw) {
+          // Keep the outer envelope/threading headers but swap in the decrypted
+          // body. PGP/MIME decrypts to a full MIME entity (re-parse for body +
+          // attachments); inline PGP decrypts to the text body with its armored block
+          // replaced (use it verbatim, keep the attachments, drop the HTML
+          // alternative that only carries the ciphertext).
+          if (res.decryptedMime) {
+            const inner = await parseMime(res.decryptedRaw);
+            effectiveParsed = {
+              ...parsed,
+              text: inner.text,
+              html: inner.html,
+              attachments: inner.attachments,
+            };
+          } else {
+            effectiveParsed = { ...parsed, text: res.decryptedRaw, html: undefined };
+          }
+          pgp.plainRaw = utf8Encoder.encode(res.decryptedRaw);
         }
-        pgp.plainRaw = utf8Encoder.encode(res.decryptedRaw);
+      } catch {
+        // A key that won't unwrap or a payload that won't parse still delivers,
+        // as the undecrypted original (invariant 7).
+        effectiveParsed = parsed;
+        pgp = {
+          encrypted: shape.encrypted,
+          signed: shape.signed,
+          verify: "unknown",
+          signedBy: null,
+        };
       }
     }
     // TOFU: capture an attached/inline sender public key for future encryption,
@@ -238,6 +259,33 @@ export async function handleInbound(
     if (pgp) pgp.keyEvent = keyEvent;
   }
 
+  const ruleInput = {
+    fromAddr: effectiveParsed.from?.address ?? msg.from,
+    fromName: effectiveParsed.from?.name,
+    toAddrs: flattenAddrs(effectiveParsed.to),
+    ccAddrs: flattenAddrs(effectiveParsed.cc),
+    subject: effectiveParsed.subject ?? "",
+    bodyText: bodyForIndex(effectiveParsed.text, effectiveParsed.html),
+    deliveredTo: msg.to,
+  };
+
+  const dup = await findDuplicate(db, mb.id, effectiveParsed);
+  if (dup) {
+    // Rules keyed on this copy's envelope recipient (an alias) still file and
+    // label the stored message; rejects and sends stay with the stored copy.
+    if (dup.deliveredTo?.toLowerCase() !== msg.to.toLowerCase()) {
+      await evaluateRules(db, mb.id, ruleInput)
+        .then(async (o) => {
+          await applyRuleActions(db, o, mb.id, dup.id, dup.threadId);
+          if (o.labelIds.length > 0 || o.folder) {
+            await broadcastToMailbox(env, db, mb.id, { type: "mailbox_changed", mailboxId: mb.id });
+          }
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+
   let spam: SpamEvaluation | null = null;
   if (mb.spamFilter !== "off") {
     spam = await evaluateSpam(env, db, {
@@ -246,6 +294,9 @@ export async function handleInbound(
       aiTokenCap: mb.spamAiTokenCap ?? null,
       parsed: effectiveParsed,
       fromEnvelope: msg.from,
+    }).catch((err) => {
+      console.error("spam evaluation failed", err);
+      return null;
     });
   }
 
@@ -260,21 +311,13 @@ export async function handleInbound(
   // User rules: match the parsed message against this mailbox's filters. A
   // hardBlock SMTP-rejects before anything is stored; other actions feed into
   // the insert (flags/spam) and are applied to the message/thread after it.
-  const outcome = await evaluateRules(db, mb.id, {
-    fromAddr: effectiveParsed.from?.address ?? msg.from,
-    fromName: effectiveParsed.from?.name,
-    toAddrs: addrList(effectiveParsed.to),
-    ccAddrs: addrList(effectiveParsed.cc),
-    subject: effectiveParsed.subject ?? "",
-    bodyText: bodyForIndex(effectiveParsed.text, effectiveParsed.html),
-    deliveredTo: msg.to,
-  });
+  const outcome = await evaluateRules(db, mb.id, ruleInput);
   if (outcome.reject) {
     msg.setReject(outcome.reject);
     return;
   }
 
-  const { messageId, threadId } = await ingestRaw(env, db, {
+  const { messageId, threadId, autoReply } = await ingestRaw(env, db, {
     mailboxId: mb.id,
     raw,
     parsed: effectiveParsed,
@@ -289,24 +332,32 @@ export async function handleInbound(
     live: true,
   });
 
-  await applyRuleActions(db, outcome, mb.id, messageId, threadId);
+  // The message is stored: a failed label/folder action must not bounce it into
+  // a redelivered copy (invariant 8).
+  await applyRuleActions(db, outcome, mb.id, messageId, threadId).catch(() => {});
 
   // A reply landed in this thread — satisfy any pending follow-up reminders
-  // ("remind me if no reply") so they never fire. Best-effort, off the delivery
-  // path (invariant 8).
-  await defer(
-    ctx,
-    db
-      .update(reminder)
-      .set({ status: "cancelled", updatedAt: new Date() })
-      .where(
-        and(
-          eq(reminder.threadId, threadId),
-          eq(reminder.kind, "follow_up"),
-          eq(reminder.status, "pending"),
+  // ("remind me if no reply") so they never fire. An out-of-office, a bounce or
+  // spam is not a reply. Best-effort, off the delivery path (invariant 8).
+  const junk = spam?.verdict === "spam" || outcome.markSpam;
+  if (!autoReply && !junk && msg.from.trim()) {
+    await defer(
+      ctx,
+      db
+        .update(reminder)
+        .set({ status: "cancelled", updatedAt: new Date() })
+        .where(
+          and(
+            eq(reminder.threadId, threadId),
+            eq(reminder.kind, "follow_up"),
+            eq(reminder.status, "pending"),
+          ),
         ),
-      ),
-  );
+    );
+  }
+
+  // A failed spam evaluation still leaves the Authentication-Results header.
+  const auth = spam?.auth ?? parseAuthResults(parsed);
 
   // Best-effort outbound rule actions (forward / auto-reply). Never block
   // delivery — the message is already stored (invariant 8).
@@ -319,22 +370,24 @@ export async function handleInbound(
       outcome,
       parsed: effectiveParsed,
       envelopeFrom: msg.from,
+      junk,
+      auth,
     }),
   );
 
-  const memberIds = await db
-    .select({ userId: mailboxMember.userId })
-    .from(mailboxMember)
-    .where(eq(mailboxMember.mailboxId, mb.id));
-  const userIds = new Set<string>([mb.ownerUserId, ...memberIds.map((m) => m.userId)]);
+  const userIds = await mailboxAudience(db, mb.id).catch(() => [mb.ownerUserId]);
+  // Don't notify about mail filed straight into Spam, nor mail a rule already
+  // auto-read or auto-filed to spam on the user's behalf — neither push nor toast.
+  const wantNotify = spam?.verdict !== "spam" && !outcome.markSpam && !outcome.markRead;
 
   await defer(
     ctx,
-    broadcastToUsers(env, [...userIds], {
+    broadcastToUsers(env, userIds, {
       type: "new_message",
       mailboxId: mb.id,
       messageId,
       threadId,
+      notify: wantNotify,
     }),
   );
 
@@ -344,9 +397,6 @@ export async function handleInbound(
   // and never throws (invariant 8) — `defer` swallows errors and awaits inline
   // in tests (no ctx).
   const wantInsights = mb.aiFeatures && !outcome.markSpam && spam?.verdict !== "spam";
-  // Don't push-notify mail filed straight into Spam, nor mail a rule already
-  // auto-read or auto-filed to spam on the user's behalf.
-  const wantNotify = spam?.verdict !== "spam" && !outcome.markSpam && !outcome.markRead;
 
   if (wantInsights || wantNotify) {
     await defer(
@@ -359,7 +409,7 @@ export async function handleInbound(
             messageId,
             threadId,
             cap: mb.aiTokenCap ?? null,
-            userIds: [...userIds],
+            userIds,
             from: effectiveParsed.from?.address ?? msg.from,
             subject: effectiveParsed.subject ?? "",
             text: effectiveParsed.text,
@@ -372,10 +422,10 @@ export async function handleInbound(
           const fromAddr = parsed.from?.address ?? msg.from;
           const fromName = parsed.from?.name;
           const sender = fromName ? `${fromName} <${fromAddr}>` : fromAddr;
-          const unverified = spam ? !isAuthenticated(spam.auth) : false;
+          const unverified = mb.spamFilter !== "off" && !isAuthenticated(auth);
           await notifyMailbox(db, {
             mailboxId: mb.id,
-            userIds: [...userIds],
+            userIds,
             title: unverified ? `⚠ Unverified sender: ${sender}` : sender,
             body: parsed.subject?.trim() ? parsed.subject : "(no subject)",
             url: `/app/m/${mb.id}/t/${threadId}`,
@@ -406,12 +456,32 @@ function defer(ctx: ExecutionContext | undefined, work: PromiseLike<unknown>): P
   return safe;
 }
 
-function addrList(
-  addrs: { name?: string; address?: string }[] | undefined,
-): { name?: string; address: string }[] {
-  return (addrs ?? [])
-    .filter((a) => a.address)
-    .map((a) => (a.name ? { name: a.name, address: a.address! } : { address: a.address! }));
+// Email Routing runs once per envelope recipient, so a message sent to two
+// addresses of one mailbox (an alias, a redirect) arrives twice, as does one an
+// MTA retries. A recent inbound copy with the same Message-ID, sender, subject
+// and body is that message: accept it and store nothing. Matching the content
+// too keeps a forged Message-ID from shadowing a different message.
+const DUPLICATE_WINDOW_MS = 60 * 60 * 1000;
+
+async function findDuplicate(db: DB, mailboxId: string, parsed: ParsedEmail) {
+  const ids = [parsed.messageId?.trim(), normalizeMessageId(parsed.messageId)].filter(
+    (id): id is string => !!id,
+  );
+  if (!ids.length) return undefined;
+  return db.query.message
+    .findFirst({
+      where: and(
+        eq(message.mailboxId, mailboxId),
+        inArray(message.messageIdHdr, [...new Set(ids)]),
+        eq(message.direction, "in"),
+        eq(message.fromAddr, parsed.from?.address ?? ""),
+        eq(message.subject, parsed.subject ?? ""),
+        eq(message.bodyText, bodyForIndex(parsed.text, parsed.html)),
+        gte(message.createdAt, new Date(Date.now() - DUPLICATE_WINDOW_MS)),
+      ),
+      columns: { id: true, threadId: true, deliveredTo: true },
+    })
+    .catch(() => undefined);
 }
 
 // Apply a rule outcome's label + folder actions after the message is stored.

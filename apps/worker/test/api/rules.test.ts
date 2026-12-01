@@ -1,4 +1,4 @@
-import { label, rule } from "@cfmail/db/schema";
+import { folder, label, rule } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -7,8 +7,10 @@ import { applyMigrationsOnce, db, mountApp, request, resetDb } from "../support/
 import {
   grantMember,
   MAILBOX_ID,
+  MEMBER_ID,
   member,
   OTHER_MAILBOX_ID,
+  OWNER_ID,
   outsider,
   owner,
   seedBase,
@@ -40,6 +42,12 @@ async function makeRule(over: Record<string, unknown> = {}): Promise<string> {
 async function makeLabel(mailboxId: string, name: string): Promise<string> {
   const id = `label-${name}-${mailboxId}`;
   await db().insert(label).values({ id, mailboxId, name });
+  return id;
+}
+
+async function makeFolder(userId: string, name: string): Promise<string> {
+  const id = `folder-${name}-${userId}`;
+  await db().insert(folder).values({ id, userId, name });
   return id;
 }
 
@@ -240,5 +248,67 @@ describe("rules", () => {
       mailboxId: OTHER_MAILBOX_ID,
     });
     expect(res.status).toBe(403);
+  });
+
+  // ── action targets ────────────────────────────────────────────────────────
+  it("400s a moveFolder into someone else's folder or a label of another mailbox", async () => {
+    const theirs = await makeFolder(MEMBER_ID, "Theirs");
+    const folderRes = await request(
+      asOwner(),
+      "POST",
+      "/",
+      ruleBody({ actions: [{ type: "moveFolder", folderId: theirs }] }),
+    );
+    expect(folderRes.status).toBe(400);
+
+    const foreign = await makeLabel(OTHER_MAILBOX_ID, "Elsewhere");
+    const labelRes = await request(
+      asOwner(),
+      "POST",
+      "/",
+      ruleBody({ actions: [{ type: "applyLabel", labelId: foreign }] }),
+    );
+    expect(labelRes.status).toBe(400);
+  });
+
+  it("keeps the creator on an edit that leaves the folder, hands it over on a new one", async () => {
+    await grantMember(db(), Perm.READ | Perm.MANAGE);
+    const ownerFolder = await makeFolder(OWNER_ID, "Owner's");
+    const memberFolder = await makeFolder(MEMBER_ID, "Member's");
+    const id = await makeRule({ actions: [{ type: "moveFolder", folderId: ownerFolder }] });
+    const creator = async () =>
+      (await db().query.rule.findFirst({ where: eq(rule.id, id) }))?.createdBy;
+
+    const rename = await request(asMember(), "PATCH", `/${id}`, {
+      name: "Renamed",
+      actions: [{ type: "moveFolder", folderId: ownerFolder }, { type: "markRead" }],
+    });
+    expect(rename.status).toBe(200);
+    expect(await creator()).toBe(OWNER_ID);
+
+    const foreign = await request(asOwner(), "PATCH", `/${id}`, {
+      actions: [{ type: "moveFolder", folderId: memberFolder }],
+    });
+    expect(foreign.status).toBe(400);
+
+    const mine = await request(asMember(), "PATCH", `/${id}`, {
+      actions: [{ type: "moveFolder", folderId: memberFolder }],
+    });
+    expect(mine.status).toBe(200);
+    expect(await creator()).toBe(MEMBER_ID);
+  });
+
+  it("drops a moveFolder the cloner doesn't own and reports it", async () => {
+    await grantMember(db(), Perm.READ | Perm.MANAGE);
+    const ownerFolder = await makeFolder(OWNER_ID, "Owner's");
+    const id = await makeRule({
+      actions: [{ type: "moveFolder", folderId: ownerFolder }, { type: "markRead" }],
+    });
+    const res = await request(asMember(), "POST", `/${id}/clone`, {});
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { id: string; strippedFolder?: boolean };
+    expect(body.strippedFolder).toBe(true);
+    const cloned = await db().query.rule.findFirst({ where: eq(rule.id, body.id) });
+    expect(cloned?.actions).toEqual([{ type: "markRead" }]);
   });
 });

@@ -58,7 +58,8 @@ describe("parseICalendar", () => {
       ]),
     );
     expect(event?.allDay).toBe(true);
-    expect(event?.start).toBe("2026-12-25");
+    expect(event?.floating).toBe(false);
+    expect(event?.start).toBe("2026-12-25T00:00:00Z");
   });
 
   it("unfolds continuation lines and decodes escaped text", () => {
@@ -131,6 +132,108 @@ describe("parseICalendar", () => {
       ]),
     );
     expect(event?.meetingUrl).toBeNull();
+  });
+
+  it("resolves a Windows TZID through the invite's VTIMEZONE", () => {
+    const zone = [
+      "BEGIN:VTIMEZONE",
+      "TZID:W. Europe Standard Time",
+      "BEGIN:STANDARD",
+      "DTSTART:16010101T030000",
+      "TZOFFSETFROM:+0200",
+      "TZOFFSETTO:+0100",
+      "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10",
+      "END:STANDARD",
+      "BEGIN:DAYLIGHT",
+      "DTSTART:16010101T020000",
+      "TZOFFSETFROM:+0100",
+      "TZOFFSETTO:+0200",
+      "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3",
+      "END:DAYLIGHT",
+      "END:VTIMEZONE",
+    ];
+    const at = (start: string, end: string) =>
+      parseICalendar(
+        ics([
+          "BEGIN:VCALENDAR",
+          ...zone,
+          "BEGIN:VEVENT",
+          "SUMMARY:Sync",
+          `DTSTART;TZID="W. Europe Standard Time":${start}`,
+          `DTEND;TZID="W. Europe Standard Time":${end}`,
+          "END:VEVENT",
+          "END:VCALENDAR",
+        ]),
+      );
+    const winter = at("20261201T100000", "20261201T110000");
+    expect(winter?.start).toBe("2026-12-01T09:00:00Z");
+    expect(winter?.end).toBe("2026-12-01T10:00:00Z");
+    expect(winter?.floating).toBe(false);
+    // 2026-03-29 is the last Sunday of March: summer time from 02:00.
+    expect(at("20260329T010000", "20260329T040000")?.start).toBe("2026-03-29T00:00:00Z");
+    expect(at("20260329T010000", "20260329T040000")?.end).toBe("2026-03-29T02:00:00Z");
+    expect(at("20260710T100000", "20260710T110000")?.start).toBe("2026-07-10T08:00:00Z");
+  });
+
+  it("resolves an IANA TZID without a VTIMEZONE", () => {
+    const event = parseICalendar(
+      ics([
+        "BEGIN:VEVENT",
+        "SUMMARY:Call",
+        "DTSTART;TZID=America/New_York:20260701T090000",
+        "END:VEVENT",
+      ]),
+    );
+    expect(event?.start).toBe("2026-07-01T13:00:00Z");
+    expect(event?.floating).toBe(false);
+  });
+
+  it("sends floating and unresolvable times as UTC wall time, flagged", () => {
+    for (const dt of [
+      "DTSTART:20260701T090000",
+      "DTSTART;TZID=Nowhere Standard Time:20260701T090000",
+    ]) {
+      const event = parseICalendar(ics(["BEGIN:VEVENT", "SUMMARY:Call", dt, "END:VEVENT"]));
+      expect(event?.start).toBe("2026-07-01T09:00:00Z");
+      expect(event?.floating).toBe(true);
+    }
+  });
+
+  it("ignores properties of a nested VALARM", () => {
+    const event = parseICalendar(
+      ics([
+        "BEGIN:VEVENT",
+        "SUMMARY:Weekly",
+        "DESCRIPTION:Join: https://teams.microsoft.com/l/meetup-join/abc",
+        "LOCATION:Microsoft Teams Meeting",
+        "DTSTART:20260101T090000Z",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "DESCRIPTION:REMINDER",
+        "SUMMARY:Alarm",
+        "ATTENDEE:mailto:alarm@example.com",
+        "TRIGGER:-PT15M",
+        "END:VALARM",
+        "END:VEVENT",
+      ]),
+    );
+    expect(event?.summary).toBe("Weekly");
+    expect(event?.description).toBe("Join: https://teams.microsoft.com/l/meetup-join/abc");
+    expect(event?.attendees).toHaveLength(0);
+    expect(event?.meetingUrl).toBe("https://teams.microsoft.com/l/meetup-join/abc");
+  });
+
+  it("takes the Teams link from X-MICROSOFT-SKYPETEAMSMEETINGURL", () => {
+    const event = parseICalendar(
+      ics([
+        "BEGIN:VEVENT",
+        "SUMMARY:Sync",
+        "DTSTART:20260101T090000Z",
+        "X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/xyz",
+        "END:VEVENT",
+      ]),
+    );
+    expect(event?.meetingUrl).toBe("https://teams.microsoft.com/l/meetup-join/xyz");
   });
 
   it("returns null when there is no VEVENT", () => {

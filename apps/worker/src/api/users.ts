@@ -1,4 +1,4 @@
-import { domain, domainGrant, user, userInvite } from "@cfmail/db/schema";
+import { domain, domainGrant, mailbox, session, user, userInvite } from "@cfmail/db/schema";
 import {
   acceptInvite,
   adminCreateUser,
@@ -6,8 +6,7 @@ import {
   createUserInvite,
   upsertDomainGrant,
 } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { getConfig } from "../config.ts";
@@ -18,6 +17,7 @@ import { sendMail } from "../mail/notify.ts";
 import { requireAdmin, requireUser } from "../middleware.ts";
 import { clientIp, enforceRateLimit } from "../rate-limit.ts";
 import { createUserWithPassword } from "./bootstrap.ts";
+import { refuseWhileMailboxes, validate } from "./util.ts";
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -25,7 +25,7 @@ export function usersRoutes() {
   const r = new Hono<AppBindings>()
 
     // Public invite acceptance — token-gated, no session required.
-    .post("/invites/accept", zValidator("json", acceptInvite), async (c) => {
+    .post("/invites/accept", validate("json", acceptInvite), async (c) => {
       const db = dbFromCtx(c);
       const body = c.req.valid("json");
 
@@ -102,7 +102,7 @@ export function usersRoutes() {
       return c.json({ users: rows });
     })
 
-    .post("/", zValidator("json", adminCreateUser), async (c) => {
+    .post("/", validate("json", adminCreateUser), async (c) => {
       const db = dbFromCtx(c);
       const body = c.req.valid("json");
       const created = await createUserWithPassword(db, {
@@ -114,7 +114,7 @@ export function usersRoutes() {
       return c.json({ id: created.id }, 201);
     })
 
-    .patch("/:id", zValidator("json", adminUpdateUser), async (c) => {
+    .patch("/:id", validate("json", adminUpdateUser), async (c) => {
       const db = dbFromCtx(c);
       const me = c.get("user")!;
       const id = c.req.param("id");
@@ -123,14 +123,27 @@ export function usersRoutes() {
       if (id === me.id && body.role && body.role !== "admin") {
         throw new HTTPException(400, { message: "cannot demote yourself" });
       }
+      if (id === me.id && body.banned) {
+        throw new HTTPException(400, { message: "cannot ban yourself" });
+      }
 
-      const patch: Partial<{ role: "admin" | "user"; banned: boolean }> = {};
+      const patch: Partial<{ role: "admin" | "user"; banned: boolean; banExpires: Date | null }> =
+        {};
       if (body.role !== undefined) patch.role = body.role;
-      if (body.banned !== undefined) patch.banned = body.banned;
+      // This ban has no expiry; a stale one left by an earlier ban would void it.
+      if (body.banned !== undefined) {
+        patch.banned = body.banned;
+        patch.banExpires = null;
+      }
       if (Object.keys(patch).length === 0) return c.json({ ok: true });
 
-      const res = await db.update(user).set(patch).where(eq(user.id, id));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      // Better Auth only checks a ban when a session is created, so end the live
+      // ones with it (the cookie cache may serve one for up to a minute more).
+      const update = db.update(user).set(patch).where(eq(user.id, id));
+      const [res] = body.banned
+        ? await db.batch([update, db.delete(session).where(eq(session.userId, id))])
+        : [await update];
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.json({ ok: true });
     })
 
@@ -139,8 +152,17 @@ export function usersRoutes() {
       const me = c.get("user")!;
       const id = c.req.param("id");
       if (id === me.id) throw new HTTPException(400, { message: "cannot delete yourself" });
-      const res = await db.delete(user).where(eq(user.id, id));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      await refuseWhileMailboxes(db, and(eq(mailbox.ownerUserId, id), ne(mailbox.type, "service")));
+      // A service mailbox is key-driven; its owner is only the admin who made it,
+      // and no UI can transfer it, so it passes to the admin deleting that one.
+      const [, res] = await db.batch([
+        db
+          .update(mailbox)
+          .set({ ownerUserId: me.id })
+          .where(and(eq(mailbox.ownerUserId, id), eq(mailbox.type, "service"))),
+        db.delete(user).where(eq(user.id, id)),
+      ]);
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
     })
 
@@ -154,7 +176,7 @@ export function usersRoutes() {
       return c.json({ invites: rows });
     })
 
-    .post("/invites", zValidator("json", createUserInvite), async (c) => {
+    .post("/invites", validate("json", createUserInvite), async (c) => {
       const db = dbFromCtx(c);
       const me = c.get("user")!;
       const body = c.req.valid("json");
@@ -204,7 +226,7 @@ export function usersRoutes() {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const res = await db.delete(userInvite).where(eq(userInvite.id, id));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
     })
 
@@ -225,7 +247,7 @@ export function usersRoutes() {
       return c.json({ grants: rows });
     })
 
-    .put("/:id/domain-grants/:domainId", zValidator("json", upsertDomainGrant), async (c) => {
+    .put("/:id/domain-grants/:domainId", validate("json", upsertDomainGrant), async (c) => {
       const db = dbFromCtx(c);
       const userId = c.req.param("id");
       const domainId = c.req.param("domainId");

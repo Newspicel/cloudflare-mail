@@ -2,7 +2,6 @@ import { appPassword, domain, mailbox } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import type { AppPasswordCreatedDto, AppPasswordListDto } from "@cfmail/shared/responses";
 import { createAppPassword } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { and, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -12,6 +11,7 @@ import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { requireUser } from "../middleware.ts";
 import { requirePerm } from "../permissions.ts";
+import { validate } from "./util.ts";
 
 // Per-user cap: a mail client per device is plenty, and the login path
 // verifies each candidate hash for a username in turn.
@@ -54,7 +54,7 @@ export function appPasswordsRoutes() {
 
     // Mint a password for one mailbox. READ is the bar — an IMAP client can do
     // no more than the web app lets this user do (store.ts re-checks WRITE).
-    .post("/", zValidator("json", createAppPassword), async (c) => {
+    .post("/", validate("json", createAppPassword), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const body = c.req.valid("json");
@@ -100,7 +100,7 @@ export function appPasswordsRoutes() {
       const res = await db
         .delete(appPassword)
         .where(and(eq(appPassword.id, id), eq(appPassword.userId, u.id)));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
     });
 

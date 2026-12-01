@@ -91,8 +91,18 @@ describe("drafts", () => {
     expect(res.status).toBe(400);
   });
 
-  it("400s create with an invalid recipient address (zod)", async () => {
-    const res = await request(asOwner(), "POST", "/", draftBody({ to: [{ address: "nope" }] }));
+  it("keeps a half-typed recipient on a draft (strict checks run at send)", async () => {
+    const d = await createDraft(asOwner(), { to: [{ address: "bob@company" }] });
+    expect(d.toAddrs).toEqual([{ address: "bob@company" }]);
+  });
+
+  it("400s create with a header-breaking recipient address (zod)", async () => {
+    const res = await request(
+      asOwner(),
+      "POST",
+      "/",
+      draftBody({ to: [{ address: "a@x.com\r\nBcc: b@y.com" }] }),
+    );
     expect(res.status).toBe(400);
   });
 
@@ -187,6 +197,14 @@ describe("drafts", () => {
     );
   });
 
+  it("the ALL view lists a send-as (WRITE-only) member's own drafts", async () => {
+    await grantMember(db(), Perm.WRITE);
+    const d = await createDraft(asMember());
+    const res = await request(asMember(), "GET", "/?mailboxId=all");
+    const body = (await res.json()) as { drafts: DraftDto[] };
+    expect(body.drafts.map((x) => x.id)).toEqual([d.id]);
+  });
+
   it("the ALL view skips mailboxes opted out of All Mail", async () => {
     await createDraft(asOwner(), { mailboxId: MAILBOX_ID });
     await createDraft(asOwner(), { mailboxId: OTHER_MAILBOX_ID });
@@ -240,8 +258,29 @@ describe("drafts", () => {
 
   it("400s patch with an invalid body (zod)", async () => {
     const d = await createDraft();
-    const res = await request(asOwner(), "PATCH", `/${d.id}`, { to: [{ address: "nope" }] });
+    const res = await request(asOwner(), "PATCH", `/${d.id}`, { to: [{ address: "a\nb@x.com" }] });
     expect(res.status).toBe(400);
+  });
+
+  it("moves a draft to another mailbox and drops a schedule pinned to the old one", async () => {
+    const d = await createDraft();
+    await request(asOwner(), "POST", `/${d.id}/schedule`, {
+      sendAt: Date.now() + 5 * 60_000,
+      payload: { mailboxId: MAILBOX_ID, to: [{ address: "a@example.com" }] },
+    });
+    const res = await request(asOwner(), "PATCH", `/${d.id}`, { mailboxId: OTHER_MAILBOX_ID });
+    expect(res.status).toBe(200);
+    const { draft } = (await res.json()) as { draft: DraftDto };
+    expect(draft.mailboxId).toBe(OTHER_MAILBOX_ID);
+    expect(draft.scheduledFor).toBeNull();
+  });
+
+  it("403s moving a draft to a mailbox without WRITE", async () => {
+    await grantMember(db(), Perm.READ | Perm.WRITE);
+    await grantMember(db(), Perm.READ, OTHER_MAILBOX_ID);
+    const d = await createDraft(asMember());
+    const res = await request(asMember(), "PATCH", `/${d.id}`, { mailboxId: OTHER_MAILBOX_ID });
+    expect(res.status).toBe(403);
   });
 
   it("400s patch adding a foreign attachment key", async () => {

@@ -5,7 +5,29 @@
 // Best-effort: a rewrite failure falls back to the un-stripped body (the client
 // sanitizer still runs), never a hard error.
 
-const BLOCKED_ELEMENTS = ["script", "iframe", "object", "embed", "base"];
+// Mirrors the web reader's DOMPurify config (apps/web/src/lib/sanitize-email.ts)
+// so a client that renders the served body as-is (iOS) gets the same cut.
+const BLOCKED_ELEMENTS = [
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "base",
+  "link",
+  "meta",
+  "video",
+  "audio",
+  "source",
+  "track",
+  "frame",
+  "frameset",
+  "portal",
+  "svg",
+  "math",
+  "input",
+];
+const UNWRAPPED_ELEMENTS = ["form", "button", "select", "option"];
+const BLOCKED_ATTRS = new Set(["ping", "formaction", "poster", "srcdoc"]);
 const URL_ATTRS = ["href", "src"] as const;
 
 // `javascript:` after stripping the control/whitespace chars HTML parsers
@@ -28,14 +50,33 @@ export async function sanitizeEmailHtml(html: string): Promise<string> {
         },
       });
     }
+    for (const tag of UNWRAPPED_ELEMENTS) {
+      rewriter = rewriter.on(tag, {
+        element(el) {
+          el.removeAndKeepContent();
+        },
+      });
+    }
+    // A textarea's content is raw text no element handler sees, so unwrapping it
+    // as-is would turn that text into live markup; escape it on the way out.
     const res = rewriter
+      .on("textarea", {
+        element(el) {
+          el.removeAndKeepContent();
+        },
+        text(chunk) {
+          chunk.replace(chunk.text.replaceAll("<", "&lt;"), { html: true });
+        },
+      })
       .on("*", {
         element(el) {
-          const eventAttrs: string[] = [];
+          const dropped: string[] = [];
           for (const [name] of el.attributes) {
-            if (name && /^on/i.test(name)) eventAttrs.push(name);
+            if (name && (/^on/i.test(name) || BLOCKED_ATTRS.has(name.toLowerCase()))) {
+              dropped.push(name);
+            }
           }
-          for (const name of eventAttrs) el.removeAttribute(name);
+          for (const name of dropped) el.removeAttribute(name);
           for (const attr of URL_ATTRS) {
             const value = el.getAttribute(attr);
             if (value && isScriptUrl(value)) el.removeAttribute(attr);

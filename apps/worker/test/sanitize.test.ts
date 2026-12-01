@@ -27,6 +27,45 @@ describe("sanitizeEmailHtml — blocked elements", () => {
     expect(out).not.toContain("alert(1)");
     expect(out).toContain("<p>ok</p>");
   });
+
+  it.each(["svg", "math", "video", "audio"])("removes <%s> with its content", async (tag) => {
+    const out = await sanitizeEmailHtml(`<p>a</p><${tag}><b>inner</b></${tag}><p>b</p>`);
+    expect(out).not.toContain(`<${tag}`);
+    expect(out).not.toContain("inner");
+    expect(out).toContain("<p>a</p>");
+    expect(out).toContain("<p>b</p>");
+  });
+
+  it.each(["link", "meta", "input"])("removes <%s>", async (tag) => {
+    const out = await sanitizeEmailHtml(`<div>before<${tag} href="https://x.test/a">after</div>`);
+    expect(out).not.toContain(`<${tag}`);
+    expect(out).toContain("beforeafter");
+  });
+
+  it("unwraps form controls but keeps their text", async () => {
+    const out = await sanitizeEmailHtml(
+      `<form action="https://x.test"><button>Confirm</button><textarea>note</textarea></form>`,
+    );
+    expect(out).not.toMatch(/<(form|button|textarea)/);
+    expect(out).toContain("Confirm");
+    expect(out).toContain("note");
+  });
+
+  it("keeps a textarea's markup as inert text", async () => {
+    const out = await sanitizeEmailHtml(
+      `<p>a</p><textarea><img src="https://x.test/p.gif">&amp;<iframe src=https://y.test></iframe></textarea>`,
+    );
+    expect(out).not.toMatch(/<(img|iframe|textarea)/);
+    expect(out).toContain(`&lt;img src="https://x.test/p.gif">&amp;&lt;iframe`);
+  });
+
+  it("strips attributes that fetch on their own", async () => {
+    const out = await sanitizeEmailHtml(
+      `<a href="https://x.test" ping="https://t.test">l</a><img src="cid:x" POSTER="https://t.test"><p formaction="x" srcdoc="y">p</p>`,
+    );
+    expect(out).not.toMatch(/ping|poster|formaction|srcdoc/i);
+    expect(out).toContain(`href="https://x.test"`);
+  });
 });
 
 describe("sanitizeEmailHtml — event handler attributes", () => {

@@ -1,13 +1,14 @@
 import { account, user } from "@cfmail/db/schema";
 import { bootstrapAdmin } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { hashPassword } from "better-auth/crypto";
-import { count, eq, sql } from "drizzle-orm";
+import { count, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { authFromCtx } from "../auth-ctx.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
+import { wrapUnique } from "../errors.ts";
+import { validate } from "./util.ts";
 
 export function bootstrapRoutes() {
   const r = new Hono<AppBindings>()
@@ -19,8 +20,7 @@ export function bootstrapRoutes() {
       return c.json({ needsBootstrap: n === 0 });
     })
 
-    .post("/", zValidator("json", bootstrapAdmin), async (c) => {
-      const db = dbFromCtx(c);
+    .post("/", validate("json", bootstrapAdmin), async (c) => {
       const body = c.req.valid("json");
 
       const email = body.email.toLowerCase();
@@ -29,23 +29,27 @@ export function bootstrapRoutes() {
       const password = await hashPassword(body.password);
 
       // Atomic first-user claim: the row is written only if the table is still
-      // empty, so two concurrent bootstraps can't both succeed. If we didn't
-      // win the insert, someone else already bootstrapped.
-      const claim = await db.run(
-        sql`INSERT INTO "user" (id, name, email, email_verified, role)
-          SELECT ${userId}, ${body.name}, ${email}, 1, 'admin'
-          WHERE NOT EXISTS (SELECT 1 FROM "user")`,
-      );
-      if (claim.meta.changes === 0) {
+      // empty, so two concurrent bootstraps can't both succeed. One batch is one
+      // transaction, so the admin never exists without its password; the
+      // credential only lands if this request's claim did.
+      const d1 = c.env.DB;
+      const [claim] = await d1.batch([
+        d1
+          .prepare(
+            `INSERT INTO "user" (id, name, email, email_verified, role)
+              SELECT ?1, ?2, ?3, 1, 'admin' WHERE NOT EXISTS (SELECT 1 FROM "user")`,
+          )
+          .bind(userId, body.name, email),
+        d1
+          .prepare(
+            `INSERT INTO account (id, user_id, account_id, provider_id, password)
+              SELECT ?1, ?2, ?2, 'credential', ?3 WHERE EXISTS (SELECT 1 FROM "user" WHERE id = ?2)`,
+          )
+          .bind(accountId, userId, password),
+      ]);
+      if (!claim?.meta.changes) {
         throw new HTTPException(409, { message: "already bootstrapped" });
       }
-      await db.insert(account).values({
-        id: accountId,
-        userId,
-        accountId: userId,
-        providerId: "credential",
-        password,
-      });
 
       // Sign the new admin in immediately so the SPA can redirect to /app.
       const auth = await authFromCtx(c);
@@ -76,21 +80,26 @@ export async function createUserWithPassword(
     throw new HTTPException(409, { message: "user exists" });
   }
   const userId = crypto.randomUUID();
-  const accountId = crypto.randomUUID();
   const password = await hashPassword(input.password);
-  await db.insert(user).values({
-    id: userId,
-    name: input.name,
-    email,
-    emailVerified: true,
-    role: input.role,
-  });
-  await db.insert(account).values({
-    id: accountId,
-    userId,
-    accountId: userId,
-    providerId: "credential",
-    password,
-  });
+  await wrapUnique(
+    () =>
+      db.batch([
+        db.insert(user).values({
+          id: userId,
+          name: input.name,
+          email,
+          emailVerified: true,
+          role: input.role,
+        }),
+        db.insert(account).values({
+          id: crypto.randomUUID(),
+          userId,
+          accountId: userId,
+          providerId: "credential",
+          password,
+        }),
+      ]),
+    "user exists",
+  );
   return { id: userId };
 }

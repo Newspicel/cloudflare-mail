@@ -19,6 +19,13 @@ export function decodeCursor(raw: string | undefined): Cursor | undefined {
   return Number.isFinite(ts) && id ? { ts, id } : undefined;
 }
 
+// A page size from the query string: a positive integer capped at `max`;
+// anything else (missing, 0, negative, fractional, garbage) is the default.
+export function parseLimit(raw: string | undefined, def = 50, max = 200): number {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 ? Math.min(n, max) : def;
+}
+
 /** Rows strictly older than the cursor under the `(tsCol, idCol)` keyset. */
 export function cursorBefore(
   cur: Cursor | undefined,

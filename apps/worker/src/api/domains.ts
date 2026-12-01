@@ -1,11 +1,10 @@
-import { domain } from "@cfmail/db/schema";
+import { domain, mailbox } from "@cfmail/db/schema";
 import {
   createDomain,
   setAuthFromAddress,
   setImapSettings,
   updateDomain,
 } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -18,8 +17,10 @@ import {
 } from "../config.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
+import { wrapUnique } from "../errors.ts";
 import { checkDomainHealth } from "../mail/dns.ts";
 import { requireAdmin, requireUser } from "../middleware.ts";
+import { refuseWhileMailboxes, validate } from "./util.ts";
 
 export function domainsRoutes() {
   const r = new Hono<AppBindings>()
@@ -43,7 +44,7 @@ export function domainsRoutes() {
 
     // Where IMAP clients connect: the Spectrum application's hostname + port.
     // Deployment-specific, so it lives in system_config (invariant 4).
-    .put("/settings/imap", requireAdmin, zValidator("json", setImapSettings), async (c) => {
+    .put("/settings/imap", requireAdmin, validate("json", setImapSettings), async (c) => {
       const db = dbFromCtx(c);
       const body = c.req.valid("json");
       await setConfig(db, IMAP_HOST_KEY, body.host.toLowerCase());
@@ -51,7 +52,7 @@ export function domainsRoutes() {
       return c.json({ ok: true });
     })
 
-    .put("/settings/auth-from", requireAdmin, zValidator("json", setAuthFromAddress), async (c) => {
+    .put("/settings/auth-from", requireAdmin, validate("json", setAuthFromAddress), async (c) => {
       const db = dbFromCtx(c);
       const body = c.req.valid("json");
       const address = body.address.toLowerCase();
@@ -74,19 +75,23 @@ export function domainsRoutes() {
       return c.json({ ok: true });
     })
 
-    .post("/", requireAdmin, zValidator("json", createDomain), async (c) => {
+    .post("/", requireAdmin, validate("json", createDomain), async (c) => {
       const db = dbFromCtx(c);
       const body = c.req.valid("json");
       const id = crypto.randomUUID();
-      await db.insert(domain).values({
-        id,
-        name: body.name.toLowerCase(),
-        allowedKinds: body.allowedKinds,
-      });
+      await wrapUnique(
+        () =>
+          db.insert(domain).values({
+            id,
+            name: body.name.toLowerCase(),
+            allowedKinds: body.allowedKinds,
+          }),
+        "domain already exists",
+      );
       return c.json({ id }, 201);
     })
 
-    .patch("/:id", requireAdmin, zValidator("json", updateDomain), async (c) => {
+    .patch("/:id", requireAdmin, validate("json", updateDomain), async (c) => {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
       const body = c.req.valid("json");
@@ -94,15 +99,16 @@ export function domainsRoutes() {
       if (body.allowedKinds !== undefined) patch.allowedKinds = body.allowedKinds;
       if (Object.keys(patch).length === 0) return c.json({ ok: true });
       const res = await db.update(domain).set(patch).where(eq(domain.id, id));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.json({ ok: true });
     })
 
     .delete("/:id", requireAdmin, async (c) => {
       const db = dbFromCtx(c);
       const id = c.req.param("id");
+      await refuseWhileMailboxes(db, eq(mailbox.domainId, id));
       const res = await db.delete(domain).where(eq(domain.id, id));
-      if (res.meta.changes === 0) throw new HTTPException(404, { message: "not found" });
+      if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
     })
 
@@ -113,7 +119,7 @@ export function domainsRoutes() {
         where: eq(domain.id, id),
         columns: { id: true, name: true },
       });
-      if (!row) throw new HTTPException(404, { message: "not found" });
+      if (!row) throw new HTTPException(404, { message: "Not found." });
       const health = await checkDomainHealth(row.name);
       const now = new Date();
       await db

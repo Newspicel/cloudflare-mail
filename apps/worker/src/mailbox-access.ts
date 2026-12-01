@@ -21,11 +21,11 @@ export async function authorizeMailboxCreate(
     where: eq(domain.id, domainId),
     columns: { id: true, allowedKinds: true },
   });
-  if (!dom) throw new AppError("bad_request", "domain not found");
+  if (!dom) throw new AppError("bad_request", "Domain not found.");
 
   const bit: MailboxKindBit = kindBit(type);
   if ((dom.allowedKinds & bit) !== bit) {
-    throw new AppError("bad_request", `domain does not allow ${type} mailboxes`);
+    throw new AppError("bad_request", `This domain doesn't allow ${type} mailboxes.`);
   }
 
   if ((user as { role?: string }).role === "admin") return;
@@ -35,6 +35,6 @@ export async function authorizeMailboxCreate(
     columns: { allowedKinds: true },
   });
   if (!grant || (grant.allowedKinds & bit) !== bit) {
-    throw new AppError("forbidden", `not permitted to create ${type} on this domain`);
+    throw new AppError("forbidden", `You can't create ${type} mailboxes on this domain.`);
   }
 }

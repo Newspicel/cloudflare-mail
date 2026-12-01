@@ -1,8 +1,10 @@
-import { domainGrant, systemConfig, user, userInvite } from "@cfmail/db/schema";
+import { domainGrant, mailbox, session, systemConfig, user, userInvite } from "@cfmail/db/schema";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildApi } from "../../src/api/index.ts";
 import { usersRoutes } from "../../src/api/users.ts";
-import { applyMigrationsOnce, db, mountApp, request, resetDb } from "../support/app.ts";
+import type { Env } from "../../src/env.ts";
+import { applyMigrationsOnce, db, e, mountApp, request, resetDb } from "../support/app.ts";
 import {
   ADMIN_ID,
   admin,
@@ -10,6 +12,7 @@ import {
   MEMBER_ID,
   member,
   OUTSIDER_ID,
+  OWNER_ID,
   outsider,
   owner,
   seedBase,
@@ -42,6 +45,19 @@ async function seedInvite(overrides: Partial<typeof userInvite.$inferInsert> = {
       ...overrides,
     });
   return { id, token, email };
+}
+
+async function authPostStatus(path: string): Promise<number> {
+  const res = await buildApi().request(
+    `http://localhost/api/auth${path}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ userId: OWNER_ID }),
+      headers: { "content-type": "application/json" },
+    },
+    e as unknown as Env,
+  );
+  return res.status;
 }
 
 beforeAll(applyMigrationsOnce);
@@ -245,6 +261,40 @@ describe("users", () => {
     expect(res.status).toBe(400);
   });
 
+  it("400s an admin trying to ban themselves", async () => {
+    const res = await request(asAdmin(), "PATCH", `/${ADMIN_ID}`, { banned: true });
+    expect(res.status).toBe(400);
+  });
+
+  it("ends the banned user's sessions and drops a stale ban expiry", async () => {
+    await db()
+      .update(user)
+      .set({ banExpires: new Date(Date.now() - 1000) })
+      .where(eq(user.id, MEMBER_ID));
+    await db()
+      .insert(session)
+      .values([
+        {
+          id: "s-member",
+          userId: MEMBER_ID,
+          token: "tok-member",
+          expiresAt: new Date(Date.now() + 86_400_000),
+        },
+        {
+          id: "s-owner",
+          userId: OWNER_ID,
+          token: "tok-owner",
+          expiresAt: new Date(Date.now() + 86_400_000),
+        },
+      ]);
+    const res = await request(asAdmin(), "PATCH", `/${MEMBER_ID}`, { banned: true });
+    expect(res.status).toBe(200);
+    const sessions = await db().select({ id: session.id }).from(session);
+    expect(sessions.map((s) => s.id)).toEqual(["s-owner"]);
+    const row = await db().query.user.findFirst({ where: eq(user.id, MEMBER_ID) });
+    expect(row).toMatchObject({ banned: true, banExpires: null });
+  });
+
   it("no-ops an empty update with 200", async () => {
     const res = await request(asAdmin(), "PATCH", `/${MEMBER_ID}`, {});
     expect(res.status).toBe(200);
@@ -272,11 +322,65 @@ describe("users", () => {
     expect(res.status).toBe(400);
   });
 
+  it("409s deleting a user who still owns mailboxes, naming them", async () => {
+    await db()
+      .update(mailbox)
+      .set({ pendingPurge: "delete", pendingPurgeAt: new Date() })
+      .where(eq(mailbox.localPart, "other"));
+    const res = await request(asAdmin(), "DELETE", `/${OWNER_ID}`);
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: string; code: string };
+    expect(body.code).toBe("conflict");
+    expect(body.error).toContain("team@example.com");
+    expect(body.error).toContain("other@example.com (still being deleted)");
+    expect(await db().query.user.findFirst({ where: eq(user.id, OWNER_ID) })).toBeDefined();
+    expect(await db().select({ id: mailbox.id }).from(mailbox)).toHaveLength(2);
+  });
+
+  it("hands a deleted user's service mailboxes to the deleting admin", async () => {
+    await db().insert(mailbox).values({
+      id: "svc-1",
+      domainId: DOMAIN_ID,
+      localPart: "alerts",
+      type: "service",
+      ownerUserId: OUTSIDER_ID,
+    });
+    const res = await request(asAdmin(), "DELETE", `/${OUTSIDER_ID}`);
+    expect(res.status).toBe(204);
+    const row = await db().query.mailbox.findFirst({ where: eq(mailbox.id, "svc-1") });
+    expect(row?.ownerUserId).toBe(ADMIN_ID);
+  });
+
+  it("leaves service mailboxes alone when the delete is refused", async () => {
+    await db().insert(mailbox).values({
+      id: "svc-1",
+      domainId: DOMAIN_ID,
+      localPart: "alerts",
+      type: "service",
+      ownerUserId: OWNER_ID,
+    });
+    const res = await request(asAdmin(), "DELETE", `/${OWNER_ID}`);
+    expect(res.status).toBe(409);
+    expect((await res.json()) as { error: string }).not.toMatchObject({
+      error: expect.stringContaining("alerts@"),
+    });
+    const row = await db().query.mailbox.findFirst({ where: eq(mailbox.id, "svc-1") });
+    expect(row?.ownerUserId).toBe(OWNER_ID);
+  });
+
   it("deletes another user", async () => {
     const res = await request(asAdmin(), "DELETE", `/${OUTSIDER_ID}`);
     expect(res.status).toBe(204);
     const row = await db().query.user.findFirst({ where: eq(user.id, OUTSIDER_ID) });
     expect(row).toBeUndefined();
+  });
+
+  it("closes Better Auth's admin user writes, which would skip these checks", async () => {
+    expect(await authPostStatus("/admin/remove-user")).toBe(404);
+    expect(await authPostStatus("/admin/set-role")).toBe(404);
+    expect(await authPostStatus("/admin/ban-user")).toBe(404);
+    expect(await authPostStatus("/admin/impersonate-user")).toBe(404);
+    expect(await authPostStatus("/admin/has-permission")).not.toBe(404);
   });
 
   // ── GET/POST/DELETE /invites (admin) ────────────────────────────────────

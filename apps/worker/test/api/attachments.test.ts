@@ -83,6 +83,18 @@ describe("attachments", () => {
       expect(await obj!.text()).toBe("hello bytes");
     });
 
+    it("decodes a percent-encoded name and keeps an undecodable one as sent", async () => {
+      const enc = await raw(asOwner(), "POST", "/upload", "x", {
+        "x-filename": encodeURIComponent("Präsentation 1.pdf"),
+      });
+      const encBody = (await enc.json()) as { r2Key: string; filename: string };
+      expect(encBody.filename).toBe("Präsentation 1.pdf");
+      expect(encBody.r2Key.endsWith("-Pr_sentation_1.pdf")).toBe(true);
+
+      const bad = await raw(asOwner(), "POST", "/upload", "x", { "x-filename": "100%.txt" });
+      expect(((await bad.json()) as { filename: string }).filename).toBe("100%.txt");
+    });
+
     it("400s an empty upload", async () => {
       const res = await raw(asOwner(), "POST", "/upload", "", {
         "content-type": "application/octet-stream",

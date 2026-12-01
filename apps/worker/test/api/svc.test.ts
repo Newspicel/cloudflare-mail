@@ -1,5 +1,5 @@
 import type { ServiceMode } from "@cfmail/db/enums";
-import { mailbox } from "@cfmail/db/schema";
+import { mailbox, message } from "@cfmail/db/schema";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { svcRoutes } from "../../src/api/svc.ts";
 import { applyMigrationsOnce, db, e, mountApp, resetDb } from "../support/app.ts";
@@ -66,7 +66,7 @@ describe("svc auth", () => {
     await seedServiceMailbox({ key: SVC_KEY });
     const res = await svcRequest("/info", { token: null });
     expect(res.status).toBe(401);
-    expect(await res.json()).toEqual({ error: "missing bearer key" });
+    expect(await res.json()).toEqual({ error: "missing bearer key", code: "unauthorized" });
   });
 
   it("401s on a malformed (non-Bearer) header", async () => {
@@ -79,7 +79,7 @@ describe("svc auth", () => {
     await seedServiceMailbox({ key: SVC_KEY });
     const res = await svcRequest("/info", { token: "wrong-key" });
     expect(res.status).toBe(401);
-    expect(await res.json()).toEqual({ error: "invalid key" });
+    expect(await res.json()).toEqual({ error: "invalid key", code: "unauthorized" });
   });
 
   it("401s when the key matches a non-service mailbox", async () => {
@@ -134,7 +134,7 @@ describe("svc /messages", () => {
     await seedServiceMailbox({ key: SVC_KEY });
     const res = await svcRequest("/messages?after=does-not-exist");
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: "unknown cursor" });
+    expect(await res.json()).toEqual({ error: "unknown cursor", code: "bad_request" });
   });
 
   it("400s on a cursor that belongs to another mailbox", async () => {
@@ -154,6 +154,51 @@ describe("svc /messages", () => {
     const ids = body.messages.map((m) => m.id);
     expect(ids).not.toContain(a.messageId);
     expect(ids).toContain(b.messageId);
+  });
+});
+
+// Same-second arrivals whose random ids sort against insertion order.
+async function seedBurst(): Promise<string[]> {
+  const { threadId } = await seedThread(db(), SVC_MAILBOX_ID);
+  const ids = ["m-z", "m-a", "m-q"];
+  await db()
+    .insert(message)
+    .values(
+      ids.map((id) => ({
+        id,
+        mailboxId: SVC_MAILBOX_ID,
+        threadId,
+        direction: "in" as const,
+        fromAddr: "x@elsewhere.test",
+        subject: "s",
+        createdAt: new Date(1_700_000_000_000),
+      })),
+    );
+  return ids;
+}
+
+describe("svc /messages cursor", () => {
+  it("delivers every later insert once, whatever its id or second", async () => {
+    await seedServiceMailbox({ key: SVC_KEY });
+    const ids = await seedBurst();
+    const res = await svcRequest(`/messages?after=${ids[0]}`);
+    const body = (await res.json()) as { messages: { id: string }[]; nextCursor: string };
+    expect(body.messages.map((m) => m.id)).toEqual(["m-a", "m-q"]);
+    expect(body.nextCursor).toBe("m-q");
+
+    const again = await svcRequest(`/messages?after=${body.nextCursor}`);
+    const next = (await again.json()) as { messages: unknown[]; nextCursor: string };
+    expect(next.messages).toEqual([]);
+    expect(next.nextCursor).toBe("m-q");
+  });
+
+  it("starts the cursor at the newest insert on the first page", async () => {
+    await seedServiceMailbox({ key: SVC_KEY });
+    await seedBurst();
+    const res = await svcRequest("/messages");
+    const body = (await res.json()) as { messages: { id: string }[]; nextCursor: string };
+    expect(body.messages[0]?.id).toBe("m-q");
+    expect(body.nextCursor).toBe("m-q");
   });
 });
 

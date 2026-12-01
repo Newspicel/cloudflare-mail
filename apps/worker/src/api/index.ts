@@ -1,12 +1,15 @@
+import { domain, domainGrant, user as userTable } from "@cfmail/db/schema";
 import type { MeUserDto } from "@cfmail/shared/responses";
+import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { logger } from "hono/logger";
+import { z } from "zod";
 import { authFromCtx } from "../auth-ctx.ts";
+import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
-import { AppError, httpStatus } from "../errors.ts";
-import { sessionMiddleware } from "../middleware.ts";
+import { requireUser, sessionMiddleware } from "../middleware.ts";
 import { adminRoutes } from "./admin.ts";
 import { adminBlockRoutes } from "./admin-block.ts";
 import { appPasswordsRoutes } from "./app-passwords.ts";
@@ -32,6 +35,9 @@ import { svcRoutes } from "./svc.ts";
 import { tempRoutes } from "./temp.ts";
 import { threadsRoutes } from "./threads.ts";
 import { usersRoutes } from "./users.ts";
+import { type ApiErrorBody, onApiError, validate } from "./util.ts";
+
+const MAX_PREFS_BYTES = 64 * 1024;
 
 // Single chained expression: Hono RPC (`hc<AppType>` in the web app) can only
 // infer the route schema when every registration flows through the chain.
@@ -79,12 +85,66 @@ export function buildApi() {
     })
     .use("/api/*", sessionMiddleware)
     .get("/api/health", (c) => c.json({ ok: true, ts: Date.now() }))
-    .get("/api/me", (c) => {
+    .get("/api/me", async (c) => {
       // Better Auth's inferred session-user type drops plugin fields (role,
       // twoFactorEnabled) that the runtime object carries; MeUserDto is the
       // canonical wire shape, so surface it to the RPC client.
       const user = c.get("user") as MeUserDto | null;
-      return c.json({ user });
+      if (!user) return c.json({ user });
+      // The session cookie cache can be a minute old; preferences come from D1
+      // so a write from another client shows on the next load.
+      const row = await dbFromCtx(c).query.user.findFirst({
+        where: eq(userTable.id, user.id),
+        columns: { preferences: true },
+      });
+      return c.json({ user: row ? { ...user, preferences: row.preferences } : user });
+    })
+    // RFC 7396 merge patch of the preferences blob, applied in one UPDATE so two
+    // clients changing different keys never drop each other's write.
+    .patch(
+      "/api/me/preferences",
+      requireUser,
+      validate("json", z.record(z.string(), z.unknown())),
+      async (c) => {
+        const patch = JSON.stringify(c.req.valid("json"));
+        if (patch.length > MAX_PREFS_BYTES) {
+          throw new HTTPException(400, { message: "Preferences are too large to save." });
+        }
+        const current = sql`iif(json_valid(${userTable.preferences}), ${userTable.preferences}, '{}')`;
+        const merged = sql<string>`json_patch(${current}, ${patch})`;
+        const db = dbFromCtx(c);
+        const id = c.get("user")!.id;
+        const [row] = await db
+          .update(userTable)
+          .set({ preferences: merged })
+          .where(
+            and(eq(userTable.id, id), sql`length(cast(${merged} as blob)) <= ${MAX_PREFS_BYTES}`),
+          )
+          .returning({ preferences: userTable.preferences });
+        if (!row) {
+          const exists = await db.query.user.findFirst({
+            where: eq(userTable.id, id),
+            columns: { id: true },
+          });
+          if (!exists) throw new HTTPException(401, { message: "Sign in to continue." });
+          throw new HTTPException(400, { message: "Preferences are too large to save." });
+        }
+        return c.json({ preferences: row.preferences ?? "{}" });
+      },
+    )
+    // What the signed-in user may create where; /api/users/:id/domain-grants is
+    // the admin's view of anyone.
+    .get("/api/me/domain-grants", requireUser, async (c) => {
+      const grants = await dbFromCtx(c)
+        .select({
+          domainId: domainGrant.domainId,
+          domainName: domain.name,
+          allowedKinds: domainGrant.allowedKinds,
+        })
+        .from(domainGrant)
+        .innerJoin(domain, eq(domain.id, domainGrant.domainId))
+        .where(eq(domainGrant.userId, c.get("user")!.id));
+      return c.json({ grants });
     })
     .route("/api/domains", domainsRoutes())
     .route("/api/users", usersRoutes())
@@ -109,21 +169,14 @@ export function buildApi() {
     .route("/api/search", searchRoutes())
     .get("/api/stream", streamRoute);
 
-  // One error shape everywhere: `{ error }`. HTTPExceptions carrying their own
-  // response (e.g. zValidator) keep it; the rest become JSON so clients never
-  // have to special-case a plain-text body.
-  app.onError((err, c) => {
-    if (err instanceof HTTPException) {
-      if (err.res) return err.getResponse();
-      return c.json({ error: err.message }, err.status);
-    }
-    if (err instanceof AppError) return c.json({ error: err.message }, httpStatus(err.code));
-    console.error("unhandled", err);
-    return c.json({ error: "internal_error" }, 500);
-  });
+  app.onError(onApiError);
+  app.notFound((c) =>
+    c.json({ error: "Not found.", code: "not_found" } satisfies ApiErrorBody, 404),
+  );
 
   return app;
 }
 
 // The composed route schema, consumed type-only by `hc<AppType>` in apps/web.
 export type AppType = ReturnType<typeof buildApi>;
+export type { ApiErrorBody, ApiErrorCode, ApiIssue } from "./util.ts";

@@ -1,9 +1,18 @@
 import { message } from "@cfmail/db/schema";
+import { Perm } from "@cfmail/shared/permissions";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { contactsRoutes } from "../../src/api/contacts.ts";
 import { applyMigrationsOnce, db, mountApp, request, resetDb } from "../support/app.ts";
-import { MAILBOX_ID, outsider, owner, seedBase, seedThread } from "../support/seed.ts";
+import {
+  grantMember,
+  MAILBOX_ID,
+  member,
+  outsider,
+  owner,
+  seedBase,
+  seedThread,
+} from "../support/seed.ts";
 
 const asOwner = () => mountApp(contactsRoutes, owner);
 
@@ -56,5 +65,13 @@ describe("contacts", () => {
     const body = (await res.json()) as Contacts;
     // Outsider owns/manages nothing, so no directory + no history.
     expect(body.contacts).toHaveLength(0);
+  });
+
+  it("gives a send-as member the address but not the history", async () => {
+    await grantMember(db(), Perm.WRITE, MAILBOX_ID);
+    await seedThread(db(), MAILBOX_ID);
+    const res = await request(mountApp(contactsRoutes, member), "GET", "/");
+    const body = (await res.json()) as Contacts;
+    expect(body.contacts.map((c) => c.address)).toEqual(["team@example.com"]);
   });
 });

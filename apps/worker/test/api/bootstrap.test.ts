@@ -1,4 +1,4 @@
-import { user } from "@cfmail/db/schema";
+import { account, user } from "@cfmail/db/schema";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bootstrapRoutes } from "../../src/api/bootstrap.ts";
@@ -49,12 +49,14 @@ describe("bootstrap", () => {
 
   it("refuses to bootstrap when users already exist (409)", async () => {
     await seedBase(db());
+    const before = await db().select().from(account);
     const res = await request(app(), "POST", "/", {
       email: "first@example.com",
       name: "First Admin",
       password: "longenough123",
     });
     expect(res.status).toBe(409);
+    expect(await db().select().from(account)).toEqual(before);
   });
 
   it("creates the first admin (and signs them in) when the table is empty", async () => {
@@ -73,6 +75,9 @@ describe("bootstrap", () => {
     expect(row?.role).toBe("admin");
     expect(row?.emailVerified).toBe(true);
     expect(row?.name).toBe("First Admin");
+    const creds = await db().select().from(account);
+    expect(creds).toHaveLength(1);
+    expect(creds[0]).toMatchObject({ providerId: "credential" });
 
     // A second bootstrap now refuses.
     const again = await request(app(), "POST", "/", {

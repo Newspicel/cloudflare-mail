@@ -4,8 +4,10 @@ import type { ParsedEmail } from "../src/mail/mime.ts";
 import {
   addrsToText,
   bodyForIndex,
+  buildMime,
   buildThreadingHeaders,
   extractUnsubscribe,
+  flattenAddrs,
   htmlToText,
   isAutoReply,
   snippet,
@@ -56,6 +58,34 @@ describe("htmlToText", () => {
   it("decodes named and numeric entities", () => {
     expect(htmlToText("a &amp; b &lt;tag&gt;")).toBe("a & b <tag>");
     expect(htmlToText("&#65;&#66;&#67;")).toBe("ABC");
+    expect(htmlToText(`a&#99999999;b&#55296;c&#0;d&#${"9".repeat(400)};e&#x110000;f`)).toBe(
+      "a�b�c�d�e�f",
+    );
+  });
+
+  it("decodes hex references and the full HTML 4 named set", () => {
+    expect(htmlToText("don&#x27;t &#X2014; Pr&uuml;fung &Auml;rger &euro;5 &mdash; &rsquo;")).toBe(
+      "don't — Prüfung Ärger €5 — ’",
+    );
+    expect(htmlToText("&AMP; &lt;&#38;lt;&gt;")).toBe("& <&lt;>");
+  });
+
+  it("leaves unknown names as written and drops invisible preheader padding", () => {
+    expect(htmlToText("a &bogus; b")).toBe("a &bogus; b");
+    expect(htmlToText("Hi&nbsp;&zwnj;&#847;&shy;&#8203;there")).toBe("Hi there");
+    expect(htmlToText("Sale&zwnj;&nbsp;&#847;&zwnj;&nbsp;&#847;&zwnj;&nbsp;now")).toBe("Sale now");
+  });
+
+  it("keeps joiners that are part of a word or an emoji", () => {
+    expect(htmlToText("<p>\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645</p>")).toBe(
+      "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+    );
+    expect(htmlToText("<p>\u{1F468}&zwj;\u{1F469}&zwj;\u{1F467}</p>")).toBe(
+      "\u{1F468}\u200d\u{1F469}\u200d\u{1F467}",
+    );
+    expect(htmlToText("\u{1F469}\u{1F3FD}&zwj;\u{1F4BB}")).toBe(
+      "\u{1F469}\u{1F3FD}\u200d\u{1F4BB}",
+    );
   });
 
   it("strips HTML comments", () => {
@@ -75,6 +105,25 @@ describe("bodyForIndex", () => {
 
   it("returns empty string when both are missing", () => {
     expect(bodyForIndex(null, null)).toBe("");
+  });
+});
+
+describe("flattenAddrs", () => {
+  it("expands groups into their members and drops address-less entries", () => {
+    expect(
+      flattenAddrs([
+        {
+          name: "Team",
+          group: [
+            { name: "A", address: "a@x.com" },
+            { name: "", address: "b@y.com" },
+          ],
+        },
+        { name: "undisclosed-recipients", group: [] },
+        { name: "", address: "c@z.com" },
+      ]),
+    ).toEqual([{ name: "A", address: "a@x.com" }, { address: "b@y.com" }, { address: "c@z.com" }]);
+    expect(flattenAddrs(undefined)).toEqual([]);
   });
 });
 
@@ -142,13 +191,13 @@ describe("buildThreadingHeaders", () => {
   });
 });
 
-describe("isAutoReply", () => {
-  const mail = (subject: string, headers: Record<string, string> = {}) =>
-    ({
-      subject,
-      headers: Object.entries(headers).map(([key, value]) => ({ key, value })),
-    }) as unknown as ParsedEmail;
+const mail = (subject: string, headers: Record<string, string> = {}) =>
+  ({
+    subject,
+    headers: Object.entries(headers).map(([key, value]) => ({ key, value })),
+  }) as unknown as ParsedEmail;
 
+describe("isAutoReply", () => {
   it("catches Exchange's out-of-office reply (auto-generated + responder subject)", () => {
     expect(
       isAutoReply(
@@ -169,5 +218,21 @@ describe("isAutoReply", () => {
   it("does not take an auto-generated notification for an auto-reply", () => {
     expect(isAutoReply(mail("Your invoice", { "auto-submitted": "auto-generated" }))).toBe(false);
     expect(isAutoReply(mail("Re: Out of office plans for next week"))).toBe(false);
+  });
+});
+
+describe("buildMime", () => {
+  // mimetext rejects a plain-string Reply-To, which used to fail every send
+  // from a mailbox with one configured (and every rule forward).
+  it("writes a Reply-To header", () => {
+    const raw = buildMime({
+      from: { name: "Team", address: "team@example.com" },
+      to: [{ address: "someone@elsewhere.test" }],
+      replyTo: "help@example.com",
+      messageId: "<m1@example.com>",
+      subject: "Hi",
+      text: "hello",
+    });
+    expect(raw).toMatch(/^Reply-To: <?help@example\.com>?\r?$/m);
   });
 });

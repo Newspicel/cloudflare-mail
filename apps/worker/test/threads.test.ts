@@ -56,42 +56,42 @@ beforeEach(async () => {
   await seed();
 });
 
+// Seed an existing thread with a stored ancestor message. `from` becomes a
+// known participant so a reply from that address corroborates the join.
+async function seedThread(opts: {
+  from: string;
+  lastMsgAt?: Date;
+  parentId?: string;
+  subject?: string;
+}): Promise<string> {
+  const threadId = crypto.randomUUID();
+  await db.insert(thread).values({
+    id: threadId,
+    mailboxId: MAILBOX_ID,
+    subject: opts.subject ?? "Hello",
+    subjectNorm: (opts.subject ?? "Hello").toLowerCase(),
+    lastMsgAt: opts.lastMsgAt ?? new Date(),
+    msgCount: 1,
+    participants: [{ address: opts.from }],
+  });
+  await db.insert(message).values({
+    id: crypto.randomUUID(),
+    mailboxId: MAILBOX_ID,
+    threadId,
+    direction: "in",
+    messageIdHdr: opts.parentId ?? "<parent@example.com>",
+    fromAddr: opts.from,
+    subject: opts.subject ?? "Hello",
+  });
+  return threadId;
+}
+
+const subjectOf = async (id: string) => {
+  const th = await db.query.thread.findFirst({ where: eq(thread.id, id) });
+  return th && `${th.subject}|${th.subjectNorm}`;
+};
+
 describe("resolveThreadId", () => {
-  // Seed an existing thread with a stored ancestor message. `from` becomes a
-  // known participant so a reply from that address corroborates the join.
-  async function seedThread(opts: {
-    from: string;
-    lastMsgAt?: Date;
-    parentId?: string;
-    subject?: string;
-  }): Promise<string> {
-    const threadId = crypto.randomUUID();
-    await db.insert(thread).values({
-      id: threadId,
-      mailboxId: MAILBOX_ID,
-      subject: opts.subject ?? "Hello",
-      subjectNorm: (opts.subject ?? "Hello").toLowerCase(),
-      lastMsgAt: opts.lastMsgAt ?? new Date(),
-      msgCount: 1,
-      participants: [{ address: opts.from }],
-    });
-    await db.insert(message).values({
-      id: crypto.randomUUID(),
-      mailboxId: MAILBOX_ID,
-      threadId,
-      direction: "in",
-      messageIdHdr: opts.parentId ?? "<parent@example.com>",
-      fromAddr: opts.from,
-      subject: opts.subject ?? "Hello",
-    });
-    return threadId;
-  }
-
-  const subjectOf = async (id: string) => {
-    const th = await db.query.thread.findFirst({ where: eq(thread.id, id) });
-    return th && `${th.subject}|${th.subjectNorm}`;
-  };
-
   it("a thread that started without a subject takes the first one a reply brings", async () => {
     const threadId = await seedThread({ from: "x@example.com", subject: "" });
     const reply = {
@@ -260,25 +260,96 @@ describe("resolveThreadId", () => {
       fromAddr: "x@example.com",
     });
     expect(b.threadId).toBe(a.threadId);
+    expect(b.joinedBySubject).toBe(true);
+  });
+
+  it("a subject-only join needs a shared participant other than the mailbox itself", async () => {
+    const threadId = crypto.randomUUID();
+    await db.insert(thread).values({
+      id: threadId,
+      mailboxId: MAILBOX_ID,
+      subject: "Invoice",
+      subjectNorm: "invoice",
+      lastMsgAt: new Date(),
+      msgCount: 1,
+      participants: [{ address: "accountant@acct.test" }, { address: "a@example.com" }],
+    });
+    const base = { mailboxId: MAILBOX_ID, subject: "Re: Invoice", fromAddr: "spam@evil.test" };
+
+    for (const own of ["a@example.com", "A+tag@Example.com"]) {
+      // eslint-disable-next-line no-await-in-loop -- each resolve may create a thread
+      const stranger = await resolveThreadId(db, {
+        ...base,
+        participants: [{ address: "spam@evil.test" }, { address: own }],
+      });
+      expect(stranger.threadId).not.toBe(threadId);
+    }
+
+    const colleague = await resolveThreadId(db, {
+      ...base,
+      fromAddr: "bob@acct.test",
+      participants: [
+        { address: "bob@acct.test" },
+        { address: "a@example.com" },
+        { address: "accountant@acct.test" },
+      ],
+    });
+    expect(colleague).toEqual({ threadId, joinedByHeader: false, joinedBySubject: true });
+  });
+
+  it("landing in an existing chain-root thread counts as a header join", async () => {
+    const input = {
+      mailboxId: MAILBOX_ID,
+      subject: "Re: List post",
+      references: ["<root@list.test>", "<post-2@list.test>"],
+      participants: [{ address: "member@list.test" }],
+      fromAddr: "member@list.test",
+    };
+    const first = await resolveThreadId(db, input);
+    expect(first.joinedByHeader).toBe(false);
+
+    const spliced = await resolveThreadId(db, {
+      ...input,
+      references: ["<root@list.test>"],
+      participants: [{ address: "spam@evil.test" }],
+      fromAddr: "spam@evil.test",
+    });
+    expect(spliced.threadId).toBe(first.threadId);
+    expect(spliced.joinedByHeader).toBe(true);
+  });
+
+  it("matches a References chain longer than D1's bound-parameter limit", async () => {
+    const threadId = await seedThread({ from: "x@example.com", parentId: "<p120@list.test>" });
+    const references = Array.from({ length: 150 }, (_, i) => `<p${i}@list.test>`);
+    const resolved = await resolveThreadId(db, {
+      mailboxId: MAILBOX_ID,
+      subject: "Re: Hello",
+      inReplyTo: "<p149@list.test>",
+      references,
+      participants: [{ address: "x@example.com" }],
+      fromAddr: "x@example.com",
+    });
+    expect(resolved.threadId).toBe(threadId);
+    expect(resolved.joinedByHeader).toBe(true);
   });
 });
 
-describe("bumpThread — trash resurfacing", () => {
-  async function seedTrashed(): Promise<string> {
-    const id = crypto.randomUUID();
-    await db.insert(thread).values({
-      id,
-      mailboxId: MAILBOX_ID,
-      subjectNorm: "hello",
-      lastMsgAt: new Date("2024-01-01T00:00:00Z"),
-      msgCount: 1,
-      participants: [{ address: "x@example.com" }],
-      trashed: true,
-      trashedAt: new Date("2024-01-01T00:00:00Z"),
-    });
-    return id;
-  }
+async function seedTrashed(): Promise<string> {
+  const id = crypto.randomUUID();
+  await db.insert(thread).values({
+    id,
+    mailboxId: MAILBOX_ID,
+    subjectNorm: "hello",
+    lastMsgAt: new Date("2024-01-01T00:00:00Z"),
+    msgCount: 1,
+    participants: [{ address: "x@example.com" }],
+    trashed: true,
+    trashedAt: new Date("2024-01-01T00:00:00Z"),
+  });
+  return id;
+}
 
+describe("bumpThread — trash resurfacing", () => {
   it("resurfaces a trashed thread when untrash is set (live delivery / reply)", async () => {
     const id = await seedTrashed();
     await bumpThread(
@@ -329,5 +400,32 @@ describe("bumpThread — trash resurfacing", () => {
     const th = (await db.query.thread.findFirst({ where: eq(thread.id, id) }))!;
     expect(th.trashed).toBe(false);
     expect(th.trashedAt).toBeNull();
+  });
+});
+
+async function seedAt(lastMsgAt: Date, msgCount: number): Promise<string> {
+  const id = crypto.randomUUID();
+  await db
+    .insert(thread)
+    .values({ id, mailboxId: MAILBOX_ID, subjectNorm: "x", lastMsgAt, msgCount });
+  return id;
+}
+
+const at = async (id: string) =>
+  (await db.query.thread.findFirst({ where: eq(thread.id, id) }))!.lastMsgAt;
+
+describe("bumpThread — lastMsgAt", () => {
+  it("never moves back when an older message is added", async () => {
+    const id = await seedAt(new Date("2024-06-01T00:00:00Z"), 2);
+    await bumpThread(db, id, new Date("2019-01-01T00:00:00Z"), [], 0);
+    expect(await at(id)).toEqual(new Date("2024-06-01T00:00:00Z"));
+    await bumpThread(db, id, new Date("2024-07-01T00:00:00Z"), [], 0);
+    expect(await at(id)).toEqual(new Date("2024-07-01T00:00:00Z"));
+  });
+
+  it("takes the first message's date over the creation placeholder", async () => {
+    const id = await seedAt(new Date(), 0);
+    await bumpThread(db, id, new Date("2019-01-01T00:00:00Z"), [], 0);
+    expect(await at(id)).toEqual(new Date("2019-01-01T00:00:00Z"));
   });
 });

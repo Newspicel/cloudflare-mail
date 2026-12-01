@@ -14,18 +14,31 @@ import {
   messageLabel,
   thread,
 } from "@cfmail/db/schema";
-import { Flag, hasFlag, setFlag } from "@cfmail/shared/flags";
+import { Flag, hasFlag } from "@cfmail/shared/flags";
 import { has, Perm, type PermBit } from "@cfmail/shared/permissions";
-import type { AddressObject, SearchFilters } from "@cfmail/shared/schemas";
+import { type ReplySource, replyAddresses } from "@cfmail/shared/reply";
+import {
+  type AddressObject,
+  normalizeMessageId,
+  type SearchFilters,
+  splitMessageIds,
+  trimReferences,
+} from "@cfmail/shared/schemas";
 import { displaySubject } from "@cfmail/shared/subject";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Env } from "../env.ts";
 import { AppError } from "../errors.ts";
-import { broadcastToUsers } from "../hub.ts";
 import { buildQuote } from "../mail/quote.ts";
 import { buildSearchQuery, type SearchRow } from "../mail/search-query.ts";
 import { sendFromMailbox } from "../mail/send.ts";
-import { recomputeThreadUnread } from "../mail/threads.ts";
+import {
+  LIVE_MSG,
+  MSG_DATE,
+  setLabel,
+  updateMessageFlags,
+  updateThreads,
+  viewFilter,
+} from "../mail/thread-ops.ts";
 import { ALL_MAILBOXES, accessibleMailboxAccess } from "../permissions.ts";
 import { enforceRateLimit } from "../rate-limit.ts";
 
@@ -93,7 +106,7 @@ export async function searchMail(env: Env, _db: DB, mbs: McpMailbox[], a: Search
     page: a.page,
   };
   if (ids.length === 0) return { hasMore: false, results: [] };
-  const { sql: stmt, binds } = buildSearchQuery(filters, ids);
+  const { sql: stmt, binds } = buildSearchQuery(filters, ids, mbs[0]!.userId);
   const res = await env.DB.prepare(stmt)
     .bind(...binds)
     .all<SearchRow>();
@@ -129,8 +142,10 @@ export async function listThreads(
   const rows = await db
     .select()
     .from(thread)
-    .where(and(inArray(thread.mailboxId, [...addressOf.keys()]), viewFilter(a.view)))
-    .orderBy(desc(thread.lastMsgAt))
+    .where(
+      and(inArray(thread.mailboxId, [...addressOf.keys()]), viewFilter(a.view, mbs[0]!.userId)),
+    )
+    .orderBy(desc(thread.lastMsgAt), desc(thread.id))
     .limit(a.limit + 1)
     .offset(a.page * a.limit);
 
@@ -164,12 +179,16 @@ export async function listThreads(
 export async function readThread(_env: Env, db: DB, s: McpMailbox, a: { threadId: string }) {
   const th = await requireThread(db, s, a.threadId);
 
-  const msgs = await db
-    .select()
-    .from(message)
-    .where(and(eq(message.threadId, th.id), eq(message.mailboxId, s.mailboxId)))
-    .orderBy(asc(message.createdAt))
-    .limit(MAX_THREAD_MESSAGES);
+  // The newest messages, in conversation order: a long thread loses its start,
+  // never the end a reply would answer.
+  const msgs = (
+    await db
+      .select()
+      .from(message)
+      .where(and(eq(message.threadId, th.id), eq(message.mailboxId, s.mailboxId)))
+      .orderBy(desc(MSG_DATE), desc(message.createdAt))
+      .limit(MAX_THREAD_MESSAGES)
+  ).toReversed();
 
   const ids = msgs.map((m) => m.id);
   const atts = ids.length
@@ -192,17 +211,19 @@ export async function readThread(_env: Env, db: DB, s: McpMailbox, a: { threadId
     trashed: th.trashed,
     spam: th.spam,
     labels: labelsByThread.get(th.id) ?? [],
-    truncated: th.msgCount > msgs.length,
+    olderOmitted: Math.max(0, th.msgCount - msgs.length),
     messages: msgs.map((m) => ({
       messageId: m.id,
       direction: m.direction,
       from: formatAddress(m.fromName, m.fromAddr),
       to: m.toAddrs.map((x) => formatAddress(x.name ?? null, x.address)),
       cc: (m.ccAddrs ?? []).map((x) => formatAddress(x.name ?? null, x.address)),
+      replyTo: (m.replyToAddrs ?? []).map((x) => formatAddress(x.name ?? null, x.address)),
       subject: m.subject,
       date: (m.receivedAt ?? m.sentAt)?.toISOString() ?? null,
       unread: !hasFlag(m.flags, Flag.SEEN),
       starred: hasFlag(m.flags, Flag.STARRED),
+      trashed: hasFlag(m.flags, Flag.TRASH),
       pgpSigned: m.pgpSigned,
       pgpEncrypted: m.pgpEncrypted,
       attachments: (attsByMessage.get(m.id) ?? [])
@@ -227,7 +248,7 @@ export async function listMailboxes(db: DB, mbs: McpMailbox[]) {
           unread: sql<number>`coalesce(sum(case when ${thread.unreadCount} > 0 then 1 else 0 end), 0)`,
         })
         .from(thread)
-        .where(and(inArray(thread.mailboxId, ids), viewFilter("inbox")))
+        .where(and(inArray(thread.mailboxId, ids), viewFilter("inbox", mbs[0]!.userId)))
         .groupBy(thread.mailboxId)
     : [];
   const byId = new Map(counts.map((c) => [c.mailboxId, c]));
@@ -287,10 +308,10 @@ export async function replyToThread(
   await enforceRateLimit(db, "send", s.userId, 60, 60 * 60 * 1000);
 
   // Reply to the newest message in the thread — the one a person would have
-  // open when they hit Reply.
+  // open when they hit Reply — preferring one that isn't in the Trash.
   const target = await db.query.message.findFirst({
     where: and(eq(message.threadId, th.id), eq(message.mailboxId, s.mailboxId)),
-    orderBy: desc(message.createdAt),
+    orderBy: [desc(LIVE_MSG), desc(MSG_DATE), desc(message.createdAt)],
   });
   if (!target) throw new AppError("not_found", "thread has no messages to reply to");
 
@@ -303,7 +324,16 @@ export async function replyToThread(
     ? await buildQuote(env, db, s.userId, { messageId: target.id, kind: "reply" })
     : undefined;
 
-  const chain = [...(target.references ?? []), target.messageIdHdr].filter((x): x is string => !!x);
+  // Stored headers are only as tidy as the sender made them: send what the
+  // REST schema would accept, the root kept when the chain is trimmed.
+  const parent = normalizeMessageId(target.messageIdHdr);
+  const prior = (target.references ?? []).flatMap((r) => {
+    const ids = splitMessageIds(r);
+    if (ids.length) return ids;
+    const one = normalizeMessageId(r);
+    return one ? [one] : [];
+  });
+  const chain = trimReferences([...prior, parent].filter((x): x is string => !!x));
   const out = await sendFromMailbox(
     env,
     db,
@@ -314,12 +344,18 @@ export async function replyToThread(
       cc: recipients.cc.length ? recipients.cc : undefined,
       subject: replySubject(target.subject),
       text: a.text,
-      inReplyTo: target.messageIdHdr ?? undefined,
+      inReplyTo: parent ?? undefined,
       references: chain.length ? chain : undefined,
     },
     quote,
   );
-  return { messageId: out.messageId, threadId: out.threadId, pgpWarning: out.pgpWarning };
+  return {
+    messageId: out.messageId,
+    threadId: out.threadId,
+    to: recipients.to.map((x) => formatAddress(x.name ?? null, x.address)),
+    cc: recipients.cc.map((x) => formatAddress(x.name ?? null, x.address)),
+    pgpWarning: out.pgpWarning,
+  };
 }
 
 export async function updateThread(
@@ -328,57 +364,17 @@ export async function updateThread(
   s: McpMailbox,
   a: { threadId: string; read?: boolean; trashed?: boolean; spam?: boolean },
 ) {
-  const th = await requireThread(db, s, a.threadId);
-
-  // Trash and spam are mutually exclusive buckets: entering one clears the
-  // other so a thread only ever shows up in a single folder (mirrors
-  // PATCH /api/threads/:id).
-  const patch: Partial<{ trashed: boolean; trashedAt: Date | null; spam: boolean }> = {};
-  if (a.trashed !== undefined) {
-    patch.trashed = a.trashed;
-    patch.trashedAt = a.trashed ? new Date() : null;
-    if (a.trashed && a.spam === undefined) patch.spam = false;
-  }
-  if (a.spam !== undefined) {
-    patch.spam = a.spam;
-    if (a.spam && a.trashed === undefined) patch.trashed = false;
-  }
-  if (Object.keys(patch).length > 0) {
-    await db.update(thread).set(patch).where(eq(thread.id, th.id));
-  }
-
-  let unreadCount = th.unreadCount;
-  if (a.read !== undefined) {
-    const seenBit = sql`${message.flags} | ${Flag.SEEN}`;
-    const clearBit = sql`${message.flags} & ${~Flag.SEEN}`;
-    await db
-      .update(message)
-      .set({ flags: a.read ? seenBit : clearBit })
-      .where(and(eq(message.threadId, th.id), eq(message.direction, "in")));
-    unreadCount = await recomputeThreadUnread(db, th.id);
-    await broadcastToUsers(env, [s.userId], {
-      type: "thread_read",
-      mailboxId: s.mailboxId,
-      threadId: th.id,
-      read: a.read,
-    });
-  }
-
-  // Everything else the hub can't infer from thread_read: peers refetch.
-  if (Object.keys(patch).length > 0) {
-    await broadcastToUsers(env, [s.userId], {
-      type: "thread_updated",
-      mailboxId: s.mailboxId,
-      threadId: th.id,
-    });
-  }
-
-  return {
-    threadId: th.id,
+  const [state] = await updateThreads({ env, db }, s, [a.threadId], {
     read: a.read,
-    trashed: patch.trashed ?? th.trashed,
-    spam: patch.spam ?? th.spam,
-    unreadCount,
+    trashed: a.trashed,
+    spam: a.spam,
+  });
+  return {
+    threadId: state!.threadId,
+    read: a.read,
+    trashed: state!.trashed,
+    spam: state!.spam,
+    unreadCount: state!.unreadCount,
   };
 }
 
@@ -388,23 +384,13 @@ export async function starMessage(
   s: McpMailbox,
   a: { messageId: string; starred: boolean },
 ) {
-  const msg = await db.query.message.findFirst({
-    where: and(eq(message.id, a.messageId), eq(message.mailboxId, s.mailboxId)),
-    columns: { id: true, flags: true, threadId: true },
-  });
-  if (!msg) throw new AppError("not_found", "message not found");
-
-  await db
-    .update(message)
-    .set({ flags: setFlag(msg.flags, Flag.STARRED, a.starred) })
-    .where(eq(message.id, msg.id));
-  await broadcastToUsers(env, [s.userId], {
-    type: "thread_updated",
-    mailboxId: s.mailboxId,
-    threadId: msg.threadId,
-  });
-
-  return { messageId: msg.id, starred: a.starred };
+  const [row] = await updateMessageFlags(
+    { env, db },
+    s,
+    [a.messageId],
+    a.starred ? { add: Flag.STARRED } : { remove: Flag.STARRED },
+  );
+  return { messageId: row!.messageId, starred: a.starred };
 }
 
 export async function setThreadLabel(
@@ -413,39 +399,13 @@ export async function setThreadLabel(
   s: McpMailbox,
   a: { threadId: string; labelName: string; attached: boolean },
 ) {
-  const th = await requireThread(db, s, a.threadId);
   const lb = await db.query.label.findFirst({
     where: and(eq(label.mailboxId, s.mailboxId), eq(label.name, a.labelName)),
     columns: { id: true, name: true },
   });
   if (!lb) throw new AppError("not_found", `no label named "${a.labelName}" in this mailbox`);
-
-  const ids = (
-    await db
-      .select({ id: message.id })
-      .from(message)
-      .where(and(eq(message.threadId, th.id), eq(message.mailboxId, s.mailboxId)))
-  ).map((m) => m.id);
-
-  if (ids.length > 0) {
-    if (a.attached) {
-      await db
-        .insert(messageLabel)
-        .values(ids.map((messageId) => ({ messageId, labelId: lb.id })))
-        .onConflictDoNothing();
-    } else {
-      await db
-        .delete(messageLabel)
-        .where(and(eq(messageLabel.labelId, lb.id), inArray(messageLabel.messageId, ids)));
-    }
-    await broadcastToUsers(env, [s.userId], {
-      type: "thread_updated",
-      mailboxId: s.mailboxId,
-      threadId: th.id,
-    });
-  }
-
-  return { threadId: th.id, label: lb.name, attached: a.attached };
+  await setLabel({ env, db }, s, lb.id, { threadId: a.threadId }, a.attached);
+  return { threadId: a.threadId, label: lb.name, attached: a.attached };
 }
 
 // ─── scope ──────────────────────────────────────────────────────────────────
@@ -554,19 +514,6 @@ async function requireThread(db: DB, s: McpMailbox, threadId: string) {
   return th;
 }
 
-function viewFilter(view: ThreadView) {
-  switch (view) {
-    case "spam":
-      return eq(thread.spam, true);
-    case "trash":
-      return eq(thread.trashed, true);
-    case "all":
-      return undefined;
-    default:
-      return and(eq(thread.trashed, false), eq(thread.spam, false));
-  }
-}
-
 async function labelsFor(db: DB, threadIds: string[]): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
   if (threadIds.length === 0) return out;
@@ -584,30 +531,15 @@ async function labelsFor(db: DB, threadIds: string[]): Promise<Map<string, strin
   return out;
 }
 
-// Who a reply goes to. A reply to inbound mail goes back to its sender; a reply
-// to our own outbound message goes to whoever it was addressed to. Reply-all
-// adds the rest of the room, never our own address.
-interface ReplyTarget {
-  direction: "in" | "out";
-  fromName: string | null;
-  fromAddr: string;
-  toAddrs: AddressObject[];
-  ccAddrs: AddressObject[] | null;
-}
-
+// Reply-all adds the rest of the room, never our own address.
 function replyRecipients(
-  target: ReplyTarget,
+  target: ReplySource,
   self: string,
   replyAll: boolean,
 ): { to: AddressObject[]; cc: AddressObject[] } {
-  const to =
-    target.direction === "in"
-      ? [{ name: target.fromName ?? undefined, address: target.fromAddr }]
-      : target.toAddrs;
+  const { to, others } = replyAddresses(target);
   const primary = dedupe(to, self, []);
   if (!replyAll) return { to: primary, cc: [] };
-
-  const others = [...(target.direction === "in" ? target.toAddrs : []), ...(target.ccAddrs ?? [])];
   return {
     to: primary,
     cc: dedupe(

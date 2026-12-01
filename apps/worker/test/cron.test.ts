@@ -1,10 +1,12 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { makeDB } from "@cfmail/db";
-import { attachment, domain, mailbox, message, thread, user } from "@cfmail/db/schema";
+import { attachment, domain, mailbox, message, reminder, thread, user } from "@cfmail/db/schema";
+import { Flag } from "@cfmail/shared/flags";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { runCron } from "../src/cron.ts";
 import type { Env } from "../src/env.ts";
+import { markMailboxPurge } from "../src/mailbox-purge.ts";
 
 const e = env as unknown as Env & { TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
 
@@ -265,6 +267,106 @@ describe("runCron — trash retention purge", () => {
       await db.query.thread.findFirst({ where: eq(thread.id, "thread-personal") }),
     ).toBeDefined();
     expect(await e.BLOBS.head(PERSONAL_RAW)).not.toBeNull();
+  });
+
+  it("purges messages trashed on their own past the window and reconciles their thread", async () => {
+    const now = new Date();
+    await seed(now);
+    const base = { mailboxId: PERSONAL_ID, threadId: "thread-personal", direction: "in" as const };
+    await db.insert(message).values([
+      {
+        ...base,
+        id: "msg-old-trash",
+        fromAddr: "s@example.com",
+        flags: Flag.TRASH,
+        trashedAt: new Date(now.getTime() - 31 * DAY),
+        rawR2Key: "raw/old-trash.eml",
+      },
+      {
+        ...base,
+        id: "msg-new-trash",
+        fromAddr: "s@example.com",
+        flags: Flag.TRASH,
+        trashedAt: new Date(now.getTime() - 5 * DAY),
+      },
+    ]);
+    await db.update(thread).set({ msgCount: 3 }).where(eq(thread.id, "thread-personal"));
+    await e.BLOBS.put("raw/old-trash.eml", "x");
+
+    await runCron(e, now);
+
+    const left = await db.query.message.findMany({
+      where: eq(message.threadId, "thread-personal"),
+      columns: { id: true },
+    });
+    expect(left.map((m) => m.id).toSorted()).toEqual(["msg-3", "msg-new-trash"]);
+    expect(await e.BLOBS.head("raw/old-trash.eml")).toBeNull();
+    expect(
+      (await db.query.thread.findFirst({ where: eq(thread.id, "thread-personal") }))?.msgCount,
+    ).toBe(2);
+  });
+});
+
+describe("runCron — reminders", () => {
+  it("fires a due reminder once and dismisses one whose user lost access", async () => {
+    const now = new Date();
+    await seed(now);
+    await db.insert(user).values({ id: "user-gone", name: "Gone", email: "gone@example.com" });
+    const due = new Date(now.getTime() - 60_000);
+    const base = { mailboxId: PERSONAL_ID, threadId: "thread-personal", kind: "manual" as const };
+    await db.insert(reminder).values([
+      { ...base, id: "rem-own", userId: OWNER_ID, remindAt: due },
+      { ...base, id: "rem-gone", userId: "user-gone", remindAt: due },
+    ]);
+
+    await runCron(e, now);
+
+    const rows = await db.query.reminder.findMany({ columns: { id: true, status: true } });
+    expect(Object.fromEntries(rows.map((r) => [r.id, r.status]))).toEqual({
+      "rem-own": "fired",
+      "rem-gone": "done",
+    });
+  });
+});
+
+describe("runCron — admin empty drain", () => {
+  it("removes only mail created by the cutoff; mail delivered during the drain survives", async () => {
+    const now = new Date();
+    await seed(now);
+    const before = new Date(now.getTime() - 60_000);
+    const after = new Date(now.getTime() + 60_000);
+    await db.update(message).set({ createdAt: before }).where(eq(message.id, "msg-3"));
+    await markMailboxPurge(db, PERSONAL_ID, "empty");
+    const marked = await db.query.mailbox.findFirst({ where: eq(mailbox.id, PERSONAL_ID) });
+    expect(marked?.pendingPurgeAt).toBeInstanceOf(Date);
+
+    // A second, older thread that got a reply after the click, and a new thread.
+    await db.insert(thread).values([
+      { id: "thread-mixed", mailboxId: PERSONAL_ID, msgCount: 2 },
+      { id: "thread-new", mailboxId: PERSONAL_ID, msgCount: 1 },
+    ]);
+    const base = { mailboxId: PERSONAL_ID, direction: "in" as const, fromAddr: "s@example.com" };
+    await db.insert(message).values([
+      { ...base, id: "mixed-old", threadId: "thread-mixed", createdAt: before },
+      { ...base, id: "mixed-new", threadId: "thread-mixed", createdAt: after },
+      { ...base, id: "new-1", threadId: "thread-new", createdAt: after },
+    ]);
+
+    await runCron(e, now);
+
+    expect(
+      await db.query.thread.findFirst({ where: eq(thread.id, "thread-personal") }),
+    ).toBeUndefined();
+    expect(await e.BLOBS.head(PERSONAL_RAW)).toBeNull();
+    const mixed = await db.query.message.findMany({ where: eq(message.threadId, "thread-mixed") });
+    expect(mixed.map((m) => m.id)).toEqual(["mixed-new"]);
+    expect(
+      (await db.query.thread.findFirst({ where: eq(thread.id, "thread-mixed") }))?.msgCount,
+    ).toBe(1);
+    expect(await db.query.message.findFirst({ where: eq(message.id, "new-1") })).toBeDefined();
+    const done = await db.query.mailbox.findFirst({ where: eq(mailbox.id, PERSONAL_ID) });
+    expect(done?.pendingPurge).toBeNull();
+    expect(done?.pendingPurgeAt).toBeNull();
   });
 });
 

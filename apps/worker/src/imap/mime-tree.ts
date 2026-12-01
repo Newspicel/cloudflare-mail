@@ -4,6 +4,8 @@
 // splitting on boundaries and recording where every header block and body
 // starts and ends. Nothing is decoded.
 
+import { bytesToString } from "./protocol.ts";
+
 export interface Header {
   name: string; // lowercase
   value: string; // unfolded
@@ -25,8 +27,6 @@ export interface MimePart {
   message: MimePart | null; // message/rfc822
   lines: number; // body line count
 }
-
-const dec = new TextDecoder("latin1");
 
 export function parseMimeTree(raw: Uint8Array, depth = 0): MimePart {
   return parsePart(raw, 0, raw.length, depth);
@@ -85,7 +85,9 @@ export function parseHeaderBlock(
       bodyStart = next;
       break;
     }
-    const line = dec.decode(raw.subarray(pos, lineEnd));
+    // Raw UTF-8 headers (RFC 6532, or just sloppy senders) decode as UTF-8 so
+    // ENVELOPE/BODYSTRUCTURE re-encode them once, not twice.
+    const line = bytesToString(raw.subarray(pos, lineEnd));
     if ((line.startsWith(" ") || line.startsWith("\t")) && lines.length) {
       lines[lines.length - 1] += line;
     } else {

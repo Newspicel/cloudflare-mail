@@ -6,7 +6,6 @@
 
 import { oauthAccessToken, oauthClient, oauthConsent, oauthRefreshToken } from "@cfmail/db/schema";
 import type { ConnectedAppListDto } from "@cfmail/shared/responses";
-import { zValidator } from "@hono/zod-validator";
 import { and, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -15,6 +14,7 @@ import { baseUrlFromRequest, mcpResource } from "../auth.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { requireUser } from "../middleware.ts";
+import { validate } from "./util.ts";
 
 export function connectedAppsRoutes() {
   return (
@@ -51,7 +51,7 @@ export function connectedAppsRoutes() {
       // CIMD client ids are URLs, so the id travels in the body, not the path.
       .post(
         "/revoke",
-        zValidator("json", z.object({ clientId: z.string().min(1).max(2048) })),
+        validate("json", z.object({ clientId: z.string().min(1).max(2048) })),
         async (c) => {
           const db = dbFromCtx(c);
           const u = c.get("user")!;
@@ -63,7 +63,7 @@ export function connectedAppsRoutes() {
           const removed = await db.delete(oauthConsent).where(mine(oauthConsent)).returning({
             id: oauthConsent.id,
           });
-          if (removed.length === 0) throw new HTTPException(404, { message: "not found" });
+          if (removed.length === 0) throw new HTTPException(404, { message: "Not found." });
           await db.batch([
             db.delete(oauthAccessToken).where(mine(oauthAccessToken)),
             db.delete(oauthRefreshToken).where(mine(oauthRefreshToken)),

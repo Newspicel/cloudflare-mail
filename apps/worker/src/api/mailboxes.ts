@@ -9,7 +9,6 @@ import {
   mailboxSpamUsage,
   message,
   thread,
-  threadFolder,
   user,
 } from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
@@ -27,17 +26,18 @@ import {
   createMailbox,
   grantMember,
   importPgpKey,
+  normalizeMessageId,
   type PgpMode,
   updateMailboxSettings,
   verifyContactKey,
 } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
-import { and, count, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { getOrCreatePgpMasterKey } from "../config.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
+import { wrapUnique } from "../errors.ts";
 import { materializeInvites } from "../invites.ts";
 import { ingestRaw, MAX_EMAIL_BYTES } from "../mail/ingest.ts";
 import { bodyForIndex, parseMime } from "../mail/mime.ts";
@@ -48,10 +48,12 @@ import {
   readPublicKeyInfo,
   wrapSecret,
 } from "../mail/pgp.ts";
+import { activeFor, hasMessage, recountUnread, UNREAD_THREAD } from "../mail/thread-ops.ts";
 import { authorizeMailboxCreate } from "../mailbox-access.ts";
 import { markMailboxPurge } from "../mailbox-purge.ts";
 import { requireUser } from "../middleware.ts";
-import { mailboxNotDeletePending, mailboxNotPurging, requirePerm } from "../permissions.ts";
+import { mailboxNotDeletePending, requirePerm } from "../permissions.ts";
+import { validate } from "./util.ts";
 
 export function mailboxesRoutes() {
   // Suppress unused-import warning from tree-shaking of `or`.
@@ -126,16 +128,18 @@ export function mailboxesRoutes() {
         ? await db
             .select({ mailboxId: thread.mailboxId, c: count() })
             .from(thread)
-            // Join the mailbox so an empty-pending one reads as zero unread at once.
+            // Join the mailbox so an empty-pending one counts only mail delivered
+            // after the cutoff, as its thread list shows (threads.ts).
             .innerJoin(mailbox, eq(thread.mailboxId, mailbox.id))
             .where(
               and(
                 inArray(thread.mailboxId, ids),
-                mailboxNotPurging,
-                eq(thread.trashed, false),
-                eq(thread.spam, false),
-                gt(thread.unreadCount, 0),
-                sql`not exists (select 1 from ${threadFolder} where ${threadFolder.threadId} = ${thread.id} and ${threadFolder.userId} = ${u.id})`,
+                or(
+                  isNull(mailbox.pendingPurge),
+                  hasMessage(gt(message.createdAt, mailbox.pendingPurgeAt)),
+                ),
+                activeFor(u.id),
+                UNREAD_THREAD,
               ),
             )
             .groupBy(thread.mailboxId)
@@ -151,7 +155,7 @@ export function mailboxesRoutes() {
       } satisfies MailboxListDto);
     })
 
-    .post("/", zValidator("json", createMailbox), async (c) => {
+    .post("/", validate("json", createMailbox), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const body = c.req.valid("json");
@@ -159,22 +163,29 @@ export function mailboxesRoutes() {
       if (body.type === "service") {
         throw new HTTPException(400, { message: "service mailboxes are created from Admin" });
       }
+      // Only /api/temp sets the expiry the cron reaps; a temp without one would
+      // live forever, and an expiry on any other kind would bounce mail for good.
+      if (body.type === "temp") {
+        throw new HTTPException(400, { message: "temp mailboxes are created via /api/temp" });
+      }
       await authorizeMailboxCreate(db, u, body.domainId, body.type);
 
       const id = crypto.randomUUID();
-      const expiresAt = body.ttlSeconds ? new Date(Date.now() + body.ttlSeconds * 1000) : null;
 
-      await db.insert(mailbox).values({
-        id,
-        domainId: body.domainId,
-        localPart: body.localPart.toLowerCase(),
-        displayName: body.displayName ?? null,
-        type: body.type,
-        ownerUserId: u.id,
-        signature: body.signature ?? null,
-        replyTo: body.replyTo ?? null,
-        expiresAt,
-      });
+      await wrapUnique(
+        () =>
+          db.insert(mailbox).values({
+            id,
+            domainId: body.domainId,
+            localPart: body.localPart.toLowerCase(),
+            displayName: body.displayName ?? null,
+            type: body.type,
+            ownerUserId: u.id,
+            signature: body.signature ?? null,
+            replyTo: body.replyTo ?? null,
+          }),
+        "address already in use",
+      );
 
       return c.json({ id }, 201);
     })
@@ -184,70 +195,10 @@ export function mailboxesRoutes() {
       const u = c.get("user")!;
       const id = c.req.param("id");
       await requirePerm(db, u.id, id, Perm.READ);
-      const mb = await db.query.mailbox.findFirst({
-        where: eq(mailbox.id, id),
-        columns: {
-          id: true,
-          displayName: true,
-          signature: true,
-          replyTo: true,
-          type: true,
-          spamFilter: true,
-          spamAiTokenCap: true,
-          aiFeatures: true,
-          aiTokenCap: true,
-          pgpMode: true,
-          pgpFingerprint: true,
-          pgpPublicKey: true,
-          pgpAutoFetch: true,
-          excludeFromAll: true,
-        },
-      });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
-      const [usage, aiUsage] = await Promise.all([
-        db.query.mailboxSpamUsage.findFirst({
-          where: eq(mailboxSpamUsage.mailboxId, id),
-          columns: { period: true, calls: true, tokensIn: true, tokensOut: true },
-        }),
-        db.query.mailboxAiUsage.findFirst({
-          where: eq(mailboxAiUsage.mailboxId, id),
-          columns: { period: true, calls: true, tokensIn: true, tokensOut: true },
-        }),
-      ]);
-      return c.json({
-        id: mb.id,
-        type: mb.type,
-        displayName: mb.displayName,
-        signature: mb.signature,
-        replyTo: mb.replyTo,
-        spamFilter: mb.spamFilter,
-        spamAiTokenCap: mb.spamAiTokenCap,
-        spamUsage: usage
-          ? {
-              period: usage.period,
-              calls: usage.calls,
-              tokens: usage.tokensIn + usage.tokensOut,
-            }
-          : null,
-        aiFeatures: mb.aiFeatures,
-        aiTokenCap: mb.aiTokenCap,
-        aiUsage: aiUsage
-          ? {
-              period: aiUsage.period,
-              calls: aiUsage.calls,
-              tokens: aiUsage.tokensIn + aiUsage.tokensOut,
-            }
-          : null,
-        pgpMode: mb.pgpMode,
-        pgpFingerprint: mb.pgpFingerprint,
-        pgpPublicKey: mb.pgpPublicKey,
-        pgpConfigured: Boolean(mb.pgpPublicKey),
-        pgpAutoFetch: mb.pgpAutoFetch,
-        excludeFromAll: mb.excludeFromAll,
-      } satisfies MailboxSettingsDto);
+      return c.json(await loadSettings(db, id));
     })
 
-    .patch("/:id/settings", zValidator("json", updateMailboxSettings), async (c) => {
+    .patch("/:id/settings", validate("json", updateMailboxSettings), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const id = c.req.param("id");
@@ -258,7 +209,7 @@ export function mailboxesRoutes() {
         where: eq(mailbox.id, id),
         columns: { type: true, pgpPublicKey: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "temp") {
         throw new HTTPException(400, { message: "temp mailboxes are not editable" });
       }
@@ -295,10 +246,10 @@ export function mailboxesRoutes() {
       if (body.excludeFromAll !== undefined) {
         patch.excludeFromAll = body.excludeFromAll;
       }
-      if (Object.keys(patch).length === 0) return c.json({ ok: true });
-
-      await db.update(mailbox).set(patch).where(eq(mailbox.id, id));
-      return c.json({ ok: true });
+      if (Object.keys(patch).length > 0) {
+        await db.update(mailbox).set(patch).where(eq(mailbox.id, id));
+      }
+      return c.json(await loadSettings(db, id));
     })
 
     // ─── Gateway PGP key management (owner, Perm.MANAGE) ──────────────────────
@@ -321,7 +272,7 @@ export function mailboxesRoutes() {
     })
 
     // Import an existing armored private key. Re-wrapped under our own passphrase.
-    .post("/:id/pgp/import", zValidator("json", importPgpKey), async (c) => {
+    .post("/:id/pgp/import", validate("json", importPgpKey), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const id = c.req.param("id");
@@ -394,7 +345,7 @@ export function mailboxesRoutes() {
       } satisfies ContactKeysDto);
     })
 
-    .post("/:id/contacts", zValidator("json", addContactKey), async (c) => {
+    .post("/:id/contacts", validate("json", addContactKey), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const id = c.req.param("id");
@@ -439,7 +390,7 @@ export function mailboxesRoutes() {
 
     // Mark a contact key verified/unverified — the owner confirming a fingerprint
     // out-of-band. Lifts an auto-captured (tofu/wkd) key to fully trusted.
-    .patch("/:id/contacts/:contactId", zValidator("json", verifyContactKey), async (c) => {
+    .patch("/:id/contacts/:contactId", validate("json", verifyContactKey), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const id = c.req.param("id");
@@ -478,7 +429,7 @@ export function mailboxesRoutes() {
         where: eq(mailbox.id, id),
         columns: { id: true, localPart: true, domainId: true, type: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "service") {
         throw new HTTPException(400, { message: "cannot import into a service mailbox" });
       }
@@ -499,9 +450,13 @@ export function mailboxesRoutes() {
       if (isEmpty) return c.json({ skipped: true });
 
       // Dedup by Message-ID within this mailbox so re-importing is idempotent.
+      // Rows from before ingest normalized the id still hold the raw header.
       if (parsed.messageId) {
+        const ids = [
+          ...new Set([parsed.messageId, normalizeMessageId(parsed.messageId) ?? parsed.messageId]),
+        ];
         const dup = await db.query.message.findFirst({
-          where: and(eq(message.mailboxId, id), eq(message.messageIdHdr, parsed.messageId)),
+          where: and(eq(message.mailboxId, id), inArray(message.messageIdHdr, ids)),
           columns: { id: true },
         });
         if (dup) return c.json({ duplicate: true });
@@ -543,12 +498,18 @@ export function mailboxesRoutes() {
         spam: null,
       });
 
-      // Trash and spam are thread-level, mutually-exclusive buckets (see threads.ts).
-      if (wantTrash || wantSpam) {
+      // A deleted message is trashed on its own, not its thread: it often joins a
+      // conversation whose other messages are live. Retention counts from now, not
+      // from its (often years-old) Date header. Spam is thread-wide, so it only
+      // files a thread this message started.
+      if (wantTrash) {
         await db
-          .update(thread)
-          .set({ trashed: wantTrash, trashedAt: wantTrash ? when : null, spam: wantSpam })
-          .where(eq(thread.id, result.threadId));
+          .update(message)
+          .set({ flags: sql`${message.flags} | ${Flag.TRASH}`, trashedAt: new Date() })
+          .where(eq(message.id, result.messageId));
+        await recountUnread(db, [result.threadId]);
+      } else if (wantSpam && result.isNewThread) {
+        await db.update(thread).set({ spam: true }).where(eq(thread.id, result.threadId));
       }
 
       return c.json({ messageId: result.messageId, threadId: result.threadId, duplicate: false });
@@ -562,8 +523,9 @@ export function mailboxesRoutes() {
         where: eq(mailbox.id, id),
         columns: { ownerUserId: true },
       });
-      if (!mb) throw new HTTPException(404, { message: "not found" });
-      if (mb.ownerUserId !== u.id) throw new HTTPException(403, { message: "owner only" });
+      if (!mb) throw new HTTPException(404, { message: "Not found." });
+      if (mb.ownerUserId !== u.id)
+        throw new HTTPException(403, { message: "Only the mailbox owner can do that." });
       // Mark for background purge; the cron drains threads/blobs, then drops the
       // row. The mailbox reads as gone immediately (mailboxNotDeletePending).
       await markMailboxPurge(db, id, "delete");
@@ -588,12 +550,19 @@ export function mailboxesRoutes() {
       return c.json({ members: rows } satisfies MailboxMembersDto);
     })
 
-    .post("/:id/members", zValidator("json", grantMember), async (c) => {
+    .post("/:id/members", validate("json", grantMember), async (c) => {
       const db = dbFromCtx(c);
       const u = c.get("user")!;
       const id = c.req.param("id");
       const body = c.req.valid("json");
       await requirePerm(db, u.id, id, Perm.MANAGE);
+      const mb = await db.query.mailbox.findFirst({
+        where: eq(mailbox.id, id),
+        columns: { type: true },
+      });
+      if (mb?.type !== "group") {
+        throw new HTTPException(400, { message: "only group mailboxes can be shared" });
+      }
 
       let perms = 0;
       if (body.read) perms = grant(perms, Perm.READ);
@@ -664,12 +633,77 @@ export function mailboxesRoutes() {
 
 // Load a mailbox for PGP key ops and resolve its full address. Rejects temp
 // mailboxes (no durable identity to bind a key to).
+// The settings document both GET and PATCH answer with.
+async function loadSettings(db: DB, id: string): Promise<MailboxSettingsDto> {
+  const mb = await db.query.mailbox.findFirst({
+    where: eq(mailbox.id, id),
+    columns: {
+      id: true,
+      displayName: true,
+      signature: true,
+      replyTo: true,
+      type: true,
+      spamFilter: true,
+      spamAiTokenCap: true,
+      aiFeatures: true,
+      aiTokenCap: true,
+      pgpMode: true,
+      pgpFingerprint: true,
+      pgpPublicKey: true,
+      pgpAutoFetch: true,
+      excludeFromAll: true,
+    },
+  });
+  if (!mb) throw new HTTPException(404, { message: "Not found." });
+  const [usage, aiUsage] = await Promise.all([
+    db.query.mailboxSpamUsage.findFirst({
+      where: eq(mailboxSpamUsage.mailboxId, id),
+      columns: { period: true, calls: true, tokensIn: true, tokensOut: true },
+    }),
+    db.query.mailboxAiUsage.findFirst({
+      where: eq(mailboxAiUsage.mailboxId, id),
+      columns: { period: true, calls: true, tokensIn: true, tokensOut: true },
+    }),
+  ]);
+  return {
+    id: mb.id,
+    type: mb.type,
+    displayName: mb.displayName,
+    signature: mb.signature,
+    replyTo: mb.replyTo,
+    spamFilter: mb.spamFilter,
+    spamAiTokenCap: mb.spamAiTokenCap,
+    spamUsage: usage
+      ? {
+          period: usage.period,
+          calls: usage.calls,
+          tokens: usage.tokensIn + usage.tokensOut,
+        }
+      : null,
+    aiFeatures: mb.aiFeatures,
+    aiTokenCap: mb.aiTokenCap,
+    aiUsage: aiUsage
+      ? {
+          period: aiUsage.period,
+          calls: aiUsage.calls,
+          tokens: aiUsage.tokensIn + aiUsage.tokensOut,
+        }
+      : null,
+    pgpMode: mb.pgpMode,
+    pgpFingerprint: mb.pgpFingerprint,
+    pgpPublicKey: mb.pgpPublicKey,
+    pgpConfigured: Boolean(mb.pgpPublicKey),
+    pgpAutoFetch: mb.pgpAutoFetch,
+    excludeFromAll: mb.excludeFromAll,
+  };
+}
+
 async function loadPgpTarget(db: DB, id: string) {
   const mb = await db.query.mailbox.findFirst({
     where: eq(mailbox.id, id),
     columns: { id: true, localPart: true, domainId: true, displayName: true, type: true },
   });
-  if (!mb) throw new HTTPException(404, { message: "not found" });
+  if (!mb) throw new HTTPException(404, { message: "Not found." });
   if (mb.type === "temp") throw new HTTPException(400, { message: "temp mailboxes can't use PGP" });
   const dom = await db.query.domain.findFirst({
     where: eq(domain.id, mb.domainId),

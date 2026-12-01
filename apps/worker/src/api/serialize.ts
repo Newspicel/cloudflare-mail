@@ -28,6 +28,7 @@ export function serializeMessage(
     receivedAt: r.receivedAt?.toISOString() ?? null,
     sentAt: r.sentAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(),
+    trashedAt: r.trashedAt?.toISOString() ?? null,
     pgpKey: pgpKey ?? null,
   };
 }

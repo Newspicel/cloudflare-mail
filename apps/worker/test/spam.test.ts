@@ -124,6 +124,22 @@ describe("evaluateSpam — heuristics (standard)", () => {
     expect(r.score).toBeGreaterThanOrEqual(5);
     expect(r.verdict).toBe("spam");
   });
+
+  it("matches spam phrases as whole words, not inside contractions or other words", async () => {
+    const r = await evalStandard(
+      parsed({ text: "I wonder if you won't make it — contact now, or you wonder later." }),
+    );
+    expect(r.reasons.join(" ")).not.toMatch(/phrasing/);
+  });
+
+  it("reads an HTML-only body as text, not its stylesheet", async () => {
+    const p = parsed({
+      html: "<html><head><style>.bitcoin-badge{color:red}</style></head><body><p>Hi there</p></body></html>",
+    });
+    (p as { text?: string }).text = undefined;
+    const r = await evalStandard(p);
+    expect(r.reasons.join(" ")).not.toMatch(/phrasing/);
+  });
 });
 
 describe("parseAiResponse", () => {
@@ -174,10 +190,20 @@ describe("evaluateSpam — Spamhaus DQS", () => {
     expect(r.reasons.join(" ")).not.toMatch(/Spamhaus/);
   });
 
-  it("refuses a DBL-listed sender domain even when DMARC passes", async () => {
+  it("scores but does not refuse a DBL-listed sender domain when DMARC passes", async () => {
     stubDoh({ "elsewhere.com/dbl": ["127.0.1.4"] });
     const r = await evalStandard(
       parsed({ authResults: "mx; spf=pass; dkim=pass; dmarc=pass" }),
+      dbWithDqsKey(DQS_KEY),
+    );
+    expect(r).toMatchObject({ verdict: "suspicious", score: 4, reject: null });
+    expect(r.reasons.join(" ")).toMatch(/sender domain \(elsewhere\.com\) is listed.*phishing/i);
+  });
+
+  it("refuses a DBL-listed sender domain when DMARC fails", async () => {
+    stubDoh({ "elsewhere.com/dbl": ["127.0.1.4"] });
+    const r = await evalStandard(
+      parsed({ authResults: "mx; spf=fail; dkim=fail; dmarc=fail" }),
       dbWithDqsKey(DQS_KEY),
     );
     expect(r.verdict).toBe("spam");
@@ -229,6 +255,23 @@ describe("evaluateSpam — Spamhaus DQS", () => {
     expect(r.reject).toBeNull();
     expect(r.score).toBe(4); // 2 no-DMARC + 2 PBL
     expect(r.verdict).toBe("suspicious");
+  });
+
+  it("scores but does not refuse an XBL hit behind a clean connecting host", async () => {
+    stubDoh({ "52.18.209.93/zen": ["127.0.0.4"] });
+    const r = await evalStandard(
+      parsed({
+        authResults: "mx; spf=pass; dkim=none; dmarc=none",
+        received: [
+          "from smtp.provider.example (smtp.provider.example [1.2.3.4]) by mx.cloudflare.net",
+          "from [192.168.1.5] (p5dd.dip0.t-ipconnect.de [93.209.18.52]) by smtp.provider.example",
+        ],
+      }),
+      dbWithDqsKey(DQS_KEY),
+    );
+    expect(r.reject).toBeNull();
+    expect(r.score).toBe(6); // 2 no-DMARC + 4 XBL
+    expect(r.reasons.join(" ")).toMatch(/sending IP \(93\.209\.18\.52\).*compromised/);
   });
 
   it("leaves authenticated mail from unlisted domains clean", async () => {
@@ -327,23 +370,91 @@ describe("evaluateSpam — Spamhaus DQS", () => {
     expect(asked()).toContain(`dbl-dqs.blt.spamhaus.net.${DQS_KEY}.dbl.dq.spamhaus.net`);
     expect(asked()).toContain(`spamhaus.net.${DQS_KEY}.dbl.dq.spamhaus.net`);
     expect(r.reasons.join(" ")).toMatch(/sender domain \(dbl-dqs\.blt\.spamhaus\.net\)/);
-    expect(r.reject).toMatch(/dbl-dqs\.blt\.spamhaus\.net is listed by Spamhaus \(DBL\)/);
+    // A listed sender subdomain only scores, whatever the DMARC result.
+    expect(r).toMatchObject({ score: 4, reject: null });
   });
 
-  it("checks the EHLO name the relay gave", async () => {
-    stubDoh({ "zrd-dqs.blt.spamhaus.net/zrd": ["127.0.2.2"] });
+  for (const [dmarc, reject] of [
+    ["pass", null],
+    ["fail", /zrd-dqs\.blt\.spamhaus\.net is listed by Spamhaus \(ZRD\)/],
+  ] as const) {
+    it(`checks the EHLO name the relay gave (dmarc=${dmarc})`, async () => {
+      stubDoh({ "zrd-dqs.blt.spamhaus.net/zrd": ["127.0.2.2"] });
+      const r = await evalStandard(
+        parsed({
+          authResults: `mx; spf=${dmarc}; dkim=${dmarc}; dmarc=${dmarc}`,
+          from: "test@unlisted.blt.spamhaus.net",
+          received: [
+            "from zrd-dqs.blt.spamhaus.net (unknown [199.168.89.101]) by mx.cloudflare.net",
+          ],
+        }),
+        dbWithDqsKey(DQS_KEY),
+      );
+      expect(r.reasons.join(" ")).toMatch(
+        /identified itself as zrd-dqs\.blt\.spamhaus\.net, first seen 2 hours ago/,
+      );
+      if (reject) expect(r.reject).toMatch(reject);
+      else expect(r).toMatchObject({ score: 2, reject: null });
+    });
+  }
+
+  it("still checks the EHLO domain after two sender subdomains", async () => {
+    const asked = stubDoh({ "spam3.com/dbl": ["127.0.1.2"] });
+    const r = await evaluateSpam(fakeEnv, dbWithDqsKey(DQS_KEY), {
+      mailboxId: "m1",
+      level: "standard",
+      aiTokenCap: null,
+      parsed: parsed({
+        authResults: "mx; spf=fail; dkim=fail; dmarc=fail",
+        from: "x@news.spam2.com",
+        received: ["from mx.spam3.com (unknown [199.168.89.101]) by mx.cloudflare.net"],
+      }),
+      fromEnvelope: "bounce@b.spam1.com",
+    });
+    expect(asked()).toContain(`spam3.com.${DQS_KEY}.dbl.dq.spamhaus.net`);
+    expect(r.reject).toMatch(/^spam3\.com is listed by Spamhaus \(DBL\)/);
+  });
+
+  it("applies the EHLO rule to a name that is both the sender's and the relay's", async () => {
+    stubDoh({ "mail.spam.com/dbl": ["127.0.1.2"] });
     const r = await evalStandard(
       parsed({
-        authResults: "mx; spf=pass; dkim=pass; dmarc=pass",
-        from: "test@unlisted.blt.spamhaus.net",
-        received: ["from zrd-dqs.blt.spamhaus.net (unknown [199.168.89.101]) by mx.cloudflare.net"],
+        authResults: "mx; spf=fail; dkim=fail; dmarc=fail",
+        from: "x@mail.spam.com",
+        received: ["from mail.spam.com (unknown [199.168.89.101]) by mx.cloudflare.net"],
       }),
       dbWithDqsKey(DQS_KEY),
     );
-    expect(r.reasons.join(" ")).toMatch(
-      /identified itself as zrd-dqs\.blt\.spamhaus\.net, first seen 2 hours ago/,
-    );
-    expect(r.reject).toMatch(/zrd-dqs\.blt\.spamhaus\.net is listed by Spamhaus \(ZRD\)/);
+    expect(r.reasons.join(" ")).toMatch(/identified itself as mail\.spam\.com/);
+    expect(r.reject).toMatch(/^mail\.spam\.com is listed by Spamhaus \(DBL\)/);
+  });
+
+  it("looks up the links in an HTML-only body, not its DOCTYPE or namespaces", async () => {
+    const asked = stubDoh({ "phish.example/dbl": ["127.0.1.4"] });
+    const html =
+      '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" ' +
+      '"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">' +
+      '<html xmlns="http://www.w3.org/1999/xhtml"><head>' +
+      '<link href="https://fonts.googleapis.com/css?family=Roboto&amp;display=swap" rel="stylesheet">' +
+      '</head><body><a href="https://login.phish.example/x?a=1&amp;b=2">Sign in</a></body></html>';
+    const p = parsed({ authResults: "mx; spf=pass; dkim=pass; dmarc=pass", html });
+    (p as { text?: string }).text = undefined;
+    const r = await evalStandard(p, dbWithDqsKey(DQS_KEY));
+    expect(asked().join(" ")).not.toMatch(/w3\.org/);
+    expect(r.reasons.join(" ")).toMatch(/links to phish\.example/);
+  });
+
+  it.each([
+    '<a/href="https://login.phish.example/x">Sign in</a>',
+    '<a title="x"href="https://login.phish.example/x">Sign in</a>',
+    '<form action="https://login.phish.example/x"><input type="submit"></form>',
+    "<p>Copy https://login.phish.example/x into your browser.</p>",
+  ])("looks up the link in HTML-only %s", async (html) => {
+    stubDoh({ "phish.example/dbl": ["127.0.1.4"] });
+    const p = parsed({ authResults: "mx; spf=pass; dkim=pass; dmarc=none", html });
+    (p as { text?: string }).text = undefined;
+    const r = await evalStandard(p, dbWithDqsKey(DQS_KEY));
+    expect(r.reasons.join(" ")).toMatch(/links to phish\.example/);
   });
 
   it("makes no DQS query at the auth level", async () => {
@@ -435,6 +546,19 @@ describe("evaluateSpam — content scanning", () => {
     expect(r.score).toBe(6);
     expect(r.reasons.join(" ")).toMatch(/scammer@hbltest\.com has been seen in spam/);
     expect(r.reasons.join(" ")).toMatch(/crypto address 0x0123/i);
+  });
+
+  it("hashes an HTML link with its &amp; decoded", async () => {
+    const hash = await hblHash("www.hbltest.com/test?a=1&b=2");
+    stubDoh({ [`${hash}._url/hbl`]: ["127.0.3.30"] });
+    const r = await evalStandard(
+      parsed({
+        authResults: authed,
+        html: '<html xmlns="http://www.w3.org/1999/xhtml"><a href="https://www.hbltest.com/test?a=1&amp;b=2">go</a>',
+      }),
+      dbWithDqsKey(DQS_KEY, true),
+    );
+    expect(r.score).toBe(3);
   });
 
   it("makes no HBL query when the key's plan does not include it", async () => {

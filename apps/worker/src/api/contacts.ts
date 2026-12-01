@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { requireUser } from "../middleware.ts";
+import { accessibleMailboxIds } from "../permissions.ts";
 
 // Recipient suggestions for the composer: addresses of the mailboxes the user
 // can access plus addresses seen in their history. Everything is scoped to
@@ -48,7 +49,12 @@ export function contactsRoutes() {
           .innerJoin(domain, eq(mailbox.domainId, domain.id))
           .where(inArray(mailbox.id, accessibleIds));
         for (const m of dirRows) add(`${m.localPart}@${m.domainName}`, m.displayName);
+      }
 
+      // History only from mailboxes the user can read: a send-as (WRITE-only)
+      // member still gets the address above, never its correspondents.
+      const readable = await accessibleMailboxIds(db, u.id);
+      if (readable.length) {
         const msgs = await db
           .select({
             fromAddr: message.fromAddr,
@@ -58,7 +64,7 @@ export function contactsRoutes() {
             bccAddrs: message.bccAddrs,
           })
           .from(message)
-          .where(inArray(message.mailboxId, accessibleIds))
+          .where(inArray(message.mailboxId, readable))
           .orderBy(desc(message.createdAt))
           .limit(1000);
         for (const m of msgs) {

@@ -1,4 +1,4 @@
-import { appPassword } from "@cfmail/db/schema";
+import { appPassword, user } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -134,5 +134,36 @@ describe("loginWithAppPassword", () => {
     }
     expect(err).toBeInstanceOf(AppError);
     expect((err as AppError).code).toBe("rate_limited");
+  });
+
+  it("successful logins don't count, and another IP's failures don't lock the owner out", async () => {
+    const { body } = await create();
+    for (let i = 0; i < 12; i++) {
+      // eslint-disable-next-line no-await-in-loop -- counting attempts in order
+      const ok = await loginWithAppPassword(db(), "team@example.com", body.password, "10.0.0.1");
+      expect(ok).not.toBeNull();
+    }
+    for (let i = 0; i < 10; i++) {
+      // eslint-disable-next-line no-await-in-loop -- counting attempts in order
+      await loginWithAppPassword(db(), "team@example.com", "wrong", "10.6.6.6").catch(() => null);
+    }
+    expect(
+      await loginWithAppPassword(db(), "team@example.com", body.password, "10.0.0.1"),
+    ).not.toBeNull();
+  });
+
+  it("refuses a banned user's app password", async () => {
+    const { body } = await create();
+    await db().update(user).set({ banned: true }).where(eq(user.id, owner.id));
+    await expect(
+      loginWithAppPassword(db(), "team@example.com", body.password, null),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    await db()
+      .update(user)
+      .set({ banExpires: new Date(Date.now() - 1000) })
+      .where(eq(user.id, owner.id));
+    expect(
+      await loginWithAppPassword(db(), "team@example.com", body.password, null),
+    ).not.toBeNull();
   });
 });

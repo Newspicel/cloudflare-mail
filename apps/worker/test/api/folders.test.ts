@@ -2,10 +2,13 @@ import { Perm } from "@cfmail/shared/permissions";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { foldersRoutes } from "../../src/api/folders.ts";
 import { applyMigrationsOnce, db, mountApp, request, resetDb } from "../support/app.ts";
+import { captureHub } from "../support/hub.ts";
 import {
   grantMember,
   MAILBOX_ID,
   member,
+  OTHER_MAILBOX_ID,
+  OWNER_ID,
   outsider,
   owner,
   seedBase,
@@ -101,11 +104,62 @@ describe("folders", () => {
     expect(ok.status).toBe(200);
   });
 
+  it("files more threads than one D1 statement can bind", async () => {
+    const id = await makeFolder("Bulk");
+    const threadIds: string[] = [];
+    // eslint-disable-next-line no-await-in-loop -- seeds stay under the bind cap
+    for (let i = 0; i < 60; i++) threadIds.push((await seedThread(db())).threadId);
+    const res = await request(asOwner(), "POST", `/${id}/threads`, { threadIds });
+    expect(res.status).toBe(200);
+    const listed = await request(asOwner(), "GET", `/${id}/threads?limit=200`);
+    expect(((await listed.json()) as { threads: unknown[] }).threads).toHaveLength(60);
+  });
+
+  it("files nothing when one thread is in a mailbox the user can't read", async () => {
+    await grantMember(db(), Perm.READ);
+    const memberApp = mountApp(foldersRoutes, member);
+    const { id } = (await (await request(memberApp, "POST", "/", { name: "M" })).json()) as {
+      id: string;
+    };
+    const readable = await seedThread(db());
+    const hidden = await seedThread(db(), OTHER_MAILBOX_ID);
+    const res = await request(memberApp, "POST", `/${id}/threads`, {
+      threadIds: [readable.threadId, hidden.threadId],
+    });
+    expect(res.status).toBe(403);
+    const listed = await request(memberApp, "GET", `/${id}/threads`);
+    expect(((await listed.json()) as { threads: unknown[] }).threads).toHaveLength(0);
+  });
+
+  it("clamps a bad limit instead of failing or dumping everything", async () => {
+    const id = await makeFolder("Lim");
+    const { threadId } = await seedThread(db());
+    await request(asOwner(), "POST", `/${id}/threads`, { threadIds: [threadId] });
+    const bodies = await Promise.all(
+      ["0", "-1", "abc", "1.5"].map(async (limit) => {
+        const res = await request(asOwner(), "GET", `/${id}/threads?limit=${limit}`);
+        expect(res.status).toBe(200);
+        return (await res.json()) as { threads: unknown[] };
+      }),
+    );
+    for (const body of bodies) expect(body.threads).toHaveLength(1);
+  });
+
   it("excludes trashed and spam threads from folder listings", async () => {
     const id = await makeFolder("Box");
     const { threadId } = await seedThread(db(), MAILBOX_ID, { trashed: true });
     await request(asOwner(), "POST", `/${id}/threads`, { threadIds: [threadId] });
     const listed = await request(asOwner(), "GET", `/${id}/threads`);
     expect(((await listed.json()) as { threads: unknown[] }).threads).toHaveLength(0);
+  });
+
+  it("tells the user's streams when deleting a folder puts its threads back", async () => {
+    const id = await makeFolder("Box");
+    const { threadId } = await seedThread(db());
+    await request(asOwner(), "POST", `/${id}/threads`, { threadIds: [threadId] });
+    const events = await captureHub([OWNER_ID], async () => {
+      expect((await request(asOwner(), "DELETE", `/${id}`)).status).toBe(204);
+    });
+    expect(events[OWNER_ID]).toEqual([{ type: "thread_updated", mailboxId: MAILBOX_ID, threadId }]);
   });
 });

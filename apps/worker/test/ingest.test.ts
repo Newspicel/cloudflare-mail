@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../src/env.ts";
 import { ingestRaw, isAuthenticated } from "../src/mail/ingest.ts";
+import { parseMime } from "../src/mail/mime.ts";
 import type { SpamEvaluation } from "../src/mail/spam.ts";
 
 const e = env as unknown as Env & { TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
@@ -141,6 +142,16 @@ describe("ingestRaw — inbound import", () => {
   });
 });
 
+describe("ingestRaw — trash flag", () => {
+  it("stamps trashedAt on a message stored already trashed, and only then", async () => {
+    await ingestRaw(e, db, importOpts({ flags: Flag.TRASH }));
+    await ingestRaw(e, db, importOpts({ raw: eml({ subject: "Other" }) }));
+    const rows = await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) });
+    expect(rows.find((r) => r.flags & Flag.TRASH)?.trashedAt).toBeInstanceOf(Date);
+    expect(rows.find((r) => !(r.flags & Flag.TRASH))?.trashedAt).toBeNull();
+  });
+});
+
 describe("ingestRaw — outbound import", () => {
   it("stores an outbound message with sentAt and never bumps unread", async () => {
     await ingestRaw(
@@ -233,17 +244,17 @@ describe("ingestRaw — attachments", () => {
   });
 });
 
+async function trashThe(threadId: string): Promise<void> {
+  await db
+    .update(thread)
+    .set({ trashed: true, trashedAt: new Date() })
+    .where(eq(thread.id, threadId));
+}
+
 describe("ingestRaw — trashed thread resurfacing", () => {
   // Ingest two messages that thread together via the subject window. Recent
   // dates keep the thread inside the 7-day window so the second joins it.
   const now = new Date();
-
-  async function trashThe(threadId: string): Promise<void> {
-    await db
-      .update(thread)
-      .set({ trashed: true, trashedAt: new Date() })
-      .where(eq(thread.id, threadId));
-  }
 
   it("a live inbound reply pulls a trashed thread back out of the trash", async () => {
     const first = await ingestRaw(
@@ -286,13 +297,78 @@ describe("ingestRaw — trashed thread resurfacing", () => {
   });
 });
 
+describe("ingestRaw — atomicity", () => {
+  it("records the served size", async () => {
+    const raw = eml({ body: "line\nline" });
+    const { messageId } = await ingestRaw(e, db, importOpts({ raw }));
+    const row = await db.query.message.findFirst({ where: eq(message.id, messageId) });
+    expect(row?.rfc822Size).toBe(raw.byteLength + 1);
+  });
+
+  it("leaves no rows or blobs behind when a step fails", async () => {
+    const parsed = await parseMime(eml());
+    const failing = {
+      ...e,
+      BLOBS: {
+        put: (key: string, ...rest: unknown[]) =>
+          key.startsWith("att/")
+            ? Promise.reject(new Error("r2 down"))
+            : (e.BLOBS.put as (...a: unknown[]) => Promise<unknown>)(key, ...rest),
+        delete: (keys: string[]) => e.BLOBS.delete(keys),
+      },
+    } as unknown as Env;
+    const withAtt = {
+      ...parsed,
+      attachments: [{ filename: "a.txt", mimeType: "text/plain", content: "x" }],
+    } as typeof parsed;
+    const rawBlobs = async () =>
+      (await e.BLOBS.list({ prefix: `raw/${MAILBOX_ID}/` })).objects.length;
+    const before = await rawBlobs();
+    await expect(ingestRaw(failing, db, importOpts({ parsed: withAtt }))).rejects.toThrow(
+      "r2 down",
+    );
+    expect(await db.query.message.findMany()).toHaveLength(0);
+    expect(await db.query.thread.findMany()).toHaveLength(0);
+    expect(await rawBlobs()).toBe(before);
+  });
+});
+
+describe("ingestRaw — header normalization", () => {
+  it("stores group members as recipients and the Reply-To of inbound mail", async () => {
+    await ingestRaw(
+      e,
+      db,
+      importOpts({
+        raw: eml({
+          to: "Team: A <a@x.com>, b@y.com;, undisclosed-recipients:;",
+          headers: ["Cc: Others: <c@z.com>;", "Reply-To: Desk <desk@elsewhere.com>"],
+        }),
+      }),
+    );
+    const row = (await db.query.message.findMany())[0]!;
+    expect(row.toAddrs).toEqual([{ name: "A", address: "a@x.com" }, { address: "b@y.com" }]);
+    expect(row.ccAddrs).toEqual([{ address: "c@z.com" }]);
+    expect(row.toText).toBe("A a@x.com b@y.com c@z.com");
+    expect(row.replyToAddrs).toEqual([{ name: "Desk", address: "desk@elsewhere.com" }]);
+  });
+
+  it("stores a bracketless Message-ID in <id@host> form", async () => {
+    await ingestRaw(e, db, importOpts({ raw: eml({ messageId: "20261201.12345@host" }) }));
+    const row = (await db.query.message.findMany())[0]!;
+    expect(row.messageIdHdr).toBe("<20261201.12345@host>");
+    expect(row.replyToAddrs).toBeNull();
+  });
+});
+
 describe("isAuthenticated", () => {
   it("trusts DMARC pass alone", () => {
     expect(isAuthenticated({ spf: "fail", dkim: "fail", dmarc: "pass" })).toBe(true);
   });
 
-  it("trusts SPF+DKIM pass without DMARC", () => {
-    expect(isAuthenticated({ spf: "pass", dkim: "pass", dmarc: "none" })).toBe(true);
+  it("does not trust unaligned SPF+DKIM passes", () => {
+    expect(isAuthenticated({ spf: "pass", dkim: "pass", dmarc: "fail" })).toBe(false);
+    expect(isAuthenticated({ spf: "pass", dkim: "pass", dmarc: "none" })).toBe(false);
+    expect(isAuthenticated({ spf: "pass", dkim: "pass" })).toBe(false);
   });
 
   it("does not trust SPF-only or DKIM-only", () => {

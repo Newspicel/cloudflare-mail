@@ -1,27 +1,44 @@
-import { contactKey, draft, message, thread, threadFolder, threadSummary } from "@cfmail/db/schema";
-import { Flag } from "@cfmail/shared/flags";
+import { contactKey, draft, message, thread, threadSummary } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import type { FolderCountsResponseDto, ThreadSummaryDto } from "@cfmail/shared/responses";
 import { markAllRead, updateThread } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
-import { and, asc, count, desc, eq, gt, inArray, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, type SQL, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
-import { broadcastToUsers } from "../hub.ts";
 import { generateThreadSummary } from "../mail/ai.ts";
-import { collectThreadBlobKeys, deleteBlobs } from "../mail/blobs.ts";
-import { recomputeThreadUnread } from "../mail/threads.ts";
+import {
+  activeFor,
+  deleteThreads,
+  hasMessage,
+  LIVE_MSG,
+  MSG_DATE,
+  markViewRead,
+  SPAM_THREAD,
+  STARRED_MSG,
+  TRASH_THREAD,
+  UNREAD_THREAD,
+  updateThreads,
+  viewFilter,
+} from "../mail/thread-ops.ts";
 import { requireUser } from "../middleware.ts";
 import {
   ALL_MAILBOXES,
   accessibleMailboxIds,
+  requireEntity,
   requireEntityAccess,
   requirePerm,
 } from "../permissions.ts";
-import { cursorBefore, decodeCursor, nextCursor } from "./pagination.ts";
+import { cursorBefore, decodeCursor, nextCursor, parseLimit } from "./pagination.ts";
 import { serializeMessage, serializeThread } from "./serialize.ts";
+import { opsCtx, validate } from "./util.ts";
+
+// A mailbox being emptied shows only threads holding mail delivered after the
+// cutoff; everything older is on its way out.
+function purgeSurvivors(cutoff: Date | null): SQL | undefined {
+  return cutoff ? hasMessage(gt(message.createdAt, cutoff)) : undefined;
+}
 
 export function threadsRoutes() {
   const r = new Hono<AppBindings>()
@@ -43,12 +60,10 @@ export function threadsRoutes() {
         scope = inArray(thread.mailboxId, ids);
       } else {
         const access = await requirePerm(db, user.id, mailboxId, Perm.READ);
-        // Being emptied in the background: its threads are already on their way out.
-        if (access.purging) return c.json({ threads: [] });
-        scope = eq(thread.mailboxId, mailboxId);
+        scope = and(eq(thread.mailboxId, mailboxId), purgeSurvivors(access.purgeCutoff))!;
       }
 
-      const limit = Math.min(Number(c.req.query("limit") ?? 50), 200);
+      const limit = parseLimit(c.req.query("limit"));
       const view = c.req.query("view") ?? "inbox";
       const cursor = decodeCursor(c.req.query("cursor"));
       // `unread=1` narrows any view to threads still holding unread inbound mail.
@@ -84,26 +99,23 @@ export function threadsRoutes() {
 
       const isAll = mailboxId === ALL_MAILBOXES;
       let inMailbox: SQL;
-      let allIds: string[] = [];
+      let draftIds: string[] = [];
       if (isAll) {
-        allIds = await accessibleMailboxIds(db, user.id, { combinedView: true });
-        if (allIds.length === 0)
+        const [allIds, ids] = await Promise.all([
+          accessibleMailboxIds(db, user.id, { combinedView: true }),
+          accessibleMailboxIds(db, user.id, { combinedView: true, anyMembership: true }),
+        ]);
+        if (ids.length === 0)
           return c.json({ counts: emptyCounts() } satisfies FolderCountsResponseDto);
+        draftIds = ids;
         inMailbox = inArray(thread.mailboxId, allIds);
       } else {
         const access = await requirePerm(db, user.id, mailboxId, Perm.READ);
-        if (access.purging)
-          return c.json({ counts: emptyCounts() } satisfies FolderCountsResponseDto);
-        inMailbox = eq(thread.mailboxId, mailboxId);
+        inMailbox = and(eq(thread.mailboxId, mailboxId), purgeSurvivors(access.purgeCutoff))!;
       }
 
-      const active = and(
-        inMailbox,
-        eq(thread.trashed, false),
-        eq(thread.spam, false),
-        notFiledBy(user.id),
-      );
-      const inSpam = and(inMailbox, eq(thread.spam, true), eq(thread.trashed, false));
+      const active = and(inMailbox, activeFor(user.id));
+      const inSpam = and(inMailbox, SPAM_THREAD);
 
       // Every folder badge is a count over the same `thread` rows, so fold them
       // into one scan with conditional sums instead of nine separate COUNT(*)
@@ -118,15 +130,15 @@ export function threadsRoutes() {
           marked: sumIf(and(active, hasMessage(and(STARRED_MSG, LIVE_MSG)))!),
           spam: sumIf(inSpam!),
           spamUnread: sumIf(and(inSpam, unread)!),
-          trash: sumIf(trashFilter!),
+          trash: sumIf(TRASH_THREAD),
           all: count(),
         })
         .from(thread)
         .where(inMailbox);
       // Drafts are per-author and live in their own table; the "All" view counts
-      // the user's drafts across the same mailboxes it lists, otherwise just the one.
+      // them across the same mailboxes the drafts list does, otherwise just the one.
       const draftWhere = isAll
-        ? and(eq(draft.userId, user.id), inArray(draft.mailboxId, allIds))
+        ? and(eq(draft.userId, user.id), inArray(draft.mailboxId, draftIds))
         : and(eq(draft.mailboxId, mailboxId), eq(draft.userId, user.id));
       const draftP = db.select({ c: count() }).from(draft).where(draftWhere);
 
@@ -147,52 +159,22 @@ export function threadsRoutes() {
 
     // Mark every unread thread in one view of a mailbox read. Gated on WRITE like
     // the per-thread PATCH: read state is shared by everyone on the mailbox.
-    .post("/read-all", zValidator("json", markAllRead), async (c) => {
+    .post("/read-all", validate("json", markAllRead), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const { mailboxId, view } = c.req.valid("json");
 
       let ids: string[];
       if (mailboxId === ALL_MAILBOXES) {
-        ids = await accessibleMailboxIds(db, user.id, { combinedView: true, perm: Perm.WRITE });
+        ids = await accessibleMailboxIds(db, user.id, {
+          combinedView: true,
+          perm: Perm.READ | Perm.WRITE,
+        });
       } else {
-        const access = await requirePerm(db, user.id, mailboxId, Perm.WRITE);
-        ids = access.purging ? [] : [mailboxId];
+        await requirePerm(db, user.id, mailboxId, Perm.WRITE);
+        ids = [mailboxId];
       }
-      if (ids.length === 0) return c.json({ threads: 0 });
-
-      const target = and(inArray(thread.mailboxId, ids), viewFilter(view, user.id), UNREAD_THREAD);
-      const targetIds = db.select({ id: thread.id }).from(thread).where(target);
-      // Flip SEEN on every unseen inbound message of the targeted threads in one
-      // statement — no id round-trip, the view can hold thousands of threads —
-      // then let each thread recount itself so a message landing between the two
-      // writes isn't clobbered to zero (mirrors the IMAP store's flag path).
-      await db
-        .update(message)
-        .set({ flags: sql`${message.flags} | ${Flag.SEEN}` })
-        .where(
-          and(
-            inArray(message.mailboxId, ids),
-            eq(message.direction, "in"),
-            sql`(${message.flags} & ${Flag.SEEN}) = 0`,
-            inArray(message.threadId, targetIds),
-          ),
-        );
-      const rows = await db
-        .update(thread)
-        .set({ unreadCount: UNREAD_RECOUNT })
-        .where(target)
-        .returning({ mailboxId: thread.mailboxId });
-
-      // One coarse event per touched mailbox: peers refetch and drop the
-      // mailbox's push notifications, IMAP IDLE sessions re-reconcile.
-      const touched = [...new Set(rows.map((row) => row.mailboxId))];
-      await Promise.all(
-        touched.map((id) =>
-          broadcastToUsers(c.env, [user.id], { type: "mailbox_read", mailboxId: id }),
-        ),
-      );
-      return c.json({ threads: rows.length });
+      return c.json({ threads: await markViewRead(opsCtx(c), user.id, ids, view) });
     })
 
     .get("/:id", async (c) => {
@@ -208,10 +190,7 @@ export function threadsRoutes() {
         .where(and(eq(message.threadId, id), eq(message.mailboxId, th.mailboxId)))
         // By the time each card shows, so imported/backfilled mail (created
         // later than it was sent) still reads in conversation order.
-        .orderBy(
-          asc(sql`coalesce(${message.sentAt}, ${message.receivedAt}, ${message.createdAt})`),
-          asc(message.createdAt),
-        );
+        .orderBy(asc(MSG_DATE), asc(message.createdAt));
 
       // Attach the stored correspondent key for each inbound sender so the reader
       // can show which key verified a signature and its trust state. One batched
@@ -257,8 +236,8 @@ export function threadsRoutes() {
       });
       if (!mb?.aiFeatures) throw new HTTPException(403, { message: "AI features are off" });
 
-      // Reuse a cached summary while the thread is unchanged. `msgCount` moves on
-      // any add/remove, so a stale cache is simply ignored and regenerated.
+      // Reuse a cached summary while the thread is unchanged: an arrival moves
+      // `msgCount`, and a permanent delete drops the row (reconcileThreads).
       const cached = await db.query.threadSummary.findFirst({
         where: (s) => eq(s.threadId, id),
       });
@@ -306,55 +285,18 @@ export function threadsRoutes() {
       return c.json({ bullets } satisfies ThreadSummaryDto);
     })
 
-    .patch("/:id", zValidator("json", updateThread), async (c) => {
+    .patch("/:id", validate("json", updateThread), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");
       const body = c.req.valid("json");
 
-      const th = await requireEntityAccess(db, user.id, thread, id, Perm.WRITE);
-
-      // Trash and spam are mutually exclusive buckets: entering one clears the
-      // other so a thread only ever shows up in a single folder.
-      const patch: Partial<{ trashed: boolean; trashedAt: Date | null; spam: boolean }> = {};
-      if (body.trashed !== undefined) {
-        patch.trashed = body.trashed;
-        patch.trashedAt = body.trashed ? new Date() : null;
-        if (body.trashed && body.spam === undefined) patch.spam = false;
-      }
-      if (body.spam !== undefined) {
-        patch.spam = body.spam;
-        if (body.spam && body.trashed === undefined) patch.trashed = false;
-      }
-      if (Object.keys(patch).length > 0) {
-        await db.update(thread).set(patch).where(eq(thread.id, id));
-      }
-
-      // Read/unread lives on message SEEN flags; flip every inbound message, then
-      // reconcile the thread's cached unreadCount.
-      let unreadCount = th.unreadCount;
-      if (body.read !== undefined) {
-        const seenBit = sql`${message.flags} | ${Flag.SEEN}`;
-        const clearBit = sql`${message.flags} & ${~Flag.SEEN}`;
-        await db
-          .update(message)
-          .set({ flags: body.read ? seenBit : clearBit })
-          .where(and(eq(message.threadId, id), eq(message.direction, "in")));
-        unreadCount = await recomputeThreadUnread(db, id);
-        // Sync the reader's other devices: update their unread badge and dismiss
-        // the thread's push notification once it's been read somewhere.
-        await broadcastToUsers(c.env, [user.id], {
-          type: "thread_read",
-          mailboxId: th.mailboxId,
-          threadId: id,
-          read: body.read,
-        });
-      }
-
+      const { access } = await requireEntity(db, user.id, thread, id, Perm.WRITE);
+      const [state] = await updateThreads(opsCtx(c), access, [id], body);
       return c.json({
-        trashed: patch.trashed ?? th.trashed,
-        spam: patch.spam ?? th.spam,
-        unreadCount,
+        trashed: state!.trashed,
+        spam: state!.spam,
+        unreadCount: state!.unreadCount,
       });
     })
 
@@ -366,12 +308,8 @@ export function threadsRoutes() {
       const user = c.get("user")!;
       const id = c.req.param("id");
 
-      await requireEntityAccess(db, user.id, thread, id, Perm.WRITE);
-
-      const keys = await collectThreadBlobKeys(db, [id]);
-      await deleteBlobs(c.env, keys);
-      await db.delete(thread).where(eq(thread.id, id));
-
+      const { access } = await requireEntity(db, user.id, thread, id, Perm.WRITE);
+      await deleteThreads(opsCtx(c), access, [id]);
       return c.json({ deleted: true });
     });
 
@@ -391,61 +329,7 @@ function emptyCounts(): FolderCountsResponseDto["counts"] {
   };
 }
 
-// Which threads a list view shows, shared by the list and bulk routes so the
-// two never disagree about what "the inbox" is. Unknown views read as inbox.
-function viewFilter(view: string, userId: string): SQL | undefined {
-  // Threads not in trash/spam and not filed into a custom folder by this user
-  // — the basis for the active inbox/sent/marked views (filed = "moved away").
-  const active = and(eq(thread.trashed, false), eq(thread.spam, false), notFiledBy(userId));
-  switch (view) {
-    case "trash":
-      // Whole-thread trash, plus live threads holding an individually-deleted
-      // message (those surface in Trash for just that message).
-      return trashFilter;
-    case "spam":
-      return and(eq(thread.spam, true), eq(thread.trashed, false));
-    case "all":
-      return undefined;
-    case "sent":
-      return and(active, hasMessage(and(eq(message.direction, "out"), LIVE_MSG)));
-    case "marked":
-      return and(active, hasMessage(and(STARRED_MSG, LIVE_MSG)));
-    default:
-      return and(active, hasMessage(and(eq(message.direction, "in"), LIVE_MSG)));
-  }
-}
-
-// A thread with unread inbound mail (the cached badge already excludes trashed
-// messages), and the recount expression that refreshes that cache in place.
-const UNREAD_THREAD = gt(thread.unreadCount, 0);
-const UNREAD_RECOUNT = sql`(select count(*) from ${message} m where m.thread_id = ${thread.id} and m.direction = 'in' and (m.flags & ${Flag.SEEN}) = 0 and (m.flags & ${Flag.TRASH}) = 0)`;
-
-// Correlated EXISTS over a thread's messages (sent/starred live on rows, not
-// the thread) — lets the sent/marked folders filter by message-level state.
-function hasMessage(cond: SQL | undefined): SQL {
-  return sql`exists (select 1 from ${message} where ${message.threadId} = ${thread.id}${cond ? sql` and ${cond}` : sql``})`;
-}
-
 // Conditional count for a single-scan badge aggregate, plus a guard coercing a
 // nullable SUM (no matching rows → null) to a number.
 const sumIf = (cond: SQL) => sql<number>`sum(case when ${cond} then 1 else 0 end)`;
 const n = (v: number | null | undefined): number => Number(v ?? 0);
-
-// Message-level flag predicates. LIVE excludes individually-trashed messages so
-// the active folders ignore them; TRASHED surfaces a thread in the Trash view.
-const LIVE_MSG = sql`(${message.flags} & ${Flag.TRASH}) = 0`;
-const TRASHED_MSG = sql`(${message.flags} & ${Flag.TRASH}) = ${Flag.TRASH}`;
-const STARRED_MSG = sql`(${message.flags} & ${Flag.STARRED}) = ${Flag.STARRED}`;
-
-// Trash view: a whole-thread trash, or an otherwise-active thread that holds at
-// least one individually-deleted message (shown in Trash for just that message).
-const trashFilter = or(
-  eq(thread.trashed, true),
-  and(eq(thread.trashed, false), eq(thread.spam, false), hasMessage(TRASHED_MSG)),
-);
-
-// True when the user has NOT filed this thread into a custom folder — filed
-// threads are hidden from the active mailbox views (a true "move").
-function notFiledBy(userId: string): SQL {
-  return sql`not exists (select 1 from ${threadFolder} where ${threadFolder.threadId} = ${thread.id} and ${threadFolder.userId} = ${userId})`;
-}

@@ -1,3 +1,4 @@
+import { message } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { labelsRoutes } from "../../src/api/labels.ts";
@@ -89,6 +90,16 @@ describe("labels", () => {
     expect(body.labels[0]).toMatchObject({ name: "New", color: "#ff0000" });
   });
 
+  it("409s renaming a label onto an existing name", async () => {
+    const app = asOwner();
+    await request(app, "POST", "/", { mailboxId: MAILBOX_ID, name: "Clients" });
+    const created = await request(app, "POST", "/", { mailboxId: MAILBOX_ID, name: "Work" });
+    const { id } = (await created.json()) as { id: string };
+    const res = await request(app, "PATCH", `/${id}`, { name: "Clients" });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "conflict" });
+  });
+
   it("404s patching a missing label", async () => {
     const res = await request(asOwner(), "PATCH", "/nope", { name: "x" });
     expect(res.status).toBe(404);
@@ -174,5 +185,40 @@ describe("labels", () => {
     const t = await request(app, "GET", "/by-threads");
     expect(await m.json()).toEqual({ labels: {} });
     expect(await t.json()).toEqual({ labels: {} });
+  });
+
+  it("labels a thread past D1's bind limit and reads it back in bulk", async () => {
+    const app = asOwner();
+    const { threadId } = await seedThread(db());
+    // One row per statement: a multi-row seed would itself pass D1's bind cap.
+    for (let i = 0; i < 59; i++) {
+      // eslint-disable-next-line no-await-in-loop -- see above
+      await db()
+        .insert(message)
+        .values({
+          id: `bulk-${i}`,
+          mailboxId: MAILBOX_ID,
+          threadId,
+          direction: "in",
+          fromAddr: "a@b.test",
+        });
+    }
+    const created = await request(app, "POST", "/", { mailboxId: MAILBOX_ID, name: "Big" });
+    const { id } = (await created.json()) as { id: string };
+    expect((await request(app, "PUT", `/${id}/threads/${threadId}`)).status).toBe(200);
+
+    const ids = Array.from({ length: 59 }, (_, i) => `id=bulk-${i}`).join("&");
+    const fake = Array.from({ length: 120 }, (_, i) => `id=none-${i}`).join("&");
+    const byMsg = await request(app, "GET", `/by-messages?${ids}&${fake}`);
+    const body = (await byMsg.json()) as { labels: Record<string, unknown[]> };
+    expect(Object.keys(body.labels)).toHaveLength(59);
+
+    const byThread = await request(app, "GET", `/by-threads?id=${threadId}&${fake}`);
+    const tBody = (await byThread.json()) as { labels: Record<string, unknown[]> };
+    expect(tBody.labels[threadId]).toHaveLength(1);
+
+    expect((await request(app, "DELETE", `/${id}/threads/${threadId}`)).status).toBe(204);
+    const after = await request(app, "GET", `/by-messages?${ids}`);
+    expect(await after.json()).toEqual({ labels: {} });
   });
 });

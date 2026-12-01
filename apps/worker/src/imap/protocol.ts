@@ -4,7 +4,6 @@
 // live here — session.ts interprets the tokens.
 /* eslint-disable no-await-in-loop -- socket reads are inherently sequential */
 
-const CRLF = new Uint8Array([13, 10]);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 // Latin-1 keeps 8-bit bytes intact when a client sends non-UTF-8 in a quoted
@@ -22,8 +21,14 @@ export function bytesToString(b: Uint8Array): string {
 
 // ─── Socket reader ──────────────────────────────────────────────────────────
 
+// Buffered chunks are kept by reference and copied exactly once, into the line
+// or literal that consumes them, so a large APPEND costs linear time and one
+// copy of the message.
 export class LineReader {
-  private buf = new Uint8Array(0);
+  private chunks: Uint8Array[] = [];
+  private size = 0;
+  // Leading bytes already searched for LF without a hit.
+  private scanned = 0;
   private done = false;
 
   constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array>) {}
@@ -35,11 +40,52 @@ export class LineReader {
       this.done = true;
       return false;
     }
-    const next = new Uint8Array(this.buf.length + value.length);
-    next.set(this.buf);
-    next.set(value, this.buf.length);
-    this.buf = next;
+    if (value.length) {
+      this.chunks.push(value);
+      this.size += value.length;
+    }
     return true;
+  }
+
+  private findLf(): number {
+    let base = 0;
+    for (const c of this.chunks) {
+      if (base + c.length > this.scanned) {
+        const i = c.indexOf(10, Math.max(0, this.scanned - base));
+        if (i !== -1) return base + i;
+      }
+      base += c.length;
+    }
+    this.scanned = this.size;
+    return -1;
+  }
+
+  // Drop the first n buffered bytes, copying them into `out` at `at` if given.
+  private consume(n: number, out: Uint8Array | null, at = 0): void {
+    let done = 0;
+    while (done < n) {
+      const c = this.chunks[0]!;
+      const k = Math.min(n - done, c.length);
+      out?.set(k === c.length ? c : c.subarray(0, k), at + done);
+      if (k === c.length) this.chunks.shift();
+      else this.chunks[0] = c.subarray(k);
+      done += k;
+    }
+    this.size -= n;
+    this.scanned = Math.max(0, this.scanned - n);
+  }
+
+  private copy(from: number, to: number): Uint8Array {
+    const out = new Uint8Array(Math.max(0, to - from));
+    let base = 0;
+    for (const c of this.chunks) {
+      if (base >= to) break;
+      const s = Math.max(from, base);
+      const e = Math.min(to, base + c.length);
+      if (s < e) out.set(c.subarray(s - base, e - base), s - from);
+      base += c.length;
+    }
+    return out;
   }
 
   // One line without its terminator. Tolerates a bare LF (some clients slip).
@@ -47,78 +93,161 @@ export class LineReader {
   // a client can't grow the buffer without bound.
   async readLine(max = 64 * 1024): Promise<Uint8Array | null> {
     for (;;) {
-      const nl = this.buf.indexOf(10);
+      const nl = this.findLf();
       if (nl !== -1) {
-        const end = nl > 0 && this.buf[nl - 1] === 13 ? nl - 1 : nl;
-        const line = this.buf.slice(0, end);
-        this.buf = this.buf.slice(nl + 1);
-        return line;
+        const line = new Uint8Array(nl + 1);
+        this.consume(nl + 1, line);
+        return line.subarray(0, nl > 0 && line[nl - 1] === 13 ? nl - 1 : nl);
       }
-      if (this.buf.length > max) throw new ProtocolError("line too long");
+      if (this.size > max) return this.discardLine();
       if (!(await this.fill())) {
-        if (this.buf.length === 0) return null;
-        const line = this.buf;
-        this.buf = new Uint8Array(0);
+        if (this.size === 0) return null;
+        const line = new Uint8Array(this.size);
+        this.consume(this.size, line);
         return line;
       }
     }
   }
 
+  // An over-long line is dropped through its LF so the next read starts on a
+  // fresh command. Its LITERAL+ data (if it announced any) can't be skipped
+  // reliably, so that case is fatal.
+  private async discardLine(): Promise<never> {
+    const tag = tagOf(this.copy(0, Math.min(this.size, 64)));
+    let tail: Uint8Array = new Uint8Array(0);
+    const keepTail = (upto: number) => {
+      tail = concat(tail, this.copy(Math.max(0, upto - 32), upto));
+      tail = tail.subarray(Math.max(0, tail.length - 32));
+    };
+    for (;;) {
+      const nl = this.findLf();
+      if (nl !== -1) {
+        keepTail(nl);
+        this.consume(nl + 1, null);
+        break;
+      }
+      keepTail(this.size);
+      this.consume(this.size, null);
+      if (!(await this.fill())) break;
+    }
+    if (tail.at(-1) === 13) tail = tail.subarray(0, -1);
+    throw new ProtocolError("line too long", tag, trailingLiteral(tail)?.plus === true);
+  }
+
+  // Exactly n bytes in a buffer of their own, or null if the peer closed first.
   async readBytes(n: number): Promise<Uint8Array | null> {
-    while (this.buf.length < n) {
+    const out = new Uint8Array(n);
+    let got = 0;
+    for (;;) {
+      const k = Math.min(n - got, this.size);
+      this.consume(k, out, got);
+      got += k;
+      if (got === n) return out;
       if (!(await this.fill())) return null;
     }
-    const out = this.buf.slice(0, n);
-    this.buf = this.buf.slice(n);
-    return out;
+  }
+
+  async skip(n: number): Promise<boolean> {
+    let left = n;
+    for (;;) {
+      const k = Math.min(left, this.size);
+      this.consume(k, null);
+      left -= k;
+      if (left === 0) return true;
+      if (!(await this.fill())) return false;
+    }
   }
 }
 
-export class ProtocolError extends Error {}
+// `tag` is the command's tag when it could be read, so the failure can be
+// answered tagged; `fatal` means the stream can't be resynchronized.
+export class ProtocolError extends Error {
+  constructor(
+    message: string,
+    public tag: string | null = null,
+    readonly fatal = false,
+  ) {
+    super(message);
+  }
+}
 
-// A complete command: the first line plus any literals and their continuation
-// lines, joined back into one buffer so the tokenizer sees `{n}\r\n<bytes>`
-// inline. `sendContinuation` is called before each synchronizing literal.
+export class LiteralTooLarge extends Error {
+  constructor(public tag: string | null = null) {
+    super("literal too large");
+  }
+}
+
+// The leading tag of a command line, if it is a well-formed one.
+export function tagOf(line: Uint8Array): string | null {
+  let end = 0;
+  while (end < line.length && line[end] !== 0x20) {
+    const c = line[end]!;
+    if (c <= 0x20 || c >= 0x7f || TAG_STOP.has(c) || end === 64) return null;
+    end++;
+  }
+  return end ? String.fromCharCode(...line.subarray(0, end)) : null;
+}
+
+// ( ) { % * " \ ] +
+const TAG_STOP = new Set([0x28, 0x29, 0x7b, 0x25, 0x2a, 0x22, 0x5c, 0x5d, 0x2b]);
+
+// A complete command: its lines joined (each literal's `{n}` stays in place)
+// plus the literal payloads, kept out of line and unconcatenated so a large
+// APPEND is never copied again. `sendContinuation` is called before each
+// synchronizing literal.
+export interface Command {
+  text: Uint8Array;
+  literals: Uint8Array[];
+}
+
 export async function readCommand(
   reader: LineReader,
   sendContinuation: () => Promise<void>,
-  maxLiteral: (bytesSoFar: Uint8Array, size: number) => boolean,
-): Promise<Uint8Array | null> {
-  let acc: Uint8Array | null = null;
-  for (;;) {
-    const line = await reader.readLine();
-    if (line === null) return acc;
-    acc = acc ? concat(acc, line) : line;
-    const lit = trailingLiteral(line);
-    if (!lit) return acc;
-    if (!maxLiteral(acc, lit.size)) {
-      // A synchronizing literal hasn't been sent yet, so refusing the
-      // continuation is enough. LITERAL+ data is already on the wire: drain
-      // it (and the rest of the command) so the next command parses cleanly.
-      if (lit.plus) await drainRest(reader, lit.size);
-      throw new LiteralTooLarge();
+  maxLiteral: (firstLine: Uint8Array, size: number) => boolean,
+): Promise<Command | null> {
+  const lines: Uint8Array[] = [];
+  const literals: Uint8Array[] = [];
+  const done = (): Command => ({ text: joinBytes(lines), literals });
+  try {
+    for (;;) {
+      const line = await reader.readLine();
+      if (line === null) return lines.length ? done() : null;
+      lines.push(line);
+      const lit = trailingLiteral(line);
+      if (!lit) return done();
+      if (!maxLiteral(lines[0]!, lit.size)) {
+        // A synchronizing literal hasn't been sent yet, so refusing the
+        // continuation is enough. LITERAL+ data is already on the wire: drain
+        // it (and the rest of the command) so the next command parses cleanly.
+        if (lit.plus) await drainRest(reader, lit.size);
+        throw new LiteralTooLarge();
+      }
+      if (!lit.plus) await sendContinuation();
+      const bytes = await reader.readBytes(lit.size);
+      if (bytes === null) return null;
+      literals.push(bytes);
     }
-    if (!lit.plus) await sendContinuation();
-    const bytes = await reader.readBytes(lit.size);
-    if (bytes === null) return null;
-    acc = concat(concat(acc, CRLF), bytes);
+  } catch (err) {
+    if ((err instanceof ProtocolError || err instanceof LiteralTooLarge) && lines.length) {
+      err.tag = tagOf(lines[0]!);
+    }
+    throw err;
   }
 }
-
-export class LiteralTooLarge extends Error {}
 
 const DRAIN_MAX = 64 * 1024 * 1024;
 
 async function drainRest(reader: LineReader, size: number): Promise<void> {
-  if (size > DRAIN_MAX) throw new ProtocolError("literal too large to drain");
-  if ((await reader.readBytes(size)) === null) return;
+  if (size > DRAIN_MAX) throw new ProtocolError("literal too large to drain", null, true);
+  if (!(await reader.skip(size))) return;
   for (;;) {
     const line = await reader.readLine();
     if (line === null) return;
     const lit = trailingLiteral(line);
-    if (!lit) return;
-    if (!lit.plus || lit.size > DRAIN_MAX) throw new ProtocolError("literal too large to drain");
-    if ((await reader.readBytes(lit.size)) === null) return;
+    // A later synchronizing literal waits for our answer; the tagged NO is it.
+    if (!lit?.plus) return;
+    if (lit.size > DRAIN_MAX) throw new ProtocolError("literal too large to drain", null, true);
+    if (!(await reader.skip(lit.size))) return;
   }
 }
 
@@ -141,9 +270,19 @@ function trailingLiteral(line: Uint8Array): { size: number; plus: boolean } | nu
 }
 
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a);
-  out.set(b, a.length);
+  return joinBytes([a, b]);
+}
+
+function joinBytes(parts: Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!;
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
   return out;
 }
 
@@ -160,8 +299,11 @@ export type Tok =
 
 const ATOM_STOP = new Set([0x20, 0x28, 0x29, 0x7b, 0x22, 0x5b, 0x5d, 0x0d, 0x0a]);
 
-export function tokenize(buf: Uint8Array): Tok[] {
+// Literal payloads come from `literals` in order (as `readCommand` returns
+// them); without that list they are read inline after `{n}\r\n`.
+export function tokenize(buf: Uint8Array, literals?: Uint8Array[]): Tok[] {
   let pos = 0;
+  let nextLiteral = 0;
 
   function skipSpaces(): void {
     while (pos < buf.length && buf[pos] === 0x20) pos++;
@@ -205,9 +347,14 @@ export function tokenize(buf: Uint8Array): Tok[] {
     const size = Number(spec.endsWith("+") ? spec.slice(0, -1) : spec);
     if (!Number.isSafeInteger(size)) throw new ProtocolError("bad literal size");
     pos = close + 1;
+    if (literals) {
+      const out = literals[nextLiteral++];
+      if (out?.length !== size) throw new ProtocolError("short literal");
+      return out;
+    }
     if (buf[pos] === 0x0d) pos++;
     if (buf[pos] === 0x0a) pos++;
-    const out = buf.slice(pos, pos + size);
+    const out = buf.subarray(pos, pos + size);
     if (out.length !== size) throw new ProtocolError("short literal");
     pos += size;
     return out;
@@ -283,9 +430,9 @@ export function tokList(t: Tok | undefined): Tok[] | null {
 
 // ─── Sequence sets ──────────────────────────────────────────────────────────
 
-// Expand `1,3:5,7:*` against the numbers present in the mailbox. In sequence
-// mode `present` is 1..n; in UID mode it's the sorted UIDs, and `*` means the
-// largest. Ranges beyond what exists are clipped rather than rejected (RFC 3501
+// Expand `1,3:5,7:*` against the numbers present in the mailbox (ascending).
+// In sequence mode `present` is 1..n; in UID mode it's the sorted UIDs, and
+// `*` means the largest. Ranges beyond what exists are clipped rather than rejected (RFC 3501
 // allows `1:*` on an empty set, and clients ask for `2:*` speculatively).
 export function expandSequenceSet(spec: string, present: number[]): number[] {
   if (present.length === 0) return [];
@@ -298,11 +445,22 @@ export function expandSequenceSet(spec: string, present: number[]): number[] {
     const b = hi === undefined ? a : parseSeqNum(hi, max);
     const from = Math.min(a, b);
     const to = Math.max(a, b);
-    for (const n of present) {
-      if (n >= from && n <= to) out.add(n);
+    for (let i = lowerBound(present, from); i < present.length && present[i]! <= to; i++) {
+      out.add(present[i]!);
     }
   }
   return [...out].toSorted((x, y) => x - y);
+}
+
+function lowerBound(sorted: number[], v: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < v) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function parseSeqNum(s: string, max: number): number {
@@ -348,16 +506,7 @@ export function literal(bytes: Uint8Array): Uint8Array {
 
 // Join response fragments (strings and literal byte chunks) into one buffer.
 export function joinParts(parts: (string | Uint8Array)[]): Uint8Array {
-  let len = 0;
-  const encoded = parts.map((p) => (typeof p === "string" ? enc.encode(p) : p));
-  for (const e of encoded) len += e.length;
-  const out = new Uint8Array(len);
-  let off = 0;
-  for (const e of encoded) {
-    out.set(e, off);
-    off += e.length;
-  }
-  return out;
+  return joinBytes(parts.map((p) => (typeof p === "string" ? enc.encode(p) : p)));
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

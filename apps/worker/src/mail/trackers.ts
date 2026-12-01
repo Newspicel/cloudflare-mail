@@ -24,7 +24,7 @@
 
 import type { DB } from "@cfmail/db";
 import { getConfig, setConfig } from "../config.ts";
-import { CSS_URL_RE } from "./img-proxy.ts";
+import { absoluteRemoteUrl, CSS_URL_RE, parseSrcset } from "./img-proxy.ts";
 
 export const TRACKER_LIST_KEY = "tracker_list";
 const REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -260,9 +260,9 @@ export async function getTrackerRules(db: DB): Promise<TrackerRules> {
 
 // ─── Matching ───────────────────────────────────────────────────────────────
 
-/** True when `raw` is an http(s) URL matching one of the list rules. */
+/** True when `raw` is an http(s) or scheme-relative URL matching one of the list rules. */
 export function isTrackerUrl(raw: string, rules: TrackerRules): boolean {
-  const url = raw.trim();
+  const url = absoluteRemoteUrl(raw).trim();
   if (!/^https?:\/\//i.test(url) || url.length > MAX_URL_TEST_LEN) return false;
   if (LOCAL_ALLOW.some((rx) => rx.test(url))) return false;
   const lower = url.toLowerCase();
@@ -271,7 +271,7 @@ export function isTrackerUrl(raw: string, rules: TrackerRules): boolean {
 }
 
 function isRemote(raw: string | null): boolean {
-  return raw !== null && /^\s*https?:\/\//i.test(raw);
+  return raw !== null && /^\s*(?:https?:)?\/\//i.test(raw);
 }
 
 // A length from an HTML attribute or CSS declaration as a px number; anything
@@ -312,10 +312,7 @@ export function looksLikePixel(attrs: {
 }
 
 function srcsetUrls(srcset: string): string[] {
-  return srcset
-    .split(",")
-    .map((c) => c.trim().split(/\s+/)[0] ?? "")
-    .filter(Boolean);
+  return parseSrcset(srcset).map((c) => c.url);
 }
 
 // Replace tracker `url(…)`s in a CSS string with `none`, counting them.
@@ -368,7 +365,7 @@ export async function stripTrackers(
     .on("*", {
       element(el) {
         const style = el.getAttribute("style");
-        if (style?.includes("url(")) {
+        if (style && /url\(/i.test(style)) {
           el.setAttribute("style", stripCssTrackers(style, rules, count));
         }
         const bg = el.getAttribute("background");

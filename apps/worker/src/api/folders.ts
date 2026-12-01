@@ -1,19 +1,18 @@
 import { folder, thread, threadFolder } from "@cfmail/db/schema";
-import { Perm } from "@cfmail/shared/permissions";
 import type { FolderDto, FolderListDto, ThreadListDto } from "@cfmail/shared/responses";
-import { createFolder, fileThreads, updateFolder } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
+import { createFolder, fileThreads as fileThreadsBody, updateFolder } from "@cfmail/shared/schemas";
 import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { wrapUnique } from "../errors.ts";
+import { ACTIVE_THREAD, fileThreads, unfileThreads } from "../mail/thread-ops.ts";
 import { requireUser } from "../middleware.ts";
-import { accessibleMailboxIds, requirePerm } from "../permissions.ts";
-import { cursorBefore, decodeCursor, nextCursor } from "./pagination.ts";
+import { accessibleMailboxIds } from "../permissions.ts";
+import { cursorBefore, decodeCursor, nextCursor, parseLimit } from "./pagination.ts";
 import { serializeThread } from "./serialize.ts";
-import { buildPatch, typedQuery } from "./util.ts";
+import { buildPatch, opsCtx, typedQuery, validate } from "./util.ts";
 
 function serializeFolder(r: typeof folder.$inferSelect, total: number, unread: number): FolderDto {
   return { ...r, createdAt: r.createdAt.toISOString(), total, unread };
@@ -45,12 +44,7 @@ export function foldersRoutes() {
             .from(threadFolder)
             .innerJoin(thread, eq(thread.id, threadFolder.threadId))
             .where(
-              and(
-                eq(threadFolder.userId, user.id),
-                inArray(thread.mailboxId, ids),
-                eq(thread.trashed, false),
-                eq(thread.spam, false),
-              ),
+              and(eq(threadFolder.userId, user.id), inArray(thread.mailboxId, ids), ACTIVE_THREAD),
             )
             .groupBy(threadFolder.folderId)
         : [];
@@ -63,7 +57,7 @@ export function foldersRoutes() {
       } satisfies FolderListDto);
     })
 
-    .post("/", zValidator("json", createFolder), async (c) => {
+    .post("/", validate("json", createFolder), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const body = c.req.valid("json");
@@ -88,7 +82,7 @@ export function foldersRoutes() {
       return c.json({ id }, 201);
     })
 
-    .patch("/:id", zValidator("json", updateFolder), async (c) => {
+    .patch("/:id", validate("json", updateFolder), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const body = c.req.valid("json");
@@ -115,9 +109,21 @@ export function foldersRoutes() {
     .delete("/:id", async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
-      await requireOwnFolder(db, user.id, c.req.param("id"));
-      // thread_folder rows cascade on the folder FK.
-      await db.delete(folder).where(eq(folder.id, c.req.param("id")));
+      const id = c.req.param("id");
+      await requireOwnFolder(db, user.id, id);
+      // Unfile first so the threads' mailboxes hear they're back in view; the
+      // FK cascade alone would leave IMAP and other tabs stale.
+      const filed = await db
+        .select({ threadId: threadFolder.threadId })
+        .from(threadFolder)
+        .where(and(eq(threadFolder.folderId, id), eq(threadFolder.userId, user.id)));
+      await unfileThreads(
+        opsCtx(c),
+        user.id,
+        filed.map((f) => f.threadId),
+        id,
+      );
+      await db.delete(folder).where(eq(folder.id, id));
       return c.body(null, 204);
     })
 
@@ -133,7 +139,7 @@ export function foldersRoutes() {
       if (ids.length === 0)
         return c.json({ threads: [], nextCursor: null } satisfies ThreadListDto);
 
-      const limit = Math.min(Number(c.req.query("limit") ?? 50), 200);
+      const limit = parseLimit(c.req.query("limit"));
       const cursor = decodeCursor(c.req.query("cursor"));
       const rows = await db
         .select()
@@ -144,8 +150,7 @@ export function foldersRoutes() {
             eq(threadFolder.folderId, id),
             eq(threadFolder.userId, user.id),
             inArray(thread.mailboxId, ids),
-            eq(thread.trashed, false),
-            eq(thread.spam, false),
+            ACTIVE_THREAD,
             cursorBefore(cursor, thread.lastMsgAt, thread.id),
           ),
         )
@@ -163,31 +168,10 @@ export function foldersRoutes() {
 
     // File one or more threads into this folder (a "move": replaces any prior
     // folder for that thread, and the thread leaves the user's active views).
-    .post("/:id/threads", zValidator("json", fileThreads), async (c) => {
-      const db = dbFromCtx(c);
+    .post("/:id/threads", validate("json", fileThreadsBody), async (c) => {
       const user = c.get("user")!;
-      const id = c.req.param("id");
-      await requireOwnFolder(db, user.id, id);
-
       const { threadIds } = c.req.valid("json");
-      await Promise.all(
-        threadIds.map(async (threadId) => {
-          const th = await db.query.thread.findFirst({
-            where: eq(thread.id, threadId),
-            columns: { mailboxId: true },
-          });
-          if (!th) return;
-          // Filing is personal organization; reading the thread is enough.
-          await requirePerm(db, user.id, th.mailboxId, Perm.READ);
-          await db
-            .insert(threadFolder)
-            .values({ userId: user.id, threadId, folderId: id, filedAt: new Date() })
-            .onConflictDoUpdate({
-              target: [threadFolder.userId, threadFolder.threadId],
-              set: { folderId: id, filedAt: new Date() },
-            });
-        }),
-      );
+      await fileThreads(opsCtx(c), user.id, c.req.param("id"), threadIds);
       return c.json({ ok: true });
     })
 
@@ -197,16 +181,7 @@ export function foldersRoutes() {
       const user = c.get("user")!;
       const id = c.req.param("id");
       await requireOwnFolder(db, user.id, id);
-
-      await db
-        .delete(threadFolder)
-        .where(
-          and(
-            eq(threadFolder.userId, user.id),
-            eq(threadFolder.threadId, c.req.param("threadId")),
-            eq(threadFolder.folderId, id),
-          ),
-        );
+      await unfileThreads(opsCtx(c), user.id, [c.req.param("threadId")], id);
       return c.body(null, 204);
     });
 
@@ -222,5 +197,5 @@ async function requireOwnFolder(
     where: eq(folder.id, folderId),
     columns: { userId: true },
   });
-  if (!f || f.userId !== userId) throw new HTTPException(404, { message: "not found" });
+  if (!f || f.userId !== userId) throw new HTTPException(404, { message: "Not found." });
 }

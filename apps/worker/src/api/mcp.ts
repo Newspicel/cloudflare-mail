@@ -13,11 +13,12 @@
 import { requireMcpAuth } from "@better-auth/mcp";
 import type { DB } from "@cfmail/db";
 import { oauthConsent, user } from "@cfmail/db/schema";
+import { isBanActive } from "@cfmail/shared/permissions";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { baseUrlFromRequest, mcpResource } from "../auth.ts";
+import { baseUrlFromRequest, mcpEnabled, mcpResource } from "../auth.ts";
 import { authFromCtx } from "../auth-ctx.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings, Env } from "../env.ts";
@@ -51,9 +52,11 @@ export function mcpRoutes() {
   return (
     new Hono<AppBindings>()
       .post("/", async (c) => {
+        const base = baseUrlFromRequest(c.req.raw);
+        if (!mcpEnabled(base)) throw new HTTPException(404, { message: "MCP needs HTTPS" });
         const db = dbFromCtx(c);
         const auth = await authFromCtx(c);
-        const resource = mcpResource(baseUrlFromRequest(c.req.raw));
+        const resource = mcpResource(base);
 
         // requireMcpAuth checks signature, issuer, audience (this resource) and
         // expiry, and answers a missing or bad token with the RFC 9728 challenge
@@ -67,12 +70,15 @@ export function mcpRoutes() {
             try {
               body = await req.json();
             } catch {
-              return c.json(errorFor(null, Code.parse, "invalid JSON"));
+              return c.json(errorFor(null, Code.parse, "invalid JSON"), 400);
             }
 
             // Pre-2025-06-18 clients may still send a JSON-RPC batch; answer one
             // with an array and drop the notifications, which have no reply.
             if (Array.isArray(body)) {
+              if (body.length === 0) {
+                return c.json(errorFor(null, Code.invalidRequest, "empty batch"), 400);
+              }
               const out = await Promise.all(body.map((m) => handleMessage(c.env, db, caller, m)));
               const replies = out.filter((r) => r !== null);
               return replies.length === 0 ? c.body(null, 202) : c.json(replies);
@@ -254,9 +260,7 @@ async function authorize(db: DB, req: Request, claims: JWTPayload): Promise<McpC
     .where(eq(user.id, userId))
     .limit(1);
   if (!row) throw unauthorized(req, "this account no longer exists");
-  if (row.banned && (!row.banExpires || row.banExpires > new Date())) {
-    throw unauthorized(req, "this account is suspended");
-  }
+  if (isBanActive(row)) throw unauthorized(req, "this account is suspended");
   if (!row.consentId) throw unauthorized(req, "access for this app has been revoked");
   return { userId, clientId };
 }

@@ -20,6 +20,7 @@ import { bimiLogo } from "@cfmail/db/schema";
 import { eq } from "drizzle-orm";
 import { safeRedirectFetch } from "../ssrf.ts";
 import { dohQuery } from "./dns.ts";
+import { registrableDomain } from "./dnsbl.ts";
 
 /** The BIMI draft caps a logo at 32 KB; refuse anything beyond that. */
 const MAX_SVG_BYTES = 32 * 1024;
@@ -65,9 +66,10 @@ export async function cachedBimiLogo(db: DB, domain: string): Promise<BimiLogo |
   if (!name) return null;
   const cached = await db.query.bimiLogo.findFirst({ where: eq(bimiLogo.domain, name) });
   if (!cached || cached.expiresAt.getTime() <= Date.now()) return "stale";
-  return cached.status === "ok" && cached.svg
-    ? { svg: cached.svg, hasAuthority: cached.hasAuthority }
-    : null;
+  // Re-sanitized on the way out, so a logo cached under looser rules is held to
+  // the current ones.
+  const svg = cached.status === "ok" && cached.svg ? sanitizeSvg(cached.svg) : null;
+  return svg ? { svg, hasAuthority: cached.hasAuthority } : null;
 }
 
 export interface BimiIndicator extends BimiLogo {
@@ -79,14 +81,11 @@ export interface BimiIndicator extends BimiLogo {
  * record parsing and SVG handling can be tested without a database.
  */
 export async function fetchBimiIndicator(domain: string): Promise<BimiIndicator | null> {
-  let records: string[];
-  try {
-    records = await dohQuery(`default._bimi.${domain}`, "TXT");
-  } catch {
-    return null;
-  }
-
-  const record = records.find((r) => /^\s*v\s*=\s*BIMI1\b/i.test(r));
+  let record = await bimiRecord(domain);
+  // Per the BIMI draft, a host with no record of its own falls back to its
+  // organizational domain (mail.brand.com → brand.com).
+  const org = registrableDomain(domain);
+  if (record === undefined && org && org !== domain) record = await bimiRecord(org);
   if (!record) return null;
 
   const tags = parseTags(record);
@@ -107,6 +106,16 @@ export async function fetchBimiIndicator(domain: string): Promise<BimiIndicator 
   const svg = await fetchSvg(url);
   if (!svg) return null;
   return { svg, hasAuthority: Boolean(tags.get("a")), source: url.toString() };
+}
+
+/** The BIMI1 record at a domain, undefined when it publishes none, null when DNS failed. */
+async function bimiRecord(domain: string): Promise<string | null | undefined> {
+  try {
+    const records = await dohQuery(`default._bimi.${domain}`, "TXT");
+    return records.find((r) => /^\s*v\s*=\s*BIMI1\b/i.test(r));
+  } catch {
+    return null;
+  }
 }
 
 async function fetchSvg(url: URL): Promise<string | null> {
@@ -131,12 +140,44 @@ async function fetchSvg(url: URL): Promise<string | null> {
   const declared = Number(res.headers.get("content-length") ?? "0");
   if (declared > MAX_SVG_BYTES) return null;
 
-  const body = await res.arrayBuffer();
-  if (body.byteLength === 0 || body.byteLength > MAX_SVG_BYTES) return null;
+  const body = await readCapped(res, MAX_SVG_BYTES);
+  if (!body?.byteLength) return null;
 
   const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(body);
   if (!/<svg[\s>]/i.test(text)) return null;
   return sanitizeSvg(text);
+}
+
+// Reads the body until it passes `max`, then cancels it: a missing or lying
+// Content-Length must not let a sender's host stream a logo into memory.
+async function readCapped(res: Response, max: number): Promise<Uint8Array | null> {
+  const reader = res.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop -- stream reads are inherently sequential
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) break;
+      chunks.push(value);
+    }
+    if (total > max) {
+      await reader.cancel();
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
 }
 
 /**
@@ -154,21 +195,46 @@ export function sanitizeSvg(svg: string): string | null {
     .replace(/<script[\s\S]*?<\/script\s*>/gi, "")
     .replace(/<foreignObject[\s\S]*?<\/foreignObject\s*>/gi, "")
     .replace(/<(script|foreignObject|iframe|embed|object|audio|video|animate|set)\b[^>]*\/?>/gi, "")
-    // Inline event handlers (`onload=`, `onclick=`, …).
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    // Inline event handlers (`onload=`, `onclick=`, …). An HTML parser also
+    // reads an attribute glued to a quote or `/` (`x="1"onload=`, `<use/href=`).
+    .replace(/(?<=[\s"'/])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
     // javascript: / data: targets in href/xlink:href.
     .replace(
-      /\s(?:xlink:)?href\s*=\s*(?:"(?:javascript|data):[^"]*"|'(?:javascript|data):[^']*'|(?:javascript|data):[^\s>]+)/gi,
+      /(?<=[\s"'/])(?:xlink:)?href\s*=\s*(?:"(?:javascript|data):[^"]*"|'(?:javascript|data):[^']*'|(?:javascript|data):[^\s>]+)/gi,
       "",
     );
 
   // An external reference would let the logo host watch the reader; the profile
   // forbids them, so their presence means this isn't a usable indicator.
-  if (/<image\b/i.test(out) || /url\(\s*['"]?https?:/i.test(out)) return null;
-  if (/<!ENTITY/i.test(out)) return null;
+  if (/<!ENTITY/i.test(out) || reachesOut(out)) return null;
 
   out = out.trim();
   return out.length > 0 && out.length <= MAX_SVG_BYTES ? out : null;
+}
+
+const EXTERNAL_TAG_RE = /<(?:image|img|link|meta)\b/i;
+const HREF_RE = /(?<=[\s"'/])(?:[\w-]+:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+// Any url() but a same-document fragment, quoted or not.
+const FOREIGN_URL_RE = /url\(\s*(?!['"]?\s*#)/i;
+const STYLE_RE = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
+const ATTR_VALUE_RE = /=\s*(?:"([^"]*)"|'([^']*)')/g;
+
+// Escapes are how a reference hides from the patterns above: a character
+// reference (`fill="&#117;rl(…)"`, `&#64;import`) or a CSS escape (`u\72l(`) in
+// an attribute or <style> decodes only after we have looked, so either refuses
+// the logo.
+function escaped(value: string | undefined): boolean {
+  return /&#|\\/.test(value ?? "");
+}
+
+function reachesOut(svg: string): boolean {
+  if (EXTERNAL_TAG_RE.test(svg) || FOREIGN_URL_RE.test(svg) || /@import/i.test(svg)) return true;
+  for (const m of svg.matchAll(HREF_RE)) {
+    if (!(m[1] ?? m[2] ?? m[3] ?? "").trim().startsWith("#")) return true;
+  }
+  for (const m of svg.matchAll(STYLE_RE)) if (escaped(m[1])) return true;
+  for (const m of svg.matchAll(ATTR_VALUE_RE)) if (escaped(m[1] ?? m[2])) return true;
+  return false;
 }
 
 async function remember(db: DB, domain: string, found: BimiIndicator | null): Promise<void> {

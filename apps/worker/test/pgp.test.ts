@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import {
   buildEncryptedMime,
   buildSignedMime,
+  canEncryptTo,
   decryptVerify,
   detectPgp,
   extractPublicKeyBlock,
@@ -12,7 +13,7 @@ import {
   type MailboxKeyMaterial,
   type PgpHeaders,
   readPublicKeyInfo,
-  readPublicKeyInfoBinary,
+  readPublicKeyInfosBinary,
   unwrapSecret,
   wrapSecret,
 } from "../src/mail/pgp.ts";
@@ -173,11 +174,32 @@ describe("readPublicKeyInfo", () => {
     await expect(readPublicKeyInfo(alice.privateArmored)).rejects.toThrow("expected a public key");
   });
 
-  it("reads a binary (dearmored) public key", async () => {
-    const key = await openpgp.readKey({ armoredKey: alice.publicArmored });
-    const info = await readPublicKeyInfoBinary(key.write());
-    expect(info.fingerprint).toBe(alice.fingerprint);
-    expect(info.emails).toEqual(["alice@example.com"]);
+  it("reads every key of a binary (dearmored) keyring", async () => {
+    const [a, b] = await Promise.all(
+      [alice, bob].map((k) => openpgp.readKey({ armoredKey: k.publicArmored })),
+    );
+    const ring = new Uint8Array([...a!.write(), ...b!.write()]);
+    const infos = await readPublicKeyInfosBinary(ring);
+    expect(infos.map((i) => i.fingerprint)).toEqual([alice.fingerprint, bob.fingerprint]);
+    expect(infos[0]!.emails).toEqual(["alice@example.com"]);
+  });
+});
+
+describe("canEncryptTo", () => {
+  it("accepts a valid key", async () => {
+    expect(await canEncryptTo(alice.publicArmored)).toBe(true);
+  });
+
+  it("rejects an expired key and garbage", async () => {
+    const { publicKey } = await openpgp.generateKey({
+      type: "curve25519",
+      userIDs: [{ email: "old@example.com" }],
+      date: new Date(Date.now() - 86_400_000),
+      keyExpirationTime: 60,
+      format: "armored",
+    });
+    expect(await canEncryptTo(publicKey)).toBe(false);
+    expect(await canEncryptTo("not a key")).toBe(false);
   });
 });
 
@@ -204,16 +226,31 @@ describe("detectPgp", () => {
     expect(detectPgp(raw)).toEqual({ encrypted: false, signed: true, mime: true });
   });
 
-  it("detects inline encrypted PGP", () => {
-    const raw =
-      "Content-Type: text/plain\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nx\r\n-----END PGP MESSAGE-----";
-    expect(detectPgp(raw)).toEqual({ encrypted: true, signed: false, mime: false });
+  it("detects inline encrypted PGP at the start of the text body", () => {
+    const text = "\n-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----";
+    expect(detectPgp(`Content-Type: text/plain\r\n\r\n${text}`, text)).toEqual({
+      encrypted: true,
+      signed: false,
+      mime: false,
+    });
   });
 
   it("detects inline signed PGP", () => {
-    const raw =
-      "Content-Type: text/plain\r\n\r\n-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA256\r\n\r\nhi";
-    expect(detectPgp(raw)).toEqual({ encrypted: false, signed: true, mime: false });
+    const text = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nhi";
+    expect(detectPgp("Content-Type: text/plain\r\n\r\n", text)).toEqual({
+      encrypted: false,
+      signed: true,
+      mime: false,
+    });
+  });
+
+  it("ignores armor that is quoted, forwarded, or only in the raw bytes", () => {
+    const armor = "-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----";
+    const none = { encrypted: false, signed: false, mime: false };
+    const raw = `Content-Type: text/plain\r\n\r\n${armor}`;
+    expect(detectPgp(raw, `Thanks!\n\n> ${armor.replace(/\n/g, "\n> ")}`)).toEqual(none);
+    expect(detectPgp(raw, `FYI, see below.\n\n${armor}`)).toEqual(none);
+    expect(detectPgp(raw)).toEqual(none);
   });
 
   it("returns all-false for plain mail", () => {
@@ -276,7 +313,7 @@ describe("buildSignedMime + decryptVerify", () => {
     expect(res).toMatchObject({ signed: true, verify: "unknown", signedBy: null });
   });
 
-  it("reports bad when verified against the wrong key", async () => {
+  it("reports unknown, not bad, for a signature by a key we don't hold", async () => {
     const mime = await buildSignedMime(
       headers(),
       { text: "Signed hello" },
@@ -289,7 +326,125 @@ describe("buildSignedMime + decryptVerify", () => {
       passphrase: alice.passphrase,
       senderPublicKey: bob.publicArmored,
     });
+    expect(res).toMatchObject({ signed: true, verify: "unknown" });
+    expect(res.signedBy).toBeTruthy();
+  });
+
+  it("reports bad when the signed content was altered", async () => {
+    const mime = await buildSignedMime(
+      headers(),
+      { text: "Signed hello" },
+      alice.privateArmored,
+      alice.passphrase,
+    );
+    const tampered = mime.replace(btoa("Signed hello"), btoa("Signed jello"));
+    expect(tampered).not.toBe(mime);
+    const res = await decryptVerify({
+      rawText: tampered,
+      privArmored: alice.privateArmored,
+      passphrase: alice.passphrase,
+      senderPublicKey: alice.publicArmored,
+    });
     expect(res).toMatchObject({ signed: true, verify: "bad" });
+  });
+
+  it("skips a non-empty preamble before the signed part", async () => {
+    const mime = await buildSignedMime(
+      headers(),
+      { text: "Signed hello" },
+      alice.privateArmored,
+      alice.passphrase,
+    );
+    const withPreamble = mime.replace(
+      /\r\n\r\n--/,
+      "\r\n\r\nThis is an OpenPGP/MIME signed message (RFC 4880 and 3156)\r\n--",
+    );
+    const res = await decryptVerify({
+      rawText: withPreamble,
+      privArmored: alice.privateArmored,
+      passphrase: alice.passphrase,
+      senderPublicKey: alice.publicArmored,
+    });
+    expect(res).toMatchObject({ signed: true, verify: "good" });
+  });
+});
+
+describe("inline PGP", () => {
+  it("verifies a cleartext-signed text body", async () => {
+    const priv = await openpgp.decryptKey({
+      privateKey: await openpgp.readPrivateKey({ armoredKey: alice.privateArmored }),
+      passphrase: alice.passphrase,
+    });
+    const text = await openpgp.sign({
+      message: await openpgp.createCleartextMessage({ text: "Announcement: grüße\nline two" }),
+      signingKeys: [priv],
+    });
+    const raw =
+      "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=3D";
+    const good = await decryptVerify({
+      rawText: raw,
+      text,
+      privArmored: alice.privateArmored,
+      passphrase: alice.passphrase,
+      senderPublicKey: alice.publicArmored,
+    });
+    expect(good).toMatchObject({ encrypted: false, signed: true, verify: "good" });
+
+    const bad = await decryptVerify({
+      rawText: raw,
+      text: text.replace("line two", "line 2"),
+      privArmored: alice.privateArmored,
+      passphrase: alice.passphrase,
+      senderPublicKey: alice.publicArmored,
+    });
+    expect(bad).toMatchObject({ signed: true, verify: "bad" });
+  });
+
+  it("reads a failure over a recoded or flowed text part as unknown, not forged", async () => {
+    const priv = await openpgp.decryptKey({
+      privateKey: await openpgp.readPrivateKey({ armoredKey: alice.privateArmored }),
+      passphrase: alice.passphrase,
+    });
+    const text = await openpgp.sign({
+      message: await openpgp.createCleartextMessage({ text: "Grüße\nline two" }),
+      signingKeys: [priv],
+    });
+    const types = [
+      "text/plain; charset=iso-8859-1",
+      'multipart/alternative; boundary="b"',
+      "text/plain; charset=utf-8; format=flowed",
+    ];
+    const results = await Promise.all(
+      types.map((ct) => {
+        const part = ct.startsWith("multipart")
+          ? '\r\n--b\r\nContent-Type: text/plain; charset="ISO-8859-1"\r\n\r\nx\r\n--b--\r\n'
+          : "x";
+        return decryptVerify({
+          rawText: `Content-Type: ${ct}\r\n\r\n${part}`,
+          text: text.replace("line two", "line 2"),
+          privArmored: alice.privateArmored,
+          passphrase: alice.passphrase,
+          senderPublicKey: alice.publicArmored,
+        });
+      }),
+    );
+    for (const res of results) expect(res).toMatchObject({ signed: true, verify: "unknown" });
+  });
+
+  it("splices the plaintext into the text body in place of the armored block", async () => {
+    const armored = await openpgp.encrypt({
+      message: await openpgp.createMessage({ text: "secret plan" }),
+      encryptionKeys: await openpgp.readKey({ armoredKey: alice.publicArmored }),
+    });
+    const text = `${(armored as string).trimEnd()}\n-- \nlist footer\n`;
+    const res = await decryptVerify({
+      rawText: "Content-Type: text/plain\r\n\r\n",
+      text,
+      privArmored: alice.privateArmored,
+      passphrase: alice.passphrase,
+    });
+    expect(res).toMatchObject({ encrypted: true, decryptedMime: false });
+    expect(res.decryptedRaw).toBe("secret plan\n-- \nlist footer\n");
   });
 });
 

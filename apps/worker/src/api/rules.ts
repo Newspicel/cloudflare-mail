@@ -1,9 +1,8 @@
 import type { DB } from "@cfmail/db";
-import { label, type RuleAction, rule } from "@cfmail/db/schema";
+import { folder, label, type RuleAction, rule } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
 import type { RuleCloneResultDto, RuleDto, RuleListDto } from "@cfmail/shared/responses";
 import { cloneRule, createRule, updateRule } from "@cfmail/shared/schemas";
-import { zValidator } from "@hono/zod-validator";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -12,7 +11,7 @@ import type { AppBindings } from "../env.ts";
 import { wrapUnique } from "../errors.ts";
 import { requireUser } from "../middleware.ts";
 import { requireEntityAccess, requirePerm } from "../permissions.ts";
-import { buildPatch } from "./util.ts";
+import { buildPatch, validate } from "./util.ts";
 
 function serializeRule(r: typeof rule.$inferSelect): RuleDto {
   return { ...r, createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString() };
@@ -48,11 +47,15 @@ export function rulesRoutes() {
       return c.json({ rules: rows.map(serializeRule) } satisfies RuleListDto);
     })
 
-    .post("/", zValidator("json", createRule), async (c) => {
+    .post("/", validate("json", createRule), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const body = c.req.valid("json");
       await requirePerm(db, user.id, body.mailboxId, Perm.MANAGE);
+      await assertTargets(db, user.id, body.mailboxId, {
+        folderIds: folderTargets(body.actions),
+        labelIds: labelTargets(body.actions),
+      });
       const id = crypto.randomUUID();
       const priority = body.priority ?? (await nextPriority(db, body.mailboxId));
       await wrapUnique(
@@ -73,12 +76,12 @@ export function rulesRoutes() {
       return c.json({ id }, 201);
     })
 
-    .patch("/:id", zValidator("json", updateRule), async (c) => {
+    .patch("/:id", validate("json", updateRule), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");
       const body = c.req.valid("json");
-      await requireEntityAccess(db, user.id, rule, id, Perm.MANAGE);
+      const cur = await requireEntityAccess(db, user.id, rule, id, Perm.MANAGE);
       const patch = buildPatch<typeof rule.$inferInsert>(body, {
         name: (v: string) => v.trim(),
         conditions: true,
@@ -87,6 +90,20 @@ export function rulesRoutes() {
         priority: true,
         enabled: true,
       });
+      if (body.actions) {
+        // Ingest files into the creator's folders, so a newly picked folder has to
+        // be the editor's own and makes them the creator; an untouched target
+        // keeps filing for whoever set it.
+        const oldFolders = new Set(folderTargets(cur.actions));
+        const oldLabels = new Set(labelTargets(cur.actions));
+        const folderIds = folderTargets(body.actions);
+        const folderChanged = folderIds.some((f) => !oldFolders.has(f));
+        await assertTargets(db, user.id, cur.mailboxId, {
+          folderIds: folderChanged ? folderIds : [],
+          labelIds: labelTargets(body.actions).filter((l) => !oldLabels.has(l)),
+        });
+        if (folderChanged) patch.createdBy = user.id;
+      }
       if (Object.keys(patch).length === 0) return c.json({ ok: true });
       await wrapUnique(
         () => db.update(rule).set(patch).where(eq(rule.id, id)),
@@ -106,9 +123,10 @@ export function rulesRoutes() {
 
     // Copy a rule, optionally into another mailbox. Labels are per-mailbox, so on a
     // cross-mailbox clone each applyLabel target is remapped by name into the
-    // destination — dropped (and reported) when there's no match. moveFolder rides
-    // along unchanged (folders are user-scoped) and createdBy becomes the cloner.
-    .post("/:id/clone", zValidator("json", cloneRule), async (c) => {
+    // destination — dropped (and reported) when there's no match. createdBy becomes
+    // the cloner, so a moveFolder into someone else's folder is dropped (reported
+    // as strippedFolder): ingest only files into the creator's folders.
+    .post("/:id/clone", validate("json", cloneRule), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const id = c.req.param("id");
@@ -123,6 +141,11 @@ export function rulesRoutes() {
         const remap = await remapLabels(db, src.mailboxId, targetMailbox, actions);
         actions = remap.actions;
         strippedLabels.push(...remap.stripped);
+      }
+      const mine = await ownFolders(db, user.id, folderTargets(actions));
+      const strippedFolder = folderTargets(actions).some((f) => !mine.has(f));
+      if (strippedFolder) {
+        actions = actions.filter((a) => a.type !== "moveFolder" || mine.has(a.folderId));
       }
 
       const newId = crypto.randomUUID();
@@ -143,10 +166,50 @@ export function rulesRoutes() {
           }),
         "a rule with that name already exists",
       );
-      return c.json({ id: newId, strippedLabels } satisfies RuleCloneResultDto, 201);
+      return c.json(
+        { id: newId, strippedLabels, strippedFolder } satisfies RuleCloneResultDto,
+        201,
+      );
     });
 
   return r;
+}
+
+const folderTargets = (actions: RuleAction[]): string[] => [
+  ...new Set(actions.flatMap((a) => (a.type === "moveFolder" ? [a.folderId] : []))),
+];
+const labelTargets = (actions: RuleAction[]): string[] => [
+  ...new Set(actions.flatMap((a) => (a.type === "applyLabel" ? [a.labelId] : []))),
+];
+
+async function ownFolders(db: DB, userId: string, ids: string[]): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const rows = await db
+    .select({ id: folder.id })
+    .from(folder)
+    .where(and(eq(folder.userId, userId), inArray(folder.id, ids)));
+  return new Set(rows.map((r) => r.id));
+}
+
+// A rule may only point at the acting user's folders and its own mailbox's labels.
+async function assertTargets(
+  db: DB,
+  userId: string,
+  mailboxId: string,
+  t: { folderIds: string[]; labelIds: string[] },
+): Promise<void> {
+  const mine = await ownFolders(db, userId, t.folderIds);
+  if (t.folderIds.some((f) => !mine.has(f))) {
+    throw new HTTPException(400, { message: "moveFolder must target one of your folders" });
+  }
+  if (t.labelIds.length === 0) return;
+  const found = await db
+    .select({ id: label.id })
+    .from(label)
+    .where(and(eq(label.mailboxId, mailboxId), inArray(label.id, t.labelIds)));
+  if (found.length !== t.labelIds.length) {
+    throw new HTTPException(400, { message: "applyLabel must target a label of this mailbox" });
+  }
 }
 
 // Translate applyLabel actions from a source mailbox to a destination by label
