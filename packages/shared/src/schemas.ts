@@ -1,3 +1,4 @@
+import "./zod-jitless.ts";
 import {
   BLOCK_ENTRY_TYPES,
   EDITOR_FORMATS,
@@ -13,6 +14,7 @@ import {
   USER_ROLES,
 } from "@cfmail/db/enums";
 import { z } from "zod";
+import { isTimeZone } from "./tz.ts";
 
 // Enum validators derive from the shared tuples in @cfmail/db/enums, so the
 // Zod input contracts can never drift from the DB columns.
@@ -37,7 +39,41 @@ const domainName = z
   .max(253)
   .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i, "invalid domain");
 
-const emailAddress = z.email().max(320);
+// RFC 5322 dot-atom local part (ASCII) at a DNS domain. Wider than z.email()
+// (atext specials, `xn--` TLDs) but still free of whitespace, quotes, angle
+// brackets, commas and semicolons, so a valid value can't inject header syntax.
+// A Unicode domain is converted to its punycode form first.
+const EMAIL_RE =
+  /^[\w!#$%&'*+/=?^`{|}~-]+(?:\.[\w!#$%&'*+/=?^`{|}~-]+)*@(?:[a-z0-9][a-z0-9-]*\.)+[a-z0-9-]{2,63}$/i;
+
+// WHATWG URL exists in every runtime this package runs in (browsers, Workers);
+// the ES-only lib here just doesn't type it.
+declare const URL: new (url: string) => { hostname: string };
+
+const isAscii = (c: string) => c.charCodeAt(0) < 0x80;
+
+function asciiDomain(addr: string): string {
+  const at = addr.lastIndexOf("@");
+  const domain = addr.slice(at + 1);
+  // Only letters, digits, dots and hyphens besides the non-ASCII ones: URL
+  // parsing must not be able to drop a path or port from the address.
+  const chars = [...domain];
+  if (at < 0 || chars.every(isAscii) || chars.some((c) => isAscii(c) && !/[a-z0-9.-]/i.test(c))) {
+    return addr;
+  }
+  try {
+    return `${addr.slice(0, at)}@${new URL(`http://${domain}`).hostname}`;
+  } catch {
+    return addr;
+  }
+}
+
+export const emailAddress = z
+  .string()
+  .trim()
+  .max(320)
+  .transform(asciiDomain)
+  .pipe(z.string().regex(EMAIL_RE, "invalid email address"));
 
 export const addressObject = z.object({
   name: z.string().max(200).optional(),
@@ -63,13 +99,44 @@ export function splitMessageIds(header: string): string[] {
   return header.match(/<[^\s<>]+@[^\s<>]+>/g) ?? [];
 }
 
+// One stored/sent Message-ID from a raw header value: the first bracketed id,
+// or a bare `id@host` wrapped in brackets. Null when neither is there. Stored
+// rows predating ingest normalization still hold the raw value, so every
+// consumer that reads `messageIdHdr` back runs it through this too.
+export function normalizeMessageId(raw: string | null | undefined): string | null {
+  const v = raw?.trim();
+  if (!v || v.length > 998) return null;
+  const [first] = splitMessageIds(v);
+  if (first) return first;
+  return /^[^\s<>]+@[^\s<>]+$/.test(v) ? `<${v}>` : null;
+}
+
+// A References chain is kept to its first id (the thread root) plus the most
+// recent ones, the usual MUA trim (RFC 5537 §3.4.4), instead of failing a reply
+// in a long thread.
+export const MAX_REFERENCES = 100;
+export function trimReferences<T>(ids: T[]): T[] {
+  return ids.length > MAX_REFERENCES ? [...ids.slice(0, 1), ...ids.slice(1 - MAX_REFERENCES)] : ids;
+}
+
 // Clients build a reply's chain from the parent's stored `references`, which
 // can still hold an unsplit header in one entry; flatten before validating.
 const referencesList = z
   .preprocess(
     (v) =>
-      Array.isArray(v) ? v.flatMap((e) => (typeof e === "string" ? splitMessageIds(e) : e)) : v,
-    z.array(messageId).max(100),
+      Array.isArray(v)
+        ? trimReferences(v.flatMap((e) => (typeof e === "string" ? splitMessageIds(e) : [e])))
+        : v,
+    z.array(messageId).max(MAX_REFERENCES),
+  )
+  .optional();
+
+// In-Reply-To is echoed from a stored Message-ID, which can be malformed:
+// normalize it, and drop it (no threading hint) rather than fail the send.
+const inReplyTo = z
+  .preprocess(
+    (v) => (typeof v === "string" ? (normalizeMessageId(v) ?? undefined) : v),
+    messageId.optional(),
   )
   .optional();
 
@@ -215,17 +282,29 @@ export const messageQuoteRef = z.object({
   kind: z.enum(QUOTE_KINDS),
 });
 
+// A draft is work in progress: keep whatever the user typed, a half-finished
+// or mistyped address included, and leave strict validation to send/schedule.
+const draftAddress = z.object({
+  name: z.string().max(200).optional(),
+  address: z
+    .string()
+    .trim()
+    .max(320)
+    .refine((s) => ![...s].some((c) => c.charCodeAt(0) < 0x20), "invalid address"),
+});
+const draftRecipients = z.array(draftAddress).max(100);
+
 export const createDraft = z.object({
   mailboxId: z.string().min(1),
   fromAddress: emailAddress.optional(),
-  to: z.array(addressObject).max(100).default([]),
-  cc: z.array(addressObject).max(100).optional(),
-  bcc: z.array(addressObject).max(100).optional(),
+  to: draftRecipients.default([]),
+  cc: draftRecipients.optional(),
+  bcc: draftRecipients.optional(),
   subject: z.string().max(998).default(""),
   body: z.string().max(5_000_000).default(""),
   markdown: z.boolean().default(false),
   format: z.enum(EDITOR_FORMATS).default("text"),
-  inReplyTo: messageId.optional(),
+  inReplyTo,
   references: referencesList,
   quote: messageQuoteRef.nullish(),
   attachments: z.array(draftAttachment).max(20).default([]),
@@ -233,15 +312,17 @@ export const createDraft = z.object({
 export type CreateDraftInput = z.infer<typeof createDraft>;
 
 export const updateDraft = z.object({
+  // Moves the draft to another sending mailbox (needs WRITE there).
+  mailboxId: z.string().min(1).optional(),
   fromAddress: emailAddress.nullish(),
-  to: z.array(addressObject).max(100).optional(),
-  cc: z.array(addressObject).max(100).optional(),
-  bcc: z.array(addressObject).max(100).optional(),
+  to: draftRecipients.optional(),
+  cc: draftRecipients.optional(),
+  bcc: draftRecipients.optional(),
   subject: z.string().max(998).optional(),
   body: z.string().max(5_000_000).optional(),
   markdown: z.boolean().optional(),
   format: z.enum(EDITOR_FORMATS).optional(),
-  inReplyTo: messageId.optional(),
+  inReplyTo,
   references: referencesList,
   quote: messageQuoteRef.nullish(),
   attachments: z.array(draftAttachment).max(20).optional(),
@@ -295,12 +376,26 @@ export {
   RULE_OPS,
 } from "@cfmail/db/enums";
 
-const ruleCondition = z.object({
-  field: z.enum(RULE_FIELDS),
-  op: z.enum(RULE_OPS),
-  // Capped to keep regex/wildcard compilation on the inbound hot path bounded.
-  value: z.string().min(1).max(512),
-});
+/** Compiles the way rule evaluation does (`mail/rules.ts` safeRegex), which matches nothing on a throw. */
+export function isValidRegex(pattern: string): boolean {
+  try {
+    return Boolean(new RegExp(pattern, "i"));
+  } catch {
+    return false;
+  }
+}
+
+const ruleCondition = z
+  .object({
+    field: z.enum(RULE_FIELDS),
+    op: z.enum(RULE_OPS),
+    // Capped to keep regex/wildcard compilation on the inbound hot path bounded.
+    value: z.string().min(1).max(512),
+  })
+  .refine((c) => c.op !== "regex" || isValidRegex(c.value), {
+    message: "invalid regular expression",
+    path: ["value"],
+  });
 
 // Actions are a discriminated union on `type`. applyLabel/moveFolder carry a
 // target id; forward carries an external address; autoReply carries the canned
@@ -311,7 +406,7 @@ const ruleAction = z.discriminatedUnion("type", [
   z.object({ type: z.literal("moveFolder"), folderId: z.string().min(1) }),
   z.object({ type: z.literal("markRead") }),
   z.object({ type: z.literal("markSpam") }),
-  z.object({ type: z.literal("forward"), to: z.string().email().max(254) }),
+  z.object({ type: z.literal("forward"), to: emailAddress }),
   z.object({
     type: z.literal("autoReply"),
     subject: z.string().max(255).optional(),
@@ -361,12 +456,6 @@ export const createMailbox = z.object({
   type: MailboxType,
   signature: z.string().max(5000).optional(),
   replyTo: emailAddress.optional(),
-  ttlSeconds: z
-    .number()
-    .int()
-    .min(60)
-    .max(60 * 60 * 24 * 30)
-    .optional(),
 });
 
 export const ServiceMode = z.enum(SERVICE_MODES);
@@ -541,7 +630,7 @@ export const sendMessage = z.object({
   subject: z.string().max(998).default(""),
   text: z.string().max(1_000_000).optional(),
   html: z.string().max(5_000_000).optional(),
-  inReplyTo: messageId.optional(),
+  inReplyTo,
   references: referencesList,
   // Reply/forward: the original message to quote below the composed body. The
   // server fetches its raw `.eml` and appends a formatted quote at send time.
@@ -573,7 +662,7 @@ export const scheduleDraft = z.object({
   sendAt: z
     .number()
     .int()
-    .refine((ms) => ms > Date.now() + 30_000, "must be at least a minute in the future")
+    .refine((ms) => ms > Date.now() + 30_000, "must be at least 30 seconds in the future")
     .refine((ms) => ms < Date.now() + MAX_SCHEDULE_AHEAD_MS, "too far in the future"),
   payload: sendMessage,
 });
@@ -623,6 +712,11 @@ const boolParam = z.preprocess(
 const dateParam = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, "expected YYYY-MM-DD")
+  .refine((s) => {
+    const [y = 0, m = 0, d = 0] = s.split("-").map(Number);
+    const at = new Date(Date.UTC(y, m - 1, d));
+    return at.getUTCFullYear() === y && at.getUTCMonth() === m - 1 && at.getUTCDate() === d;
+  }, "not a real date")
   .optional();
 const textParam = z.string().trim().max(200).optional();
 
@@ -635,6 +729,14 @@ export const searchFilters = z.object({
   exclude: textParam,
   after: dateParam,
   before: dateParam,
+  // IANA zone the after/before days are read in (the searcher's own); UTC when
+  // absent or unknown to the server. Not part of a shareable search URL.
+  tz: z
+    .preprocess(
+      (v) => (typeof v === "string" && isTimeZone(v) ? v : undefined),
+      z.string().optional(),
+    )
+    .optional(),
   direction: MessageDirection.optional(),
   hasAttachment: boolParam,
   folder: SearchFolder.optional().default("any"),

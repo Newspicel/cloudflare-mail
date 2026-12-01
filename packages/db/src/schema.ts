@@ -509,6 +509,10 @@ export const mailbox = sqliteTable(
     // is hidden from listings + receive routing and left out of the address
     // index, so its address frees at once and can be re-created while it drains.
     pendingPurge: text("pending_purge", { enum: ["empty", "delete"] }),
+    // When pendingPurge was set: the drain's cutoff. Mail that arrives after it
+    // belongs to the emptied mailbox's new life and is kept. Null iff
+    // pendingPurge is null.
+    pendingPurgeAt: integer("pending_purge_at", { mode: "timestamp" }),
     createdAt: createdAt(),
   },
   (t) => [
@@ -654,6 +658,11 @@ export const message = sqliteTable(
       .default(sql`'[]'`),
     ccAddrs: text("cc_addrs", { mode: "json" }).$type<{ name?: string; address: string }[]>(),
     bccAddrs: text("bcc_addrs", { mode: "json" }).$type<{ name?: string; address: string }[]>(),
+    // Reply-To header of inbound mail, where a reply goes instead of From.
+    // Null when absent and on rows stored before it was captured.
+    replyToAddrs: text("reply_to_addrs", { mode: "json" }).$type<
+      { name?: string; address: string }[]
+    >(),
     subject: text("subject").notNull().default(""),
     // A vacation/out-of-office responder wrote it, not a person. Such replies
     // never stand in for a conversation (where it opens, its subject).
@@ -671,10 +680,17 @@ export const message = sqliteTable(
     // Recipient names+addresses concatenated, so search matches To/Cc too.
     toText: text("to_text"),
     flags: integer("flags").notNull().default(0),
+    // When Flag.TRASH was set; null while the flag is clear. Drives the trash
+    // retention purge for messages trashed on their own.
+    trashedAt: integer("trashed_at", { mode: "timestamp" }),
     receivedAt: integer("received_at", { mode: "timestamp" }),
     sentAt: integer("sent_at", { mode: "timestamp" }),
     rawR2Key: text("raw_r2_key"),
     sizeBytes: integer("size_bytes").notNull().default(0),
+    // Exact byte length of the RFC 822 message IMAP serves (plaintext for
+    // gateway-PGP mail, CRLF-normalized): RFC822.SIZE and SEARCH LARGER/SMALLER.
+    // Null on rows stored before it was recorded.
+    rfc822Size: integer("rfc822_size"),
     // Spam evaluation result (inbound only; null when filtering is off).
     spamVerdict: text("spam_verdict", { enum: SPAM_VERDICTS }),
     spamScore: integer("spam_score"),
@@ -720,6 +736,7 @@ export const message = sqliteTable(
     index("message_mailbox_created_idx").on(t.mailboxId, t.createdAt),
     index("message_thread_idx").on(t.threadId),
     index("message_msgid_idx").on(t.messageIdHdr),
+    index("message_trashed_at_idx").on(t.trashedAt).where(sql`${t.trashedAt} IS NOT NULL`),
   ],
 );
 
@@ -804,7 +821,10 @@ export const messageLabel = sqliteTable(
       .notNull()
       .references(() => label.id, { onDelete: "cascade" }),
   },
-  (t) => [primaryKey({ columns: [t.messageId, t.labelId] })],
+  (t) => [
+    primaryKey({ columns: [t.messageId, t.labelId] }),
+    index("message_label_label_idx").on(t.labelId),
+  ],
 );
 
 // ─── Custom folders ─────────────────────────────────────────────────────────
@@ -1126,6 +1146,7 @@ export const blockRequest = sqliteTable(
   (t) => [
     index("block_request_status_idx").on(t.status),
     index("block_request_user_idx").on(t.requestedByUserId),
+    index("block_request_message_idx").on(t.messageId),
   ],
 );
 
@@ -1166,6 +1187,7 @@ export const reminder = sqliteTable(
     index("reminder_status_remind_at_idx").on(t.status, t.remindAt),
     index("reminder_user_status_idx").on(t.userId, t.status),
     index("reminder_thread_kind_status_idx").on(t.threadId, t.kind, t.status),
+    index("reminder_message_idx").on(t.messageId),
   ],
 );
 
@@ -1240,6 +1262,7 @@ export const imapFolder = sqliteTable(
   (t) => [
     uniqueIndex("imap_folder_key_uq").on(t.userId, t.mailboxId, t.key),
     index("imap_folder_folder_idx").on(t.folderId),
+    index("imap_folder_mailbox_idx").on(t.mailboxId),
   ],
 );
 

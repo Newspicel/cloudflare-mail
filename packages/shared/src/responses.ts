@@ -104,6 +104,9 @@ export interface SearchResultDto {
   hasAttachments: boolean;
   receivedAt: string | null;
   sentAt: string | null;
+  /** The thread's state (`flags` only carries a per-message TRASH). */
+  trashed: boolean;
+  spam: boolean;
 }
 
 export interface ContactDto {
@@ -122,7 +125,11 @@ export interface MeUserDto {
   preferences?: string | null;
 }
 
-/** App-level, per-user preferences. Stored as a JSON string on the user row. */
+/**
+ * App-level, per-user preferences. Stored as a JSON object string on the user
+ * row and written back whole, so every client must round-trip keys it doesn't
+ * know: overlay only the keys it changed onto the object it read.
+ */
 export interface UserPrefs {
   // reading & display
   density?: "comfortable" | "compact";
@@ -215,8 +222,15 @@ export interface CalendarPersonDto {
 
 /**
  * A calendar invite (RFC 5545 VEVENT) carried by a message, surfaced for the
- * event banner. `start`/`end` are strings `new Date()` can parse; `allDay`
- * means a date-only event. Display-only — we don't manage calendars.
+ * event banner. Display-only — we don't manage calendars.
+ *
+ * `start`/`end` are UTC instants (ISO 8601 ending in `Z`). A zoned time is
+ * converted (TZID via the invite's VTIMEZONE or the IANA database). Two kinds
+ * carry no instant and are sent as if they were UTC, to be formatted in UTC:
+ * `allDay` (a date: midnight UTC of that day, `end` exclusive) and
+ * `floating` (a wall-clock time with no resolvable zone). Bodies cached before
+ * this contract still hold `YYYY-MM-DD` and zoneless `YYYY-MM-DDTHH:MM:SS`;
+ * clients accept those too, as all-day and floating respectively.
  */
 export interface CalendarEventDto {
   /** Calendar METHOD: REQUEST (invite), REPLY, CANCEL, PUBLISH, … */
@@ -227,6 +241,7 @@ export interface CalendarEventDto {
   start: string | null;
   end: string | null;
   allDay: boolean;
+  floating?: boolean;
   organizer: CalendarPersonDto | null;
   attendees: CalendarPersonDto[];
   /** Raw RRULE when the event recurs (presence ⇒ "Repeats"). */
@@ -374,10 +389,13 @@ export interface ReminderListDto {
   reminders: ReminderDto[];
 }
 /** Result of cloning a rule; `strippedLabels` names applyLabel targets that had
- * no counterpart in the destination mailbox and were dropped (cross-mailbox). */
+ * no counterpart in the destination mailbox and were dropped (cross-mailbox).
+ * `strippedFolder`: a moveFolder action was dropped because the folder isn't
+ * the cloner's (folders are per user, and a rule files as its creator). */
 export interface RuleCloneResultDto {
   id: string;
   strippedLabels: string[];
+  strippedFolder?: boolean;
 }
 export interface MessageLabelsDto {
   labels: Record<string, MessageLabelDto[]>;

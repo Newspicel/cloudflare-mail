@@ -34,6 +34,14 @@ export function describe(perms: number): string[] {
   return out;
 }
 
+/** A ban in force (Better Auth admin semantics): no expiry, or one still ahead. */
+export function isBanActive(
+  u: { banned: boolean | null; banExpires: Date | string | null },
+  now = Date.now(),
+): boolean {
+  return Boolean(u.banned) && (!u.banExpires || new Date(u.banExpires).getTime() > now);
+}
+
 // Mailbox-kind bits — used by domain.allowedKinds and domain_grant.allowedKinds.
 // "Which mailbox types may exist on this domain?" / "Which kinds may this user
 // create on this domain?"

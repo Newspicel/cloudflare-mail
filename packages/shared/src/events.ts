@@ -1,11 +1,15 @@
+import "./zod-jitless.ts";
 import { z } from "zod";
 
 export const hubEvent = z.discriminatedUnion("type", [
+  // `notify: false` = stored quietly (spam verdict, or a rule marked it read or
+  // spam): clients refresh but don't toast or bump unread. Absent means notify.
   z.object({
     type: z.literal("new_message"),
     mailboxId: z.string(),
     messageId: z.string(),
     threadId: z.string(),
+    notify: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("message_sent"),

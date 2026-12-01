@@ -309,6 +309,20 @@
       "when": 1795565514448,
       "tag": "0043_zippy_namor",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "6",
+      "when": 1796134050474,
+      "tag": "0044_purge_cutoff_reply_to_trash_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1796134060527,
+      "tag": "0045_message_fts_rowid_map",
+      "breakpoints": true
     }
   ]
 }
