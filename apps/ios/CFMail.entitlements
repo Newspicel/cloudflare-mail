@@ -7,6 +7,9 @@
 	<true/>
 	<!-- Shared with the AutoFill extension; how a code reaches the QuickType bar
 	     without an app group. -->
+	<!-- The mailbox's important tier and reminders break through Focus. -->
+	<key>com.apple.developer.usernotifications.time-sensitive</key>
+	<true/>
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)dev.newspicel.cfmail.shared</string>

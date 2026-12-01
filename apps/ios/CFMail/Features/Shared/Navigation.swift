@@ -8,10 +8,11 @@ struct MailNavigator {
     /// Show a conversation. Replaces the one currently open rather than
     /// stacking on top of it, so "back" always returns to the list.
     var showThread: (_ threadId: String, _ mailboxId: String) -> Void
-    /// Leave the open conversation — after trashing it, say.
-    var closeThread: () -> Void
+    /// Leave this conversation — after trashing it, say — if it's still the
+    /// one open.
+    var closeThread: (_ threadId: String) -> Void
 
-    static let inert = MailNavigator(open: { _ in }, showThread: { _, _ in }, closeThread: {})
+    static let inert = MailNavigator(open: { _ in }, showThread: { _, _ in }, closeThread: { _ in })
 }
 
 private struct MailNavigatorKey: EnvironmentKey {

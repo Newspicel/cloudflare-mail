@@ -79,9 +79,22 @@ nonisolated struct MailThread: Codable, Sendable, Hashable, Identifiable {
     var trashed: Bool
     var trashedAt: Date?
     var spam: Bool
+    /// The thread's human subject (wire `subject`). Empty for a thread only
+    /// auto-replies have reached, absent in snapshots from older builds.
+    var rawSubject: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, mailboxId, subjectNorm, lastMsgAt, msgCount, participants, unreadCount
+        case aiSummary, aiCategory, aiPriority, trashed, trashedAt, spam
+        case rawSubject = "subject"
+    }
 
     var isUnread: Bool { unreadCount > 0 }
-    var subject: String { subjectNorm.nilIfBlank ?? "(no subject)" }
+    /// What people see: the subject without "Re:"/"Fwd:" (shared `displaySubject`),
+    /// falling back to the lowercased matching key.
+    var subject: String {
+        rawSubject.flatMap { stripReplyPrefix($0).nilIfBlank } ?? subjectNorm.nilIfBlank ?? "(no subject)"
+    }
 }
 
 nonisolated struct ThreadListResponse: Codable, Sendable {
@@ -192,13 +205,34 @@ nonisolated struct CalendarEvent: Codable, Sendable, Hashable {
     var summary: String?
     var description: String?
     var location: String?
-    var start: Date?
-    var end: Date?
+    /// UTC instants (`…Z`). All-day (end exclusive) and floating times are
+    /// wall-clock values written as if UTC; older servers sent `YYYY-MM-DD`
+    /// and zoneless times instead. Strings, so no form fails the body.
+    var start: String?
+    var end: String?
     var allDay: Bool
+    var floating: Bool?
     var organizer: CalendarPerson?
     var attendees: [CalendarPerson]
     var rrule: String?
     var meetingUrl: String?
+
+    var startDate: Date? { Self.instant(start) }
+    var endDate: Date? { Self.instant(end) }
+    /// Format in UTC rather than the reader's zone: the value is a wall time.
+    var isWallClock: Bool { allDay || floating == true || start.map(Self.isZoneless) == true }
+
+    private static func isZoneless(_ raw: String) -> Bool {
+        raw.range(of: #"(Z|[+-]\d{2}:?\d{2})$"#, options: .regularExpression) == nil
+    }
+
+    private static func instant(_ raw: String?) -> Date? {
+        guard var raw = raw?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        if raw.count == 10 { raw += "T00:00:00" }
+        if isZoneless(raw) { raw += "Z" }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+            ?? (try? Date.ISO8601FormatStyle().parse(raw))
+    }
 }
 
 nonisolated struct MessageBody: Codable, Sendable, Hashable {
@@ -616,8 +650,10 @@ nonisolated struct NotifyConfig: Codable, Sendable, Hashable, Identifiable {
     var id: String { mailboxId }
     var isOff: Bool { high == .none && normal == .none && low == .none }
 
-    static let allOff = NotifyConfig(mailboxId: "", high: .none, normal: .none, low: .none)
-    static let defaultOn = NotifyConfig(mailboxId: "", high: .important, normal: .normal, low: .none)
+    /// What iOS does for a mailbox with no saved config: alert, as builds did
+    /// before tiers were stored — the notification permission prompt is the
+    /// opt-in. The server only pushes to users holding a row.
+    static let unsaved = NotifyConfig(mailboxId: "", high: .important, normal: .normal, low: .none)
 }
 
 nonisolated struct NotifyConfigsResponse: Codable, Sendable {
@@ -663,7 +699,7 @@ nonisolated struct OKResponse: Codable, Sendable {
 
 // ─── User preferences (stored as a JSON string on the user row) ─────────────
 
-nonisolated struct UserPrefs: Codable, Sendable, Hashable {
+nonisolated struct UserPrefs: Encodable, Sendable, Hashable {
     var density: String?
     var defaultView: MailView?
     var autoMarkRead: Bool?
@@ -680,19 +716,64 @@ nonisolated struct UserPrefs: Codable, Sendable, Hashable {
     var marksReadOnOpen: Bool { autoMarkRead ?? true }
     var uses24HourClock: Bool? { timeFormat.map { $0 == "24h" } }
 
-    /// Never throws: a malformed or absent blob reads as "no preferences set".
+    /// Never throws, and reads field by field: a malformed blob reads as "no
+    /// preferences set", and a value this build doesn't know (a newer enum case)
+    /// leaves only that field unset.
     nonisolated static func parse(_ raw: String?) -> UserPrefs {
-        guard let raw, let data = raw.data(using: .utf8) else { return .empty }
-        return (try? JSONDecoder().decode(UserPrefs.self, from: data)) ?? .empty
+        let obj = jsonObject(raw)
+        return UserPrefs(
+            density: obj["density"] as? String,
+            defaultView: (obj["defaultView"] as? String).flatMap(MailView.init(rawValue:)),
+            autoMarkRead: obj["autoMarkRead"] as? Bool,
+            composeDefaultMode: (obj["composeDefaultMode"] as? String).flatMap(EditorFormat.init(rawValue:)),
+            replyAllDefault: obj["replyAllDefault"] as? Bool,
+            dateFormat: obj["dateFormat"] as? String,
+            timeFormat: obj["timeFormat"] as? String,
+            aiSummaries: obj["aiSummaries"] as? Bool
+        )
     }
 
-    func encoded() -> String? {
-        guard let data = try? JSONEncoder().encode(self) else { return nil }
-        return String(data: data, encoding: .utf8)
+    /// The RFC 7396 merge patch that turns `base` into `self`: only the keys
+    /// that differ, a cleared one as null.
+    func mergePatch(from base: UserPrefs) -> [String: Any] {
+        let before = base.fields, after = fields
+        var patch: [String: Any] = [:]
+        for key in Set(before.keys).union(after.keys) {
+            let value = after[key]
+            if (before[key] as? NSObject) == (value as? NSObject) { continue }
+            patch[key] = value ?? NSNull()
+        }
+        return patch
+    }
+
+    func applying(_ patch: [String: Any]) -> UserPrefs {
+        var obj = fields
+        for (key, value) in patch { obj[key] = value is NSNull ? nil : value }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return self }
+        return Self.parse(String(data: data, encoding: .utf8))
+    }
+
+    private var fields: [String: Any] {
+        guard let data = try? JSONEncoder().encode(self) else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    private static func jsonObject(_ raw: String?) -> [String: Any] {
+        guard let data = raw?.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return [:] }
+        return obj
     }
 }
 
 // ─── Small helpers ─────────────────────────────────────────────────────────
+
+/// A subject without its "Re:"/"Fwd:" run (shared/subject.ts `REPLY_PREFIX`).
+nonisolated func stripReplyPrefix(_ subject: String) -> String {
+    subject.replacingOccurrences(
+        of: #"^\s*(?:(?:re|fwd?|aw|wg)\s*:\s*)+"#, with: "", options: [.regularExpression, .caseInsensitive]
+    ).trimmingCharacters(in: .whitespaces)
+}
 
 nonisolated extension String {
     /// The string, or nil when it is empty or only whitespace.

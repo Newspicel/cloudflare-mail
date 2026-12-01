@@ -56,10 +56,17 @@ struct RecipientField: View {
     var blocked: Set<String> = []
     /// Mail's ⊕ at the end of the row, opening a contact list.
     var onPickContact: (() -> Void)?
+    /// What's typed but not yet a chip. The composer owns it so sending can
+    /// take it as recipients instead of dropping it.
+    @Binding var input: String
     var onChange: () -> Void
 
-    @State private var input = ""
     @FocusState private var focused: Bool
+
+    /// Left behind after leaving the field: text that isn't an address.
+    private var isInvalid: Bool {
+        !focused && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var suggestions: [Contact] {
         let query = input.trimmingCharacters(in: .whitespaces).lowercased()
@@ -97,8 +104,12 @@ struct RecipientField: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.next)
+                        .foregroundStyle(isInvalid ? Color.red : Color.primary)
                         .focused($focused)
                         .onSubmit { commit() }
+                        .onChange(of: focused) { _, isFocused in
+                            if !isFocused { commit() }
+                        }
                         .onChange(of: input) { _, value in
                             // A separator after something address-shaped
                             // finishes it, the way every mail client behaves.
@@ -195,39 +206,88 @@ struct RecipientField: View {
         .accessibilityLabel(person.formatted)
     }
 
+    /// Turns every address in what was typed (or pasted) into a chip and keeps
+    /// whatever isn't one yet, so it can be finished.
     private func commit() {
-        let raw = input.trimmingCharacters(in: CharacterSet(charactersIn: " ,;"))
-        guard let parsed = Self.parse(raw) else {
-            // Not an address yet — keep what was typed so it can be finished,
-            // minus the separator that triggered the attempt.
-            input = raw
-            return
-        }
-        input = ""
-        add(parsed)
+        let (found, rest) = Self.parseList(input)
+        guard !found.isEmpty else { return }
+        input = rest
+        if Self.merge(found, into: &people) { onChange() }
     }
 
     private func add(_ person: AddressObject) {
         input = ""
-        guard !people.contains(where: { $0.address.lowercased() == person.address.lowercased() })
-        else { return }
-        people.append(person)
-        onChange()
+        if Self.merge([person], into: &people) { onChange() }
+    }
+
+    /// Appends the addresses not already there; true when any was new.
+    static func merge(_ found: [AddressObject], into people: inout [AddressObject]) -> Bool {
+        var known = Set(people.map { $0.address.lowercased() })
+        let fresh = found.filter { known.insert($0.address.lowercased()).inserted }
+        people += fresh
+        return !fresh.isEmpty
+    }
+
+    /// Splits typed or pasted text on `,` `;` and newlines outside quotes and
+    /// angle brackets. A piece without an `@` is a display name that had a
+    /// comma in it (`Doe, John <j@x.com>`), so it stays with what follows.
+    /// Returns the addresses found and the text that isn't one.
+    static func parseList(_ raw: String) -> (people: [AddressObject], rest: String) {
+        var people: [AddressObject] = []
+        var rest: [String] = []
+        var current = ""
+        var quoted = false
+        var angled = false
+
+        func flush() {
+            let part = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            current = ""
+            guard !part.isEmpty else { return }
+            if let person = parse(part) { people.append(person) } else { rest.append(part) }
+        }
+
+        for character in raw {
+            switch character {
+            case "\"": quoted.toggle()
+            case "<" where !quoted: angled = true
+            case ">" where !quoted: angled = false
+            default: break
+            }
+            let separator = character == "," || character == ";" || character.isNewline
+            if separator, !quoted, !angled, current.contains("@") {
+                flush()
+            } else {
+                current.append(character)
+            }
+        }
+        flush()
+        return (people, rest.joined(separator: ", "))
     }
 
     /// Accepts `someone@example.com` and `Name <someone@example.com>`.
     static func parse(_ raw: String) -> AddressObject? {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var name: String?
+        var address = trimmed
         if let open = trimmed.lastIndex(of: "<"), let close = trimmed.lastIndex(of: ">"), open < close {
-            let address = String(trimmed[trimmed.index(after: open)..<close])
-                .trimmingCharacters(in: .whitespaces)
-            let name = String(trimmed[trimmed.startIndex..<open])
+            address = String(trimmed[trimmed.index(after: open)..<close])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            name = String(trimmed[trimmed.startIndex..<open])
                 .trimmingCharacters(in: CharacterSet(charactersIn: " \""))
-            guard address.contains("@") else { return nil }
-            return AddressObject(name: name.nilIfBlank, address: address)
+                .nilIfBlank
+                .map { String($0.prefix(200)) }
         }
-        guard trimmed.contains("@"), !trimmed.hasPrefix("@"), !trimmed.hasSuffix("@") else { return nil }
-        return AddressObject(name: nil, address: trimmed)
+        guard isAddress(address) else { return nil }
+        return AddressObject(name: name, address: address)
+    }
+
+    /// The server's check (shared `emailAddress`): an ASCII dot-atom local part
+    /// at a dotted domain with a TLD of two or more. A Unicode domain passes
+    /// here; the server converts it to punycode.
+    static func isAddress(_ address: String) -> Bool {
+        let atext = #"[A-Za-z0-9_!#$%&'*+/=?^`{|}~-]+"#
+        let label = #"[\p{L}\p{N}][\p{L}\p{N}-]*"#
+        let pattern = "^\(atext)(\\.\(atext))*@(\(label)\\.)+[\\p{L}\\p{N}-]{2,63}$"
+        return address.count <= 320 && address.range(of: pattern, options: .regularExpression) != nil
     }
 }

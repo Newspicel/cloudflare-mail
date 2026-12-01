@@ -160,15 +160,18 @@ final class BimiStore {
 
         // Without a viewport the page lays out at WebKit's 980px default, so a
         // `width: 100%` logo renders six times too large and the snapshot rect
-        // catches only its top-left corner.
+        // catches only its top-left corner. The logo is the sender's markup, so
+        // it goes in as an image, never as inline document content: image
+        // context and the CSP keep it from fetching anything.
         let document = """
         <!doctype html><html><head><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
         <meta name="viewport" content="width=\(Int(renderSize)), initial-scale=1">
         <style>
           html, body { margin: 0; padding: 0; background: transparent;
                        width: \(Int(renderSize))px; height: \(Int(renderSize))px; }
-          svg { width: 100%; height: 100%; display: block; }
-        </style></head><body>\(svg)</body></html>
+          img { width: 100%; height: 100%; display: block; }
+        </style></head><body><img alt="" src="data:image/svg+xml;base64,\(Data(svg.utf8).base64EncodedString())"></body></html>
         """
 
         let delegate = LoadWaiter()
@@ -236,8 +239,18 @@ final class BimiStore {
         cacheDirectory.appendingPathComponent("\(domain).png")
     }
 
+    /// Logos change and get withdrawn; a cached one is asked about again after this.
+    private static let diskLifetime: TimeInterval = 7 * 24 * 60 * 60
+
     private static func readDisk(_ domain: String) -> UIImage? {
-        guard let data = try? Data(contentsOf: cacheURL(domain)) else { return nil }
+        let url = cacheURL(domain)
+        guard let written = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        else { return nil }
+        guard written.timeIntervalSinceNow > -diskLifetime else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url) else { return nil }
         return UIImage(data: data)
     }
 

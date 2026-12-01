@@ -49,10 +49,7 @@ struct MailboxSettingsView: View {
                 }
 
                 Section {
-                    Picker("Filtering", selection: spamBinding(settings)) {
-                        ForEach(SpamFilterLevel.allCases) { Text($0.title).tag($0) }
-                    }
-                    .disabled(!canManage)
+                    LabeledContent("Filtering", value: settings.spamFilter.title)
                     Text(settings.spamFilter.detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -63,12 +60,11 @@ struct MailboxSettingsView: View {
                 } header: {
                     Text("Spam")
                 } footer: {
-                    Text("Spam scoring never blocks delivery — a message that scores badly lands in Spam, not nowhere.")
+                    Text("Set by an administrator. Spam scoring never blocks delivery — a message that scores badly lands in Spam, not nowhere.")
                 }
 
                 Section {
-                    Toggle("Reader AI features", isOn: aiBinding(settings))
-                        .disabled(!canManage)
+                    LabeledContent("Reader AI features", value: settings.aiFeatures ? "On" : "Off")
                     if let usage = settings.aiUsage, usage.calls > 0 {
                         LabeledContent("Calls this month", value: "\(usage.calls)")
                         LabeledContent("Tokens", value: usage.tokens.formatted())
@@ -76,7 +72,7 @@ struct MailboxSettingsView: View {
                 } header: {
                     Text("AI")
                 } footer: {
-                    Text("Summaries in the list, thread catch-ups and suggested replies, all run on Workers AI.")
+                    Text("Set by an administrator. Summaries in the list, thread catch-ups and suggested replies, all run on Workers AI.")
                 }
 
                 Section {
@@ -122,7 +118,7 @@ struct MailboxSettingsView: View {
                     } label: {
                         Label("Rules", systemImage: "line.3.horizontal.decrease")
                     }
-                    if canManage {
+                    if canManage && mailbox.type == .group {
                         NavigationLink {
                             MailboxSharingView(mailbox: mailbox)
                                 .environment(app)
@@ -193,25 +189,33 @@ struct MailboxSettingsView: View {
         }
     }
 
+    /// Sent as typed: an emptied field is `""`, which the server clears.
     private func saveText() async {
-        await apply(
+        let saved = await apply(
             MailboxSettingsPatch(
-                displayName: displayName.nilIfBlank,
-                signature: signature.nilIfBlank,
+                displayName: displayName,
+                signature: signature,
                 replyTo: replyTo.trimmingCharacters(in: .whitespaces)
             )
         )
+        guard saved, let settings else { return }
+        displayName = settings.displayName ?? ""
+        signature = settings.signature ?? ""
+        replyTo = settings.replyTo ?? ""
         app.show("Saved.", kind: .success)
     }
 
-    private func apply(_ patch: MailboxSettingsPatch) async {
+    @discardableResult
+    private func apply(_ patch: MailboxSettingsPatch) async -> Bool {
         isSaving = true
         defer { isSaving = false }
         do {
             settings = try await mail.client.updateMailboxSettings(mailbox.id, patch)
             await mail.refreshCatalogue()
+            return true
         } catch {
             app.handle(error)
+            return false
         }
     }
 
@@ -224,21 +228,8 @@ struct MailboxSettingsView: View {
         }
     }
 
-    // Toggles write straight through; text fields wait for Save.
-    private func spamBinding(_ settings: MailboxSettings) -> Binding<SpamFilterLevel> {
-        Binding(
-            get: { settings.spamFilter },
-            set: { value in Task { await apply(MailboxSettingsPatch(spamFilter: value)) } }
-        )
-    }
-
-    private func aiBinding(_ settings: MailboxSettings) -> Binding<Bool> {
-        Binding(
-            get: { settings.aiFeatures },
-            set: { value in Task { await apply(MailboxSettingsPatch(aiFeatures: value)) } }
-        )
-    }
-
+    // Toggles write straight through; text fields wait for Save. Spam policy
+    // and AI are admin-only, so they aren't written from here.
     private func pgpBinding(_ settings: MailboxSettings) -> Binding<PgpMode> {
         Binding(
             get: { settings.pgpMode },

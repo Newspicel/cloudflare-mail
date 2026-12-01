@@ -26,15 +26,18 @@
 		<string>com.apple.authentication-services-credential-provider-ui</string>
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).CredentialProviderViewController</string>
-		<key>ASCredentialProviderExtensionCapabilities</key>
+		<key>NSExtensionAttributes</key>
 		<dict>
-			<!-- Codes only. cfmail is a mail client, not a password manager. -->
-			<key>ProvidesOneTimeCodes</key>
-			<true/>
-			<key>ProvidesPasswords</key>
-			<false/>
-			<key>ProvidesPasskeys</key>
-			<false/>
+			<key>ASCredentialProviderExtensionCapabilities</key>
+			<dict>
+				<!-- Codes only. cfmail is a mail client, not a password manager. -->
+				<key>ProvidesOneTimeCodes</key>
+				<true/>
+				<key>ProvidesPasswords</key>
+				<false/>
+				<key>ProvidesPasskeys</key>
+				<false/>
+			</dict>
 		</dict>
 	</dict>
 </dict>

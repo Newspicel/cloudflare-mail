@@ -73,6 +73,15 @@ final class MailStore {
     /// its search field with it.
     var pendingSearch: String?
 
+    /// The last hub event that can change an open conversation: one thread, or
+    /// (no `threadId`) anything in a mailbox. `serial` keeps repeats distinct.
+    struct ConversationChange: Equatable {
+        var mailboxId: String
+        var threadId: String?
+        var serial: Int
+    }
+    private(set) var conversationChange: ConversationChange?
+
     // List
     private(set) var threads: [MailThread] = []
     private(set) var drafts: [Draft] = []
@@ -96,9 +105,14 @@ final class MailStore {
     private var streamTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var listTask: Task<Void, Never>?
-    /// Identifies the load that owns the loading flags; a superseded load must
+    private var moreTask: Task<Void, Never>?
+    /// Bumped whenever the list is thrown away (scope, view, filter), so a
+    /// response for the old list never lands in the new one.
+    private var listEpoch = 0
+    /// Identify the load that owns each loading flag; a superseded load must
     /// not clear them on its way out.
-    private var loadToken = UUID()
+    private var headToken = UUID()
+    private var moreToken = UUID()
 
     init(client: APIClient, app: AppModel) {
         self.client = client
@@ -165,11 +179,16 @@ final class MailStore {
 
     func labels(for threadId: String) -> [MessageLabelRef] { threadLabels[threadId] ?? [] }
 
-    /// The rows the list actually shows, after the category tab.
+    /// The rows the list actually shows, after the category tab. A tab picked
+    /// in the Inbox stays selected for when the reader comes back, but filters
+    /// nothing where the tabs aren't shown.
     var visibleThreads: [MailThread] {
-        guard category != .all else { return threads }
-        return threads.filter { category.contains($0.aiCategory) }
+        let active = activeCategory
+        guard active != .all else { return threads }
+        return threads.filter { active.contains($0.aiCategory) }
     }
+
+    private var activeCategory: MailCategory { showsCategories ? category : .all }
 
     /// Categories are only meaningful where something is doing the classifying.
     /// Turning AI off doesn't un-classify mail that already arrived, so already
@@ -207,8 +226,10 @@ final class MailStore {
             if let saved = Self.loadScope(), isValid(saved) { scope = saved }
             applyFocusFilter()
         }
+        async let labels: Void = loadLabelsIfNeeded()
         await loadList(reset: true)
         await loadCounts()
+        await labels
         startStream()
     }
 
@@ -217,6 +238,7 @@ final class MailStore {
         streamTask = nil
         refreshTask?.cancel()
         listTask?.cancel()
+        moreTask?.cancel()
         connection = .offline
     }
 
@@ -236,10 +258,7 @@ final class MailStore {
             withLoadsSuppressed { view = .inbox }
         }
         guard !suppressLoads else { return }
-        Task {
-            await loadList(reset: true)
-            await loadCounts()
-        }
+        Task { await loadSelection() }
     }
 
     /// Open a scope and a view together with one load — a tap on a mailbox
@@ -250,10 +269,15 @@ final class MailStore {
             self.scope = scope
             self.view = view
         }
-        Task {
-            await loadList(reset: true)
-            await loadCounts()
-        }
+        Task { await loadSelection() }
+    }
+
+    /// The labels only decorate rows, so they never hold up the list.
+    private func loadSelection() async {
+        async let labels: Void = loadLabelsIfNeeded()
+        await loadList(reset: true)
+        await loadCounts()
+        await labels
     }
 
     /// While true the selection `didSet`s update state but start no request.
@@ -269,6 +293,8 @@ final class MailStore {
     /// Drop the rows of the list that is about to be replaced, so a new scope
     /// never shows the old one's mail under its title.
     private func resetList() {
+        listEpoch += 1
+        moreTask?.cancel()
         threads = []
         drafts = []
         nextCursor = nil
@@ -277,6 +303,13 @@ final class MailStore {
     }
 
     // ─── Catalogue ──────────────────────────────────────────────────────────
+
+    /// A notification change, applied before its PUT lands so the next edit
+    /// and local alerts build on it rather than on the last server copy.
+    func setNotifyConfig(_ config: NotifyConfig) {
+        notifyConfigs[config.mailboxId] = config
+        BackgroundRefresh.cache(notifyConfigs: Array(notifyConfigs.values))
+    }
 
     func refreshCatalogue() async {
         do {
@@ -353,79 +386,149 @@ final class MailStore {
 
     // ─── Thread list ────────────────────────────────────────────────────────
 
+    /// `reset` re-reads the head of the list and merges it over the loaded
+    /// rows, keeping the pages below it; otherwise it loads the next page.
     func loadList(reset: Bool) async {
+        if reset { await loadHead(replace: false) } else { await loadMore() }
+    }
+
+    /// Back to page 1 alone, for when local rows can no longer be trusted.
+    func reloadList() async {
+        listEpoch += 1
+        moreTask?.cancel()
+        await loadHead(replace: true)
+    }
+
+    private func loadHead(replace: Bool) async {
         listTask?.cancel()
-        let task = Task { await performLoad(reset: reset) }
+        let task = Task { await performHeadLoad(replace: replace) }
         listTask = task
         await task.value
     }
 
-    private func performLoad(reset: Bool) async {
+    private func loadMore() async {
+        guard nextCursor != nil, !isLoadingMore else { return }
+        let task = Task { await performMoreLoad() }
+        moreTask = task
+        await task.value
+    }
+
+    private func performHeadLoad(replace: Bool) async {
         let token = UUID()
-        loadToken = token
-        if reset {
-            isLoadingList = true
-            listError = nil
-        } else {
-            guard nextCursor != nil, !isLoadingMore else { return }
-            isLoadingMore = true
-        }
-        defer {
-            // A load that was cancelled in favour of a newer one must leave
-            // the newer one's flags alone, or the list flashes "empty".
-            if loadToken == token {
-                isLoadingList = false
-                isLoadingMore = false
-            }
-        }
+        headToken = token
+        let epoch = listEpoch
+        isLoadingList = true
+        listError = nil
+        defer { if headToken == token { isLoadingList = false } }
 
         do {
             if view == .drafts, scope.folderId == nil {
-                let response = try await client.drafts(
-                    mailboxId: scope.mailboxId ?? APIClient.allMailboxes,
-                    cursor: reset ? nil : nextCursor
-                )
-                guard !Task.isCancelled else { return }
-                drafts = reset ? response.drafts : drafts + response.drafts
+                let response = try await client.drafts(mailboxId: scope.mailboxId ?? APIClient.allMailboxes)
+                guard !Task.isCancelled, epoch == listEpoch else { return }
+                drafts = response.drafts
                 threads = []
                 nextCursor = response.nextCursor
             } else {
-                let response: ThreadListResponse
-                if let folderId = scope.folderId {
-                    response = try await client.folderThreads(folderId, cursor: reset ? nil : nextCursor)
-                } else {
-                    response = try await client.threads(
-                        mailboxId: scope.mailboxId ?? APIClient.allMailboxes,
-                        view: view,
-                        cursor: reset ? nil : nextCursor,
-                        unreadOnly: unreadOnly
-                    )
-                }
-                guard !Task.isCancelled else { return }
-                threads = reset ? response.threads : threads + response.threads
+                let response = try await fetchThreads(cursor: nil)
+                guard !Task.isCancelled, epoch == listEpoch else { return }
+                if replace { threads = response.threads; nextCursor = response.nextCursor } else { mergeHead(response) }
                 drafts = []
-                nextCursor = response.nextCursor
-                await loadLabels(for: response.threads.map(\.id))
-                SpotlightIndex.index(response.threads) { [weak self] id in
-                    self?.mailbox(id: id)?.address
-                }
+                await adopt(response.threads)
             }
             listGeneration += 1
             lastUpdated = .now
         } catch is CancellationError {
             return
         } catch {
-            if reset { listError = error.localizedDescription }
+            if epoch == listEpoch { listError = error.localizedDescription }
             app.handle(error)
         }
+    }
+
+    private func performMoreLoad() async {
+        let token = UUID()
+        moreToken = token
+        let epoch = listEpoch
+        isLoadingMore = true
+        defer { if moreToken == token { isLoadingMore = false } }
+
+        do {
+            if view == .drafts, scope.folderId == nil {
+                let response = try await client.drafts(
+                    mailboxId: scope.mailboxId ?? APIClient.allMailboxes, cursor: nextCursor
+                )
+                guard !Task.isCancelled, epoch == listEpoch else { return }
+                let known = Set(drafts.map(\.id))
+                drafts += response.drafts.filter { !known.contains($0.id) }
+                nextCursor = response.nextCursor
+            } else {
+                let response = try await fetchThreads(cursor: nextCursor)
+                guard !Task.isCancelled, epoch == listEpoch else { return }
+                let known = Set(threads.map(\.id))
+                threads += response.threads.filter { !known.contains($0.id) }
+                nextCursor = response.nextCursor
+                await adopt(response.threads)
+            }
+            listGeneration += 1
+        } catch is CancellationError {
+            return
+        } catch {
+            app.handle(error)
+        }
+    }
+
+    private func fetchThreads(cursor: String?) async throws -> ThreadListResponse {
+        if let folderId = scope.folderId {
+            return try await client.folderThreads(folderId, cursor: cursor)
+        }
+        return try await client.threads(
+            mailboxId: scope.mailboxId ?? APIClient.allMailboxes,
+            view: view, cursor: cursor, unreadOnly: unreadOnly
+        )
+    }
+
+    private func adopt(_ fetched: [MailThread]) async {
+        await loadLabels(for: fetched.map(\.id))
+        SpotlightIndex.index(fetched) { [weak self] id in
+            self?.mailbox(id: id)?.address
+        }
+    }
+
+    /// Lays a fresh page 1 over the loaded list. Only rows that sort inside
+    /// page 1's range can be judged gone; older loaded rows stay, and so does
+    /// the cursor past them.
+    private func mergeHead(_ page: ThreadListResponse) {
+        guard page.nextCursor != nil, let last = page.threads.last else {
+            threads = page.threads
+            nextCursor = page.nextCursor
+            return
+        }
+        let fresh = Set(page.threads.map(\.id))
+        let tail = threads.filter { !fresh.contains($0.id) && Self.sortsBelow($0, last) }
+        threads = page.threads + tail
+        if tail.isEmpty { nextCursor = page.nextCursor }
+    }
+
+    /// The server's list order: newest `lastMsgAt` first, then id descending.
+    private static func sortsBelow(_ a: MailThread, _ b: MailThread) -> Bool {
+        a.lastMsgAt != b.lastMsgAt ? a.lastMsgAt < b.lastMsgAt : a.id < b.id
+    }
+
+    /// Puts a row back where the server would list it, if that place is loaded
+    /// and the list is still the one it was taken from.
+    private func reinsert(_ thread: MailThread, epoch: Int) {
+        guard epoch == listEpoch, !threads.contains(where: { $0.id == thread.id }) else { return }
+        let index = threads.firstIndex { Self.sortsBelow($0, thread) } ?? threads.count
+        guard index < threads.count || nextCursor == nil else { return }
+        threads.insert(thread, at: index)
     }
 
     /// Keep pulling pages while the selected category has too little to show.
     /// Bounded so a category with nothing in it can't walk the whole mailbox.
     private func loadUntilFilled(minimum: Int = 12, maxPages: Int = 4) async {
         var pages = 0
-        while category != .all, visibleThreads.count < minimum, nextCursor != nil, pages < maxPages {
-            await performLoad(reset: false)
+        while activeCategory != .all, visibleThreads.count < minimum, nextCursor != nil, pages < maxPages {
+            if isLoadingMore { await moreTask?.value } else { await loadMore() }
             pages += 1
         }
     }
@@ -435,10 +538,10 @@ final class MailStore {
         let items = view == .drafts ? drafts.map(\.id) : visibleThreads.map(\.id)
         // Prefetch a screenful early rather than at the very last row.
         guard let index = items.firstIndex(of: id), index >= items.count - 8 else { return }
-        await performLoad(reset: false)
+        await loadMore()
     }
 
-    private func loadLabels(for ids: [String]) async {
+    func loadLabels(for ids: [String]) async {
         guard !ids.isEmpty else { return }
         do {
             let fetched = try await client.labels(forThreads: ids)
@@ -469,8 +572,11 @@ final class MailStore {
         applyLocally(threadId: thread.id) { $0.unreadCount = read ? 0 : max($0.unreadCount, 1) }
         if read { Notifications.shared.dismiss(threadId: thread.id) }
         do {
-            try await client.patchThread(thread.id, read: read)
-            adjustUnread(mailboxId: thread.mailboxId, by: read ? -1 : 1, onlyIf: thread.isUnread == read)
+            try await writeRead(threadId: thread.id, mailboxId: thread.mailboxId, read: read)
+            adjustUnread(
+                mailboxId: thread.mailboxId, by: read ? -1 : 1,
+                onlyIf: thread.isUnread == read && !thread.trashed && !thread.spam
+            )
             await loadCounts()
         } catch {
             applyLocally(threadId: thread.id) { $0.unreadCount = thread.unreadCount }
@@ -478,58 +584,87 @@ final class MailStore {
         }
     }
 
+    /// Read state is the reader's own: the thread PATCH needs WRITE, a
+    /// message's `seen` only READ, so a read-only member goes message by
+    /// message, as the web app does. `messages` spares the fetch when the
+    /// caller already holds the conversation.
+    func writeRead(threadId: String, mailboxId: String, read: Bool, messages: [Message]? = nil) async throws {
+        if mailbox(id: mailboxId)?.canWrite == true {
+            _ = try await client.patchThread(threadId, read: read)
+            return
+        }
+        let loaded = if let messages { messages } else { try await client.thread(threadId).messages }
+        for message in loaded where message.isInbound && message.isSeen != read && !message.isTrashed {
+            _ = try await client.patchMessage(message.id, seen: read)
+        }
+    }
+
+    /// Trash also lists live conversations that hold a message trashed on its
+    /// own: a trashed thread goes whole, a live one loses only those messages.
+    nonisolated static func purgeTrash(_ threadId: String, trashed: Bool, client: APIClient) async throws {
+        if trashed {
+            try await client.deleteThread(threadId)
+            return
+        }
+        for message in try await client.thread(threadId).messages where message.isTrashed {
+            try await client.deleteMessage(message.id)
+        }
+    }
+
     func trash(_ thread: MailThread) async {
         await move(thread, label: "Moved to Trash") {
             try await self.client.patchThread(thread.id, trashed: true)
-        } undo: {
-            try await self.client.patchThread(thread.id, trashed: false)
         }
     }
 
     func restore(_ thread: MailThread) async {
         await move(thread, label: "Restored") {
             try await self.client.patchThread(thread.id, trashed: false, spam: false)
-        } undo: {
-            try await self.client.patchThread(thread.id, trashed: true)
         }
     }
 
     func markSpam(_ thread: MailThread, spam: Bool) async {
         await move(thread, label: spam ? "Reported as spam" : "Not spam") {
             try await self.client.patchThread(thread.id, spam: spam)
-        } undo: {
-            try await self.client.patchThread(thread.id, spam: !spam)
         }
     }
 
     func deleteForever(_ thread: MailThread) async {
+        let epoch = listEpoch
         removeLocally(threadId: thread.id)
         do {
-            try await client.deleteThread(thread.id)
+            try await Self.purgeTrash(thread.id, trashed: thread.trashed, client: client)
             app.show("Deleted permanently.", kind: .success)
+            await refreshUnread()
             await loadCounts()
         } catch {
             app.handle(error)
+            reinsert(thread, epoch: epoch)
             await loadList(reset: true)
         }
     }
 
     /// Optimistic move with a one-tap undo, shared by trash/spam/restore.
+    /// Marking spam clears trash on the server and vice versa, so undo writes
+    /// both flags back as they were.
     private func move(
         _ thread: MailThread,
         label: String,
-        action: @escaping @MainActor @Sendable () async throws -> Void,
-        undo: @escaping @MainActor @Sendable () async throws -> Void
+        action: @escaping @MainActor @Sendable () async throws -> Void
     ) async {
+        let epoch = listEpoch
         removeLocally(threadId: thread.id)
         do {
             try await action()
+            await refreshUnread()
             await loadCounts()
             app.show(label, kind: .success) { [weak self] in
                 guard let self else { return }
                 do {
-                    try await undo()
+                    try await self.client.patchThread(thread.id, trashed: thread.trashed, spam: thread.spam)
+                    self.reinsert(thread, epoch: epoch)
                     await self.loadList(reset: true)
+                    await self.refreshUnread()
                     await self.loadCounts()
                 } catch {
                     self.app.handle(error)
@@ -537,6 +672,7 @@ final class MailStore {
             }
         } catch {
             app.handle(error)
+            reinsert(thread, epoch: epoch)
             await loadList(reset: true)
         }
     }
@@ -549,6 +685,10 @@ final class MailStore {
     func markAllRead(mailboxId: String, view: MailView = .inbox) async {
         do {
             try await client.markAllRead(mailboxId: mailboxId, view: view)
+            // The refresh only re-reads page 1; rows below it are this list too.
+            if scope.mailboxId == mailboxId, self.view == view {
+                for index in threads.indices { threads[index].unreadCount = 0 }
+            }
             await Notifications.shared.dismissAll(mailboxId: mailboxId)
             await refreshEverything()
             app.show("Marked everything read.", kind: .success)
@@ -557,17 +697,23 @@ final class MailStore {
         }
     }
 
-    /// Stars a thread by starring its newest message — `marked` is a
-    /// message-level flag, and the list rows don't carry message ids.
+    /// `marked` is a message-level flag: a thread is starred while any live
+    /// message is. Unstarring clears every one of them; starring marks the
+    /// newest. The list rows don't carry message ids, hence the fetch.
     func toggleStar(_ thread: MailThread) async {
         do {
-            let detail = try await client.thread(thread.id)
-            guard let newest = detail.messages.max(by: { $0.date < $1.date }) else { return }
-            let starred = !newest.isStarred
-            try await client.patchMessage(newest.id, starred: starred)
-            if view == .marked, !starred {
-                removeLocally(threadId: thread.id)
+            let live = try await client.thread(thread.id).messages.filter { !$0.isTrashed }
+            let marked = live.filter(\.isStarred)
+            let starred = marked.isEmpty
+            if starred {
+                guard let newest = live.max(by: { $0.date < $1.date }) else { return }
+                try await client.patchMessage(newest.id, starred: true)
+            } else {
+                for message in marked { try await client.patchMessage(message.id, starred: false) }
+                if view == .marked { removeLocally(threadId: thread.id) }
             }
+            // Rows don't carry a starred flag, so the button can't say which way it went.
+            app.show(starred ? "Starred." : "Unstarred.", kind: .success)
             await loadCounts()
         } catch {
             app.handle(error)
@@ -575,31 +721,39 @@ final class MailStore {
     }
 
     func file(_ threadIds: [String], into folder: Folder) async {
+        let epoch = listEpoch
+        let taken = threads.filter { threadIds.contains($0.id) }
         for id in threadIds { removeLocally(threadId: id) }
         do {
             try await client.fileThreads(threadIds, into: folder.id)
             await refreshFolders()
+            await refreshUnread()
             await loadCounts()
             app.show("Moved to \(folder.name).", kind: .success)
         } catch {
             app.handle(error)
+            for thread in taken { reinsert(thread, epoch: epoch) }
             await loadList(reset: true)
         }
     }
 
     func unfile(_ thread: MailThread, from folder: Folder) async {
+        let epoch = listEpoch
         removeLocally(threadId: thread.id)
         do {
             try await client.unfileThread(thread.id, from: folder.id)
             await refreshFolders()
+            await refreshUnread()
             app.show("Removed from \(folder.name).", kind: .success)
         } catch {
             app.handle(error)
+            reinsert(thread, epoch: epoch)
             await loadList(reset: true)
         }
     }
 
     func toggleLabel(_ label: MailLabel, on thread: MailThread) async {
+        if threadLabels[thread.id] == nil { await loadLabels(for: [thread.id]) }
         let applied = labels(for: thread.id).contains { $0.id == label.id }
         do {
             if applied {
@@ -636,31 +790,38 @@ final class MailStore {
             if read { Notifications.shared.dismiss(threadId: thread.id) }
         }
         do {
-            for thread in targets { try await client.patchThread(thread.id, read: read) }
+            for thread in targets { try await writeRead(threadId: thread.id, mailboxId: thread.mailboxId, read: read) }
             await refreshCatalogue()
             await loadCounts()
         } catch {
             app.handle(error)
-            await loadList(reset: true)
+            await reloadList()
         }
     }
 
     func bulkTrash() async {
+        let epoch = listEpoch
         let targets = selectedThreads
         clearSelection()
         for thread in targets { removeLocally(threadId: thread.id) }
         do {
             for thread in targets { try await client.patchThread(thread.id, trashed: true) }
+            await refreshUnread()
             await loadCounts()
             app.show("Moved \(targets.count) to Trash.", kind: .success) { [weak self] in
                 guard let self else { return }
-                for thread in targets { _ = try? await self.client.patchThread(thread.id, trashed: false) }
+                for thread in targets {
+                    guard (try? await self.client.patchThread(thread.id, trashed: thread.trashed, spam: thread.spam)) != nil
+                    else { continue }
+                    self.reinsert(thread, epoch: epoch)
+                }
                 await self.loadList(reset: true)
+                await self.refreshUnread()
                 await self.loadCounts()
             }
         } catch {
             app.handle(error)
-            await loadList(reset: true)
+            await reloadList()
         }
     }
 
@@ -669,8 +830,10 @@ final class MailStore {
         clearSelection()
         do {
             for thread in targets {
-                let detail = try await client.thread(thread.id)
-                guard let newest = detail.messages.max(by: { $0.date < $1.date }) else { continue }
+                let live = try await client.thread(thread.id).messages.filter { !$0.isTrashed }
+                guard !live.contains(where: \.isStarred),
+                      let newest = live.max(by: { $0.date < $1.date })
+                else { continue }
                 try await client.patchMessage(newest.id, starred: true)
             }
             await loadCounts()
@@ -685,11 +848,12 @@ final class MailStore {
         for thread in targets { removeLocally(threadId: thread.id) }
         do {
             for thread in targets { try await client.patchThread(thread.id, trashed: false, spam: false) }
+            await refreshUnread()
             await loadCounts()
             app.show("Restored \(targets.count).", kind: .success)
         } catch {
             app.handle(error)
-            await loadList(reset: true)
+            await reloadList()
         }
     }
 
@@ -698,12 +862,13 @@ final class MailStore {
         clearSelection()
         for thread in targets { removeLocally(threadId: thread.id) }
         do {
-            for thread in targets { try await client.deleteThread(thread.id) }
+            for thread in targets { try await Self.purgeTrash(thread.id, trashed: thread.trashed, client: client) }
+            await refreshUnread()
             await loadCounts()
             app.show("Deleted \(targets.count) permanently.", kind: .success)
         } catch {
             app.handle(error)
-            await loadList(reset: true)
+            await reloadList()
         }
     }
 
@@ -713,11 +878,12 @@ final class MailStore {
         for thread in targets { removeLocally(threadId: thread.id) }
         do {
             for thread in targets { try await client.patchThread(thread.id, spam: spam) }
+            await refreshUnread()
             await loadCounts()
             app.show(spam ? "Reported \(targets.count) as spam." : "Moved \(targets.count) to Inbox.", kind: .success)
         } catch {
             app.handle(error)
-            await loadList(reset: true)
+            await reloadList()
         }
     }
 
@@ -730,7 +896,7 @@ final class MailStore {
             await loadCounts()
         } catch {
             app.handle(error)
-            await loadList(reset: true)
+            await reloadList()
         }
     }
 
@@ -771,6 +937,17 @@ final class MailStore {
         selectedThreadIds.remove(threadId)
     }
 
+    /// The sidebar unread leaves out trashed, spam and filed threads, so a move
+    /// shifts it in ways the moved row alone can't tell; re-read it.
+    private func refreshUnread() async {
+        guard let loaded = try? await client.mailboxes() else { return }
+        for mailbox in loaded {
+            guard let index = mailboxes.firstIndex(where: { $0.id == mailbox.id }) else { continue }
+            mailboxes[index].unread = mailbox.unread
+        }
+        Notifications.shared.setBadge(totalUnread)
+    }
+
     private func adjustUnread(mailboxId: String, by delta: Int, onlyIf condition: Bool) {
         guard condition, let index = mailboxes.firstIndex(where: { $0.id == mailboxId }) else { return }
         mailboxes[index].unread = max(0, mailboxes[index].unread + delta)
@@ -782,7 +959,7 @@ final class MailStore {
     func noteThreadRead(_ threadId: String, mailboxId: String) {
         guard let thread = threads.first(where: { $0.id == threadId }), thread.isUnread else { return }
         applyLocally(threadId: threadId) { $0.unreadCount = 0 }
-        adjustUnread(mailboxId: mailboxId, by: -1, onlyIf: true)
+        adjustUnread(mailboxId: mailboxId, by: -1, onlyIf: !thread.trashed && !thread.spam)
         Notifications.shared.dismiss(threadId: threadId)
     }
 
@@ -844,10 +1021,16 @@ final class MailStore {
             return
 
         case .newMessage(let mailboxId, _, let threadId):
+            noteConversationChange(mailboxId: mailboxId, threadId: threadId)
             await handleNewMail(mailboxId: mailboxId, threadId: threadId)
             scheduleRefresh()
 
-        case .messageSent, .threadUpdated, .mailboxChanged:
+        case .messageSent(let mailboxId, _, let threadId), .threadUpdated(let mailboxId, let threadId):
+            noteConversationChange(mailboxId: mailboxId, threadId: threadId)
+            scheduleRefresh()
+
+        case .mailboxChanged(let mailboxId):
+            noteConversationChange(mailboxId: mailboxId, threadId: nil)
             scheduleRefresh()
 
         case .threadRead(_, let threadId, let read):
@@ -880,6 +1063,12 @@ final class MailStore {
         }
     }
 
+    private func noteConversationChange(mailboxId: String, threadId: String?) {
+        conversationChange = ConversationChange(
+            mailboxId: mailboxId, threadId: threadId, serial: (conversationChange?.serial ?? 0) + 1
+        )
+    }
+
     /// One refresh per burst: delivery fans out several events per message.
     private func scheduleRefresh(after delay: Duration = .milliseconds(600)) {
         refreshTask?.cancel()
@@ -895,7 +1084,7 @@ final class MailStore {
     /// One fetch of the new message serves both jobs: raising an alert when the
     /// app isn't frontmost, and pulling out a verification code for AutoFill.
     private func handleNewMail(mailboxId: String, threadId: String) async {
-        let config = notifyConfigs[mailboxId] ?? .defaultOn
+        let config = notifyConfigs[mailboxId] ?? .unsaved
         let wantsAlert = !isSceneActive && !config.isOff
             && !FocusFilterState.silences(mailboxId: mailboxId)
         do {
@@ -919,6 +1108,7 @@ final class MailStore {
                 preview: newest.aiSummary?.nilIfBlank ?? newest.snippet,
                 level: level
             )
+            if level != .none { BackgroundRefresh.noteAnnounced(lastMsgAt: detail.thread.lastMsgAt) }
         } catch {
             Self.log.debug("new-mail lookup failed: \(error.localizedDescription, privacy: .public)")
         }

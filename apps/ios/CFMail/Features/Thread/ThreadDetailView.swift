@@ -13,6 +13,8 @@ struct ThreadDetailView: View {
     @State private var showingRemind = false
     @State private var showingLabels = false
     @State private var folderPicker: FolderPickerRequest?
+    /// The conversation a closing action (trash, spam, unread) is running on.
+    @State private var leaving: String?
 
     var body: some View {
         Group {
@@ -36,7 +38,22 @@ struct ThreadDetailView: View {
                 client: mail.client, app: app, mail: mail
             )
             model = created
+            async let labels: Void = mail.loadLabels(for: [threadId])
             await created.load(markRead: app.prefs.marksReadOnOpen)
+            await labels
+        }
+        .onChange(of: mail.conversationChange) { _, change in
+            guard let change, let model, model.threadId == threadId,
+                  change.mailboxId == mailboxId, change.threadId == nil || change.threadId == threadId
+            else { return }
+            model.hubTouched()
+        }
+        // Labels are the thread's mailbox's, not the list's: search and All
+        // Mail open threads from mailboxes the list isn't scoped to.
+        .task(id: mailboxId) {
+            if mail.labelsByMailbox[mailboxId] == nil {
+                await mail.reloadLabels(mailboxId: mailboxId)
+            }
         }
         .sheet(isPresented: $showingRemind) {
             RemindSheet(threadId: threadId, mailboxId: mailboxId, messageId: model?.newest?.id)
@@ -250,19 +267,18 @@ struct ThreadDetailView: View {
             }
         }
 
-        ToolbarItem(placement: .bottomBar) {
-            Button("Move to Trash", systemImage: "trash") {
-                guard let thread = model?.thread else { return }
-                Task {
-                    await mail.trash(thread)
-                    navigator.closeThread()
+        if mail.mailbox(id: mailboxId)?.canWrite == true {
+            ToolbarItem(placement: .bottomBar) {
+                Button("Move to Trash", systemImage: "trash") {
+                    guard let thread = model?.thread else { return }
+                    leave { await mail.trash(thread) }
                 }
+                .disabled(model?.thread == nil || leaving == threadId)
             }
-            .disabled(model?.thread == nil)
-        }
-        ToolbarItem(placement: .bottomBar) {
-            Button("Move", systemImage: "folder") {
-                folderPicker = FolderPickerRequest(threadIds: [threadId])
+            ToolbarItem(placement: .bottomBar) {
+                Button("Move", systemImage: "folder") {
+                    folderPicker = FolderPickerRequest(threadIds: [threadId])
+                }
             }
         }
         ToolbarSpacer(.flexible, placement: .bottomBar)
@@ -318,19 +334,19 @@ struct ThreadDetailView: View {
             }
             Divider()
         }
-        if let thread = model?.thread {
-            Button("Star", systemImage: "star") {
-                Task { await mail.toggleStar(thread) }
+        if let model, !model.messages.isEmpty {
+            Button(model.isStarred ? "Unstar" : "Star", systemImage: model.isStarred ? "star.slash" : "star") {
+                Task { await model.toggleThreadStar() }
             }
         }
-        Button("Mark as Unread", systemImage: "envelope.badge") {
-            Task {
-                await model?.markUnread()
-                navigator.closeThread()
+        if let model {
+            Button("Mark as Unread", systemImage: "envelope.badge") {
+                leave { await model.markUnread() }
             }
+            .disabled(leaving == threadId)
         }
         Button("Remind Me…", systemImage: "bell") { showingRemind = true }
-        if !mail.activeLabels.isEmpty {
+        if canWrite, !(mail.labelsByMailbox[mailboxId] ?? []).isEmpty {
             Button("Labels…", systemImage: "tag") { showingLabels = true }
         }
         if model?.hasAI == true {
@@ -345,21 +361,17 @@ struct ThreadDetailView: View {
             }
         }
         Divider()
-        if let thread = model?.thread {
+        if canWrite, let thread = model?.thread {
             if thread.spam {
                 Button("Not Spam", systemImage: "hand.thumbsup") {
-                    Task {
-                        await mail.markSpam(thread, spam: false)
-                        navigator.closeThread()
-                    }
+                    leave { await mail.markSpam(thread, spam: false) }
                 }
+                .disabled(leaving == threadId)
             } else {
                 Button("Report Spam", systemImage: "xmark.bin") {
-                    Task {
-                        await mail.markSpam(thread, spam: true)
-                        navigator.closeThread()
-                    }
+                    leave { await mail.markSpam(thread, spam: true) }
                 }
+                .disabled(leaving == threadId)
             }
         }
         if let web = ThreadActivity.webURL(
@@ -368,6 +380,19 @@ struct ThreadDetailView: View {
             ShareLink(item: web) {
                 Label("Share Link", systemImage: "square.and.arrow.up")
             }
+        }
+    }
+
+    /// One at a time per conversation, and the close only lands if the reader
+    /// is still on it when the request comes back.
+    private func leave(after action: @escaping @MainActor () async -> Void) {
+        let id = threadId
+        guard leaving != id else { return }
+        leaving = id
+        Task {
+            await action()
+            if leaving == id { leaving = nil }
+            navigator.closeThread(id)
         }
     }
 

@@ -57,18 +57,23 @@ final class SearchModel {
             isLoading = false
             isLoadingMore = false
         }
+        // A page that never arrived mustn't count, or the retry skips one.
+        let previousPage = query.page
+        func rollBack() {
+            if page > 0, query.page == page { query.page = previousPage }
+        }
         query.page = page
         do {
             let response = try await client.search(query)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return rollBack() }
             results = page == 0 ? response.results : results + response.results
             hasMore = response.hasMore
             hasRun = true
         } catch is CancellationError {
-            return
+            rollBack()
         } catch {
             self.error = error.localizedDescription
-            if page == 0 { results = [] }
+            if page == 0 { results = [] } else { rollBack() }
         }
     }
 }

@@ -34,12 +34,13 @@ struct ComposeView: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
-            .interactiveDismissDisabled(model?.hasContent == true)
+            .interactiveDismissDisabled(model.map { $0.hasContent && !$0.isUntouchedDraft } == true)
         }
         .task {
             guard model == nil else { return }
             let created = ComposeModel(context: context, client: mail.client, app: app, mail: mail)
             model = created
+            await created.unscheduleIfNeeded()
             await mail.loadContactsIfNeeded()
             await created.loadSignature()
             await created.checkRecipients()
@@ -92,7 +93,9 @@ struct ComposeView: View {
             }
             Button("Save Draft") {
                 Task {
-                    await model?.saveDraft(silent: false)
+                    // A failed save keeps the composer open: closing it would
+                    // throw away the only copy of what was written.
+                    guard await model?.saveDraft(silent: false) == true else { return }
                     await mail.loadList(reset: true)
                     dismiss()
                 }
@@ -130,7 +133,8 @@ struct ComposeView: View {
                     people: $model.to,
                     contacts: mail.contacts,
                     blocked: blocked,
-                    onPickContact: { contactPicker = .to }
+                    onPickContact: { contactPicker = .to },
+                    input: $model.pendingTo
                 ) {
                     model.scheduleDraftSave()
                     Task { await model.checkRecipients() }
@@ -139,14 +143,16 @@ struct ComposeView: View {
                 if model.showsCcBcc {
                     RecipientField(
                         title: "Cc", people: $model.cc, contacts: mail.contacts,
-                        blocked: blocked, onPickContact: { contactPicker = .cc }
+                        blocked: blocked, onPickContact: { contactPicker = .cc },
+                        input: $model.pendingCc
                     ) {
                         model.scheduleDraftSave()
                         Task { await model.checkRecipients() }
                     }
                     RecipientField(
                         title: "Bcc", people: $model.bcc, contacts: mail.contacts,
-                        blocked: blocked, onPickContact: { contactPicker = .bcc }
+                        blocked: blocked, onPickContact: { contactPicker = .bcc },
+                        input: $model.pendingBcc
                     ) {
                         model.scheduleDraftSave()
                         Task { await model.checkRecipients() }
@@ -160,7 +166,7 @@ struct ComposeView: View {
                         HStack(spacing: 4) {
                             Text("Cc/Bcc, From:")
                                 .foregroundStyle(.secondary)
-                            Text(model.fromMailbox?.address ?? "")
+                            Text(model.fromDisplay)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             Spacer()
@@ -214,6 +220,16 @@ struct ComposeView: View {
                         }
                     }
 
+                if let signature = model.signature {
+                    Text("-- \n\(signature)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 17)
+                        .padding(.bottom, 10)
+                        .accessibilityLabel("Signature, added when this sends: \(signature)")
+                }
+
                 if !model.attachments.isEmpty { attachmentsBlock(model) }
 
                 if let quote = model.quote {
@@ -254,10 +270,16 @@ struct ComposeView: View {
                     .pickerStyle(.menu)
                     .tint(.primary)
                     .onChange(of: model.mailboxId) { _, _ in
-                        Task { await model.loadSignature() }
+                        Task { await model.mailboxChanged() }
+                    }
+                    if let alias = model.fromAddress {
+                        Text("as \(alias)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 } else {
-                    Text(model.fromMailbox?.address ?? "")
+                    Text(model.fromDisplay)
                         .font(.body)
                         .lineLimit(1)
                 }
@@ -328,7 +350,7 @@ struct ComposeView: View {
             }
             Menu {
                 Picker("Format", selection: $model.format) {
-                    ForEach(EditorFormat.allCases) { Text($0.title).tag($0) }
+                    ForEach([EditorFormat.text, .markdown]) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.inline)
                 .onChange(of: model.format) { _, _ in model.scheduleDraftSave() }
@@ -380,7 +402,9 @@ struct ComposeView: View {
                     dismiss()
                     return
                 }
-                if model.hasContent {
+                if model.isUntouchedDraft {
+                    dismiss()
+                } else if model.hasContent {
                     showingDiscardPrompt = true
                 } else {
                     // Nothing left to keep — including a draft an earlier

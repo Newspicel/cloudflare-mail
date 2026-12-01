@@ -92,7 +92,6 @@ final class Notifications {
     func dismiss(threadId: String) {
         let center = UNUserNotificationCenter.current()
         center.removeDeliveredNotifications(withIdentifiers: ["mail-\(threadId)"])
-        BackgroundRefresh.forget(threadId: threadId)
     }
 
     /// "Mark all read" doesn't enumerate threads, so drop the mailbox's alerts.

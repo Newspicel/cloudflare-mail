@@ -8,7 +8,10 @@ import WebKit
 /// (so opening mail never leaks the reader's IP), plus inline `cid:` parts to
 /// same-origin attachment URLs. Both need the session cookie, so the web view
 /// runs against the default data store with the app's cookies copied in, and
-/// page JavaScript stays off.
+/// page JavaScript stays off. The server's pass is a denylist, so the document
+/// also carries the web app's CSP (nothing remote but same-origin images), and
+/// the only navigation the view admits is its own load: a meta refresh or a
+/// form can't replace the message, and a tapped link leaves the app.
 ///
 /// Mail styles its text for the page the sender's client assumed — nearly
 /// always white — and rarely paints a background of its own, so on a dark
@@ -33,8 +36,11 @@ struct HTMLMessageView: UIViewRepresentable {
         config.suppressesIncrementalRendering = true
         config.dataDetectorTypes = [.link, .phoneNumber, .calendarEvent, .address]
 
-        let view = WKWebView(frame: .zero, configuration: config)
+        let view = MessageWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
+        view.onReflow = { [weak coordinator = context.coordinator] view in
+            coordinator?.reflowed(view)
+        }
         view.scrollView.isScrollEnabled = false
         view.scrollView.bounces = false
         view.scrollView.contentInsetAdjustmentBehavior = .never
@@ -53,9 +59,12 @@ struct HTMLMessageView: UIViewRepresentable {
         guard context.coordinator.loadedDocument != document else { return }
         context.coordinator.loadedDocument = document
         context.coordinator.theme = theme
-        context.coordinator.armRevealFallback(view)
+        let coordinator = context.coordinator
+        coordinator.isLoaded = false
+        coordinator.armRevealFallback(view)
         Task {
             await Self.syncCookies(for: baseURL, into: view.configuration.websiteDataStore)
+            coordinator.expectLoad(of: baseURL)
             view.loadHTMLString(document, baseURL: baseURL)
         }
     }
@@ -106,20 +115,33 @@ struct HTMLMessageView: UIViewRepresentable {
         var quoteBar: String { isDark ? "#48484a" : "#d1d1d6" }
     }
 
+    /// The web app's frame policy (`email-frame.tsx`). A `loadHTMLString`
+    /// document's origin is its base URL, so `'self'` is the instance: the
+    /// image proxy and `cid:` attachment routes, and nothing else.
+    private static let csp =
+        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
+        + "font-src 'self' data:; script-src 'none'; base-uri 'none'; form-action 'none'"
+
     private static func document(for body: String, theme: Theme) -> String {
         """
         <!doctype html>
         <html>
         <head>
         <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="\(csp)">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>
-          html { color-scheme: \(theme.scheme); }
+          html { color-scheme: \(theme.scheme); overflow-x: hidden; }
           html, body {
             margin: 0; padding: 0; background: transparent;
             -webkit-text-size-adjust: 100%;
-            overflow-x: hidden;
           }
+          /* The view takes the content's height, so the page must not take
+             the view's: beats the mail's own `html,body{height:100%}`. */
+          :root, :root > body { height: auto !important; min-height: 0 !important; }
+          /* `fitScript` measures the body, so the first and last blocks'
+             margins (and floats) must stay inside it, not collapse past it. */
+          :root > body { display: flow-root !important; }
           body {
             /* The system body font at the reader's Dynamic Type size. */
             font: -apple-system-body;
@@ -127,11 +149,11 @@ struct HTMLMessageView: UIViewRepresentable {
             color: \(theme.text);
             word-break: break-word; overflow-wrap: anywhere;
           }
-          img { max-width: 100% !important; height: auto; border-radius: 4px; }
-          /* Layout emails love fixed-width tables; let them scroll instead of
-             forcing the whole message body sideways. */
-          table { max-width: 100% !important; }
-          .cfmail-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+          /* Fixed-width layouts clamp to the view; what the CSS can't shrink
+             (hard cell widths) is scaled down by `fitScript`. */
+          img, video, table, div { max-width: 100% !important; }
+          table { min-width: 0 !important; }
+          img { height: auto; border-radius: 4px; }
           a { color: \(theme.link); }
           pre, code { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
           blockquote {
@@ -298,13 +320,54 @@ struct HTMLMessageView: UIViewRepresentable {
     })
     """#
 
+    /// Content the stylesheet can't shrink to the view (hard `width=600`
+    /// cells) is laid out at its natural width and scaled down to fit, as the
+    /// web app does, instead of being clipped by a view that can't scroll.
+    /// Returns the height as displayed. Starts from the unscaled layout, so it
+    /// is safe to run again after the width or the content changed.
+    private static let fitScript = #"""
+    (function () {
+      var body = document.body, root = document.documentElement;
+      if (!body) return 0;
+      body.style.removeProperty('width');
+      body.style.removeProperty('transform');
+      body.style.removeProperty('transform-origin');
+      var view = root.clientWidth;
+      var wide = Math.max(root.scrollWidth, body.scrollWidth);
+      var scale = view > 0 && wide > view + 1 ? view / wide : 1;
+      if (scale < 1) {
+        body.style.setProperty('width', wide + 'px', 'important');
+        body.style.setProperty('transform', 'scale(' + scale + ')', 'important');
+        body.style.setProperty('transform-origin', '0 0', 'important');
+      }
+      return Math.ceil(body.scrollHeight * scale);
+    })()
+    """#
+
+    /// Where an in-page anchor sits in the displayed (scaled) body, or -1.
+    /// An empty fragment or `#top` with no such element means the top.
+    private static let anchorScript = #"""
+    (function (id) {
+      var el = id ? document.getElementById(id) || document.getElementsByName(id)[0] : null;
+      if (!el) return id === '' || id.toLowerCase() === 'top' ? 0 : -1;
+      return el.getBoundingClientRect().top + window.scrollY;
+    })
+    """#
+
     final class Coordinator: NSObject, WKNavigationDelegate {
         @Binding var height: CGFloat
         let onOpenURL: (URL) -> Void
         var loadedDocument: String?
         var theme: Theme?
+        /// Set at `didFinish`; until then there is no layout worth measuring.
+        var isLoaded = false
         private var measureTask: Task<Void, Never>?
         private var revealTask: Task<Void, Never>?
+        private var reflowTask: Task<Void, Never>?
+        /// `loadHTMLString` calls not yet seen in `decidePolicyFor`; each one
+        /// admits exactly one main-frame navigation to the base URL.
+        private var pendingLoads = 0
+        private var baseURL: URL?
 
         init(height: Binding<CGFloat>, onOpenURL: @escaping (URL) -> Void) {
             _height = height
@@ -322,12 +385,33 @@ struct HTMLMessageView: UIViewRepresentable {
             }
         }
 
+        func expectLoad(of url: URL) {
+            baseURL = url
+            pendingLoads += 1
+        }
+
+        /// The view's width or text size changed, so the body reflowed: the
+        /// height measured at load would now clip it or leave a gap. WebKit
+        /// relayouts a beat after the bounds change, so measure twice.
+        func reflowed(_ webView: WKWebView) {
+            guard isLoaded else { return }
+            reflowTask?.cancel()
+            reflowTask = Task { [weak self, weak webView] in
+                for delay in [0.1, 0.4] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, let self, let webView else { return }
+                    await self.measure(webView)
+                }
+            }
+        }
+
         private static func reveal(_ webView: WKWebView) {
             guard webView.alpha < 1 else { return }
             UIView.animate(withDuration: 0.15) { webView.alpha = 1 }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            isLoaded = true
             measureTask?.cancel()
             measureTask = Task { [weak self, weak webView] in
                 guard let self, let webView else { return }
@@ -356,9 +440,7 @@ struct HTMLMessageView: UIViewRepresentable {
         }
 
         private func measure(_ webView: WKWebView) async {
-            let result = try? await webView.evaluateJavaScript(
-                "Math.ceil(document.body.scrollHeight)"
-            )
+            let result = try? await webView.evaluateJavaScript(HTMLMessageView.fitScript)
             guard let value = result as? CGFloat, value > 0 else { return }
             if abs(value - height) > 1 { height = value }
         }
@@ -367,17 +449,87 @@ struct HTMLMessageView: UIViewRepresentable {
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction
         ) async -> WKNavigationActionPolicy {
-            // The only navigation this view performs is its own `loadHTMLString`.
             // Anything the reader taps leaves the app instead of replacing the
             // message body.
-            guard navigationAction.navigationType == .linkActivated,
-                  let url = navigationAction.request.url
-            else {
+            if navigationAction.navigationType == .linkActivated {
+                guard let url = navigationAction.request.url else { return .cancel }
+                // An in-page anchor would resolve against the base URL and open
+                // the instance in Safari; the reader scrolls to it instead.
+                if let fragment = url.fragment(percentEncoded: false),
+                   Self.withoutFragment(url) == Self.withoutFragment(webView.url) {
+                    Task { [weak webView] in
+                        guard let webView else { return }
+                        await Self.scroll(webView, to: fragment)
+                    }
+                } else {
+                    onOpenURL(url)
+                }
+                return .cancel
+            }
+            // The only navigation this view performs is its own
+            // `loadHTMLString`. A meta refresh, a form post, a reload: cancelled.
+            if pendingLoads > 0,
+               navigationAction.navigationType == .other,
+               navigationAction.targetFrame?.isMainFrame == true,
+               let url = navigationAction.request.url,
+               url.absoluteString == "about:blank" || isBase(url) {
+                pendingLoads -= 1
                 return .allow
             }
-            onOpenURL(url)
             return .cancel
         }
+
+        private static func withoutFragment(_ url: URL?) -> String? {
+            guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
+            parts.fragment = nil
+            if parts.path.isEmpty { parts.path = "/" }
+            return parts.string
+        }
+
+        /// The web view doesn't scroll (it's as tall as the message), so the
+        /// thread's scroll view has to move to the anchor.
+        private static func scroll(_ webView: WKWebView, to fragment: String) async {
+            guard let data = try? JSONEncoder().encode(fragment),
+                  let literal = String(data: data, encoding: .utf8) else { return }
+            let result = try? await webView.evaluateJavaScript(HTMLMessageView.anchorScript + "(\(literal))")
+            guard let offset = result as? CGFloat, offset >= 0 else { return }
+            var ancestor = webView.superview
+            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+            guard let outer = ancestor as? UIScrollView else { return }
+            let inset = outer.adjustedContentInset
+            let target = webView.convert(CGPoint(x: 0, y: offset), to: outer).y - inset.top
+            let bottom = max(outer.contentSize.height + inset.bottom - outer.bounds.height, -inset.top)
+            outer.setContentOffset(CGPoint(x: outer.contentOffset.x, y: min(max(target, -inset.top), bottom)), animated: true)
+        }
+
+        private func isBase(_ url: URL) -> Bool {
+            guard let baseURL else { return false }
+            return url.scheme == baseURL.scheme && url.host() == baseURL.host() && url.port == baseURL.port
+        }
+    }
+}
+
+/// A web view that reports when its body has to reflow: a new width (rotation,
+/// the iPad sidebar, Split View) or a new Dynamic Type size.
+final class MessageWebView: WKWebView {
+    var onReflow: ((WKWebView) -> Void)?
+    private var laidOutWidth: CGFloat = 0
+
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: MessageWebView, _) in
+            view.onReflow?(view)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard abs(bounds.width - laidOutWidth) >= 1 else { return }
+        laidOutWidth = bounds.width
+        onReflow?(self)
     }
 }
 

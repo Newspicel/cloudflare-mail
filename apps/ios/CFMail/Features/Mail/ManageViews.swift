@@ -248,6 +248,7 @@ struct FoldersView: View {
 
     @State private var newName = ""
     @State private var editing: Folder?
+    @State private var deleting: Folder?
 
     var body: some View {
         List {
@@ -269,7 +270,7 @@ struct FoldersView: View {
                     .buttonStyle(.plain)
                     .swipeActions {
                         Button(role: .destructive) {
-                            Task { await delete(folder) }
+                            deleting = folder
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
@@ -308,6 +309,16 @@ struct FoldersView: View {
             .environment(app)
             .presentationDetents([.medium])
         }
+        .confirmationDialog(
+            "Delete the folder “\(deleting?.name ?? "")”?",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible,
+            presenting: deleting
+        ) { folder in
+            Button("Delete Folder", role: .destructive) { Task { await delete(folder) } }
+        } message: { _ in
+            Text("The folder is removed; its conversations return to their mailboxes.")
+        }
     }
 
     private func create() async {
@@ -325,6 +336,9 @@ struct FoldersView: View {
         do {
             try await mail.client.deleteFolder(folder.id)
             await mail.refreshFolders()
+            if mail.scope.folderId == folder.id {
+                mail.select(scope: .mailbox(APIClient.allMailboxes), view: .inbox)
+            }
         } catch {
             app.handle(error)
         }

@@ -16,6 +16,7 @@ struct ThreadListView: View {
     @State private var folderPicker: FolderPickerRequest?
     @State private var labelPicker: MailThread?
     @State private var confirmEmptyTrash = false
+    @State private var isEmptyingTrash = false
 
     var body: some View {
         @Bindable var mail = mail
@@ -57,7 +58,9 @@ struct ThreadListView: View {
             search.text = value
             search.run(mail.client)
         }
-        .onChange(of: mail.pendingSearch) { _, query in
+        // `initial`: a Siri or Contacts search can create this list with the
+        // query already waiting.
+        .onChange(of: mail.pendingSearch, initial: true) { _, query in
             guard let query else { return }
             mail.pendingSearch = nil
             searchText = query
@@ -169,6 +172,18 @@ struct ThreadListView: View {
     /// then Flag, then a place to file it. Trash and Spam get their own.
     @ViewBuilder
     private func trailingSwipe(for thread: MailThread) -> some View {
+        if !canWrite(thread) {
+            Button { Task { await mail.toggleStar(thread) } } label: {
+                Label("Star", systemImage: "star.fill")
+            }
+            .tint(.orange)
+        } else {
+            writableTrailingSwipe(for: thread)
+        }
+    }
+
+    @ViewBuilder
+    private func writableTrailingSwipe(for thread: MailThread) -> some View {
         switch mail.view {
         case .trash:
             Button(role: .destructive) {
@@ -251,9 +266,16 @@ struct ThreadListView: View {
     private var searchResults: some View {
         if search.isLoading && search.results.isEmpty {
             ForEach(0..<6, id: \.self) { _ in ThreadRowPlaceholder() }
-        } else if let error = search.error {
-            EmptyState(symbol: "exclamationmark.triangle", title: "Search Failed", message: error)
-                .listRowSeparator(.hidden)
+        } else if let error = search.error, search.results.isEmpty {
+            EmptyState(
+                symbol: "exclamationmark.triangle",
+                title: "Search Failed",
+                message: error,
+                actionTitle: "Try Again"
+            ) {
+                search.run(mail.client, debounce: false)
+            }
+            .listRowSeparator(.hidden)
         } else if search.results.isEmpty && search.hasRun {
             EmptyState(
                 symbol: "magnifyingglass",
@@ -279,7 +301,15 @@ struct ThreadListView: View {
                     }
                 }
             }
-            if search.isLoadingMore { LoadingFooter() }
+            if search.isLoadingMore {
+                LoadingFooter()
+            } else if search.error != nil {
+                Button("Couldn't load more. Try Again") {
+                    Task { await search.loadMore(mail.client) }
+                }
+                .frame(maxWidth: .infinity)
+                .listRowSeparator(.hidden)
+            }
         }
     }
 
@@ -287,10 +317,11 @@ struct ThreadListView: View {
     private var emptyForView: some View {
         switch mail.view {
         case .inbox:
+            let unreadOnly = mail.unreadOnly && mail.scope.folderId == nil
             EmptyState(
-                symbol: mail.unreadOnly ? "envelope.open" : "tray",
-                title: mail.unreadOnly ? "No Unread Mail" : "No Mail",
-                message: mail.unreadOnly ? nil : "New mail lands here the moment it's delivered."
+                symbol: unreadOnly ? "envelope.open" : "tray",
+                title: unreadOnly ? "No Unread Mail" : "No Mail",
+                message: unreadOnly ? nil : "New mail lands here the moment it's delivered."
             )
         case .spam:
             EmptyState(symbol: "checkmark.shield", title: "No Spam", message: "Nothing was filtered out.")
@@ -338,21 +369,23 @@ struct ThreadListView: View {
                 Button("Mark as Read", systemImage: "envelope.open") { Task { await mail.bulkRead(true) } }
                 Button("Mark as Unread", systemImage: "envelope.badge") { Task { await mail.bulkRead(false) } }
                 Button("Star", systemImage: "star") { Task { await mail.bulkStar() } }
-                Divider()
-                if mail.view == .spam {
-                    Button("Not Spam", systemImage: "hand.thumbsup") { Task { await mail.bulkSpam(false) } }
-                } else {
-                    Button("Report Spam", systemImage: "xmark.bin") { Task { await mail.bulkSpam(true) } }
+                if selectionWritable {
+                    Divider()
+                    if mail.view == .spam {
+                        Button("Not Spam", systemImage: "hand.thumbsup") { Task { await mail.bulkSpam(false) } }
+                    } else {
+                        Button("Report Spam", systemImage: "xmark.bin") { Task { await mail.bulkSpam(true) } }
+                    }
                 }
             }
             .disabled(mail.selectedThreadIds.isEmpty)
         }
         ToolbarSpacer(.flexible, placement: .bottomBar)
         ToolbarItem(placement: .bottomBar) {
-            if mail.view == .trash {
+            if selectionWritable, mail.view == .trash {
                 Button("Restore") { Task { await mail.bulkRestore() } }
                     .disabled(mail.selectedThreadIds.isEmpty)
-            } else {
+            } else if selectionWritable {
                 Button("Move") {
                     folderPicker = FolderPickerRequest(threadIds: Array(mail.selectedThreadIds))
                 }
@@ -361,10 +394,10 @@ struct ThreadListView: View {
         }
         ToolbarSpacer(.flexible, placement: .bottomBar)
         ToolbarItem(placement: .bottomBar) {
-            if mail.view == .trash {
+            if selectionWritable, mail.view == .trash {
                 Button("Delete", role: .destructive) { Task { await mail.bulkDeleteForever() } }
                     .disabled(mail.selectedThreadIds.isEmpty)
-            } else {
+            } else if selectionWritable {
                 Button("Trash", role: .destructive) { Task { await mail.bulkTrash() } }
                     .disabled(mail.selectedThreadIds.isEmpty)
             }
@@ -379,26 +412,30 @@ struct ThreadListView: View {
             }
         }
         ToolbarItem(placement: .topBarTrailing) {
-            if search.isActive {
+            if !search.isActive {
+                overflowMenu
+            }
+        }
+        // A phone's search bar takes over the top bar, so Filters lives down here.
+        ToolbarItem(placement: .bottomBar) {
+            if search.isActive || isSearchPresented {
                 Button("Filters", systemImage: "line.3.horizontal.decrease.circle") {
                     showingFilters = true
                 }
             } else {
-                overflowMenu
+                Button {
+                    mail.unreadOnly.toggle()
+                } label: {
+                    Label(
+                        mail.unreadOnly ? "Show All" : "Show Unread Only",
+                        systemImage: mail.unreadOnly
+                            ? "line.3.horizontal.decrease.circle.fill"
+                            : "line.3.horizontal.decrease.circle"
+                    )
+                }
+                // Folder listings have no unread filter on the server.
+                .disabled(mail.view == .drafts || mail.scope.folderId != nil)
             }
-        }
-        ToolbarItem(placement: .bottomBar) {
-            Button {
-                mail.unreadOnly.toggle()
-            } label: {
-                Label(
-                    mail.unreadOnly ? "Show All" : "Show Unread Only",
-                    systemImage: mail.unreadOnly
-                        ? "line.3.horizontal.decrease.circle.fill"
-                        : "line.3.horizontal.decrease.circle"
-                )
-            }
-            .disabled(mail.view == .drafts)
         }
         ToolbarSpacer(.flexible, placement: .bottomBar)
         ToolbarItem(placement: .bottomBar) {
@@ -421,7 +458,7 @@ struct ThreadListView: View {
             Text(updatedLine)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            if mail.unreadOnly {
+            if mail.unreadOnly && mail.scope.folderId == nil {
                 Text("Filtered by: Unread")
                     .font(.caption2)
                     .foregroundStyle(Color.accentColor)
@@ -459,7 +496,7 @@ struct ThreadListView: View {
                 Button("Empty Trash", systemImage: "trash.slash", role: .destructive) {
                     confirmEmptyTrash = true
                 }
-                .disabled(mail.threads.isEmpty)
+                .disabled(mail.threads.isEmpty || isEmptyingTrash)
             }
         } label: {
             Label("More", systemImage: "ellipsis")
@@ -476,6 +513,13 @@ struct ThreadListView: View {
                   systemImage: thread.isUnread ? "envelope.open" : "envelope.badge")
         }
         Button("Star", systemImage: "star") { Task { await mail.toggleStar(thread) } }
+        if canWrite(thread) {
+            writableContextMenu(for: thread)
+        }
+    }
+
+    @ViewBuilder
+    private func writableContextMenu(for thread: MailThread) -> some View {
         Button("Move to Folder…", systemImage: "folder") {
             folderPicker = FolderPickerRequest(threadIds: [thread.id])
         }
@@ -512,6 +556,15 @@ struct ThreadListView: View {
     }
 
     // ─── Helpers ────────────────────────────────────────────────────────────
+
+    /// READ may only mark and star; everything else needs WRITE.
+    private func canWrite(_ thread: MailThread) -> Bool {
+        mail.mailbox(id: thread.mailboxId)?.canWrite == true
+    }
+
+    private var selectionWritable: Bool {
+        mail.selectedThreads.allSatisfy(canWrite)
+    }
 
     private var allSelected: Bool {
         !mail.visibleThreads.isEmpty && mail.selectedThreadIds.count == mail.visibleThreads.count
@@ -567,10 +620,54 @@ struct ThreadListView: View {
         mail.currentMailbox?.id ?? mail.writableMailboxes.first?.id
     }
 
+    /// All of Trash, not just the pages loaded so far: the ids are collected
+    /// first (deleting under a cursor would skip rows), then purged a few at a
+    /// time, with one banner and one refresh at the end.
     private func emptyTrash() async {
-        let targets = mail.threads
-        for thread in targets {
-            await mail.deleteForever(thread)
+        guard !isEmptyingTrash else { return }
+        isEmptyingTrash = true
+        defer { isEmptyingTrash = false }
+        let client = mail.client
+        let mailboxId = mail.scope.mailboxId ?? APIClient.allMailboxes
+        var targets: [(id: String, trashed: Bool)] = []
+        var seen = Set<String>()
+        var cursor: String?
+        do {
+            repeat {
+                let page = try await client.threads(mailboxId: mailboxId, view: .trash, limit: 100, cursor: cursor)
+                for thread in page.threads where seen.insert(thread.id).inserted {
+                    targets.append((thread.id, thread.trashed))
+                }
+                cursor = page.nextCursor
+            } while cursor != nil
+        } catch {
+            app.handle(error)
+            return
+        }
+        let failed = await withTaskGroup(of: Bool.self) { group in
+            var queue = targets[...]
+            var failed = 0
+            for _ in 0..<4 {
+                guard let next = queue.popFirst() else { break }
+                group.addTask { (try? await MailStore.purgeTrash(next.id, trashed: next.trashed, client: client)) != nil }
+            }
+            for await ok in group {
+                if !ok { failed += 1 }
+                if let next = queue.popFirst() {
+                    group.addTask { (try? await MailStore.purgeTrash(next.id, trashed: next.trashed, client: client)) != nil }
+                }
+            }
+            return failed
+        }
+        await mail.reloadList()
+        await mail.loadCounts()
+        if failed == 0 {
+            app.show("Trash emptied.", kind: .success)
+        } else {
+            app.show(
+                "\(failed) conversation\(failed == 1 ? "" : "s") couldn't be deleted.",
+                kind: .failure
+            )
         }
     }
 }

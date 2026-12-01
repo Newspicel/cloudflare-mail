@@ -6,14 +6,12 @@ nonisolated enum Fmt {
     /// this year, else a short numeric date. Mirrors how Mail.app abbreviates.
     static func listDate(_ date: Date, now: Date = .now) -> String {
         let cal = Calendar.current
-        if cal.isDateInToday(date) {
-            return date.formatted(.dateTime.hour().minute())
-        }
-        if cal.isDateInYesterday(date) {
-            return "Yesterday"
-        }
-        if let days = cal.dateComponents([.day], from: date, to: now).day, days < 7, days >= 0 {
-            return date.formatted(.dateTime.weekday(.abbreviated))
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: now)).day ?? -1
+        switch days {
+        case 0: return date.formatted(.dateTime.hour().minute())
+        case 1: return "Yesterday"
+        case 2...6: return date.formatted(.dateTime.weekday(.abbreviated))
+        default: break
         }
         if cal.component(.year, from: date) == cal.component(.year, from: now) {
             return date.formatted(.dateTime.day().month(.abbreviated))
@@ -87,9 +85,10 @@ nonisolated enum Fmt {
         return "\(names[0]), \(names[1]) & \(names.count - 2) more"
     }
 
-    /// `YYYY-MM-DD` for the search API's date filters.
+    /// `YYYY-MM-DD` for the search API's date filters: the calendar day the
+    /// reader picked, not the UTC day that instant falls on.
     static func searchDate(_ date: Date) -> String {
-        date.formatted(.iso8601.year().month().day().dateSeparator(.dash))
+        date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day().dateSeparator(.dash))
     }
 
     /// Collapse a plain-text body into a one-line preview.

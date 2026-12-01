@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import Security
 
 /// Minimal generic-password wrapper. The session cookie is a bearer credential
@@ -9,11 +10,33 @@ import Security
 /// without a shared container.
 nonisolated enum Keychain {
     private static let service = "dev.newspicel.cfmail"
+    private static let log = Logger(subsystem: "dev.newspicel.cfmail", category: "keychain")
 
-    /// The team-prefixed group both targets declare in their entitlements.
-    /// `$(AppIdentifierPrefix)` resolves at build time, so the literal here is
-    /// only the suffix and the system matches it against the entitlement.
-    static let sharedAccessGroup = "dev.newspicel.cfmail.shared"
+    /// The `<team>.dev.newspicel.cfmail.shared` group both targets declare.
+    /// `kSecAttrAccessGroup` must match an entitled group exactly, and the team
+    /// prefix only exists once the bundle is signed, so it's read back from a
+    /// probe item: the system files an item without a group into the first
+    /// `keychain-access-groups` entry, which is this one. Nil (the default
+    /// group, app-only) when the build carries no such entitlement.
+    static let sharedAccessGroup: String? = {
+        var query = baseQuery("cfmail.access-group-probe", accessGroup: nil)
+        query[kSecReturnAttributes as String] = true
+        var out: CFTypeRef?
+        var status = SecItemCopyMatching(query as CFDictionary, &out)
+        if status == errSecItemNotFound {
+            query[kSecValueData as String] = Data()
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(query as CFDictionary, &out)
+        }
+        guard status == errSecSuccess,
+              let group = (out as? [String: Any])?[kSecAttrAccessGroup as String] as? String,
+              group.hasSuffix(".dev.newspicel.cfmail.shared")
+        else {
+            log.error("no shared access group (status \(status, privacy: .public))")
+            return nil
+        }
+        return group
+    }()
 
     static func set(_ data: Data, for key: String, accessGroup: String? = nil) {
         var query = baseQuery(key, accessGroup: accessGroup)
@@ -24,7 +47,10 @@ nonisolated enum Keychain {
         // locked. `ThisDeviceOnly` keeps both out of iCloud Keychain and out of
         // a backup restored onto someone else's device.
         query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(query as CFDictionary, nil)
+        let status = SecItemAdd(query as CFDictionary, nil)
+        if status != errSecSuccess {
+            log.error("could not store \(key, privacy: .public): \(status, privacy: .public)")
+        }
     }
 
     static func get(_ key: String, accessGroup: String? = nil) -> Data? {

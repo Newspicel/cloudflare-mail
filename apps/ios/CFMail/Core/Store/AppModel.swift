@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UserNotifications
 
 /// A transient message shown over the UI. Errors linger; confirmations don't.
 struct Banner: Identifiable, Equatable {
@@ -44,6 +45,9 @@ final class AppModel {
         case signedOut
         /// Password accepted, Better Auth wants the second factor.
         case twoFactor
+        /// The session cookie is there but the server couldn't be reached to
+        /// confirm it; nothing about the account is known to be wrong.
+        case unreachable
         case ready
     }
 
@@ -52,6 +56,8 @@ final class AppModel {
     private(set) var client: APIClient?
     private(set) var user: MeUser?
     private(set) var mail: MailStore?
+    /// Why the last launch probe failed, shown on the `.unreachable` screen.
+    private(set) var launchError: String?
 
     var prefs: UserPrefs = .empty
     var banner: Banner?
@@ -59,14 +65,16 @@ final class AppModel {
     var pendingTap: NotificationTap?
 
     private var bannerDismissTask: Task<Void, Never>?
+    private var prefsWrite: Task<Void, Never>?
+    /// Every window's root view asks to bootstrap; only the first one does.
+    private var didBootstrap = false
     private var undoHandler: (@MainActor @Sendable () async -> Void)?
 
     // ─── Launch ─────────────────────────────────────────────────────────────
 
     func bootstrap() async {
-        Notifications.shared.onTap = { [weak self] tap in
-            self?.pendingTap = tap
-        }
+        guard !didBootstrap else { return }
+        didBootstrap = true
         guard let config = ServerConfig.load() else {
             phase = .needsServer
             return
@@ -84,25 +92,49 @@ final class AppModel {
             return
         }
         do {
-            guard let user = try await client.me() else {
+            guard let user = try await Self.probe(client) else {
                 phase = .signedOut
                 return
             }
+            launchError = nil
             await enterApp(user: user, client: client)
         } catch let error as APIError where error.isAuthFailure {
             phase = .signedOut
         } catch {
             // A cold start with no network shouldn't dump the reader back to a
             // login form — the cookie is still good.
-            show(error.localizedDescription, kind: .failure)
-            phase = .signedOut
+            launchError = error.localizedDescription
+            phase = .unreachable
         }
+    }
+
+    /// `me()` rides a session that waits for connectivity with no resource
+    /// timeout, which offline would leave the launch screen spinning forever.
+    private static func probe(_ client: APIClient) async throws -> MeUser? {
+        try await withThrowingTaskGroup(of: MeUser?.self) { group in
+            group.addTask { try await client.me() }
+            group.addTask {
+                try await Task.sleep(for: .seconds(20))
+                throw APIError.transport("Couldn't reach the server.")
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
+        }
+    }
+
+    /// Ask the server again after `.unreachable`, from the retry button or a
+    /// return to the foreground.
+    func retryLaunch() async {
+        guard phase == .unreachable, let client else { return }
+        phase = .launching
+        await resumeSession(with: client)
     }
 
     private func enterApp(user: MeUser, client: APIClient) async {
         self.user = user
         prefs = UserPrefs.parse(user.preferences)
         BimiStore.shared.configure(client: client)
+        mail?.stop()
         let store = MailStore(client: client, app: self)
         mail = store
         phase = .ready
@@ -142,7 +174,7 @@ final class AppModel {
         case .needsTwoFactor:
             phase = .twoFactor
         case .signedIn:
-            guard let user = try await client.me() else { throw APIError.unauthorized }
+            guard let user = try await client.me() else { throw APIError.unauthorized(nil) }
             await enterApp(user: user, client: client)
         }
     }
@@ -154,7 +186,7 @@ final class AppModel {
         } else {
             try await client.verifyTotp(code: code)
         }
-        guard let user = try await client.me() else { throw APIError.unauthorized }
+        guard let user = try await client.me() else { throw APIError.unauthorized(nil) }
         await enterApp(user: user, client: client)
     }
 
@@ -164,7 +196,7 @@ final class AppModel {
 
     func signOut() async {
         mail?.stop()
-        if let client { try? await client.signOut() }
+        client?.signOut()
         CookieJar.clear(for: server?.baseURL)
         BackgroundRefresh.reset()
         MailboxSnapshot.clear()
@@ -172,6 +204,10 @@ final class AppModel {
         BimiStore.shared.reset()
         await CodeVault.clear()
         Notifications.shared.setBadge(0)
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        center.removeAllPendingNotificationRequests()
+        pendingTap = nil
         mail = nil
         user = nil
         prefs = .empty
@@ -191,16 +227,33 @@ final class AppModel {
 
     // ─── Preferences ────────────────────────────────────────────────────────
 
+    /// The stored blob is shared with the web app, which keeps keys iOS has no
+    /// model for and may have written since this launch, so only the keys this
+    /// change touched go out, and the server merges them into its own copy.
+    /// Writes go out in order so a late older one can't undo a newer one. A
+    /// failed one is rolled back to the server's value, unless the reader has
+    /// changed that key again since.
     func updatePrefs(_ mutate: (inout UserPrefs) -> Void) {
         var next = prefs
         mutate(&next)
-        guard next != prefs else { return }
+        guard next != prefs, let client, let uid = user?.id else { return }
+        let patch = next.mergePatch(from: prefs)
+        guard let body = try? JSONSerialization.data(withJSONObject: patch) else { return }
+        let keys = Set(patch.keys)
         prefs = next
-        guard let client, let encoded = next.encoded() else { return }
-        Task {
+        let previous = prefsWrite
+        prefsWrite = Task {
+            await previous?.value
             do {
-                try await client.updateProfile(preferences: encoded)
+                let merged = try await client.updatePreferences(body)
+                if user?.id == uid { user?.preferences = merged }
             } catch {
+                if user?.id == uid {
+                    let changedSince = prefs.mergePatch(from: next)
+                    let revert = UserPrefs.parse(user?.preferences).mergePatch(from: next)
+                        .filter { keys.contains($0.key) && changedSince[$0.key] == nil }
+                    prefs = prefs.applying(revert)
+                }
                 handle(error)
             }
         }

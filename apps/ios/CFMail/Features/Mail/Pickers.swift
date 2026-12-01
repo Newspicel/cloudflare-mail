@@ -66,9 +66,11 @@ struct FolderPickerSheet: View {
         creating = true
         defer { creating = false }
         do {
-            let folder = try await mail.client.createFolder(name: name, color: nil)
+            let id = try await mail.client.createFolder(name: name, color: nil)
             await mail.refreshFolders()
-            await mail.file(threadIds, into: folder)
+            if let folder = mail.folders.first(where: { $0.id == id }) {
+                await mail.file(threadIds, into: folder)
+            }
             dismiss()
         } catch {
             app.handle(error)
@@ -86,11 +88,15 @@ struct LabelPickerSheet: View {
 
     @State private var newName = ""
 
+    /// The thread's own mailbox's labels: the server only tags messages in the
+    /// label's mailbox, so another mailbox's label would silently do nothing.
+    private var labels: [MailLabel] { mail.labelsByMailbox[thread.mailboxId] ?? [] }
+
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(mail.activeLabels) { label in
+                    ForEach(labels) { label in
                         Button {
                             Task { await mail.toggleLabel(label, on: thread) }
                         } label: {
@@ -109,7 +115,7 @@ struct LabelPickerSheet: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    if mail.activeLabels.isEmpty {
+                    if labels.isEmpty {
                         Text("No labels in this mailbox yet.")
                             .foregroundStyle(.secondary)
                     }
@@ -141,12 +147,15 @@ struct LabelPickerSheet: View {
     }
 
     private func create() async {
-        guard let name = newName.nilIfBlank, let mailboxId = mail.currentMailbox?.id else { return }
+        guard let name = newName.nilIfBlank else { return }
+        let mailboxId = thread.mailboxId
         newName = ""
         do {
-            let label = try await mail.client.createLabel(mailboxId: mailboxId, name: name, color: nil)
+            let id = try await mail.client.createLabel(mailboxId: mailboxId, name: name, color: nil)
             await mail.reloadLabels(mailboxId: mailboxId)
-            await mail.toggleLabel(label, on: thread)
+            if let label = mail.labelsByMailbox[mailboxId]?.first(where: { $0.id == id }) {
+                await mail.toggleLabel(label, on: thread)
+            }
         } catch {
             app.handle(error)
         }

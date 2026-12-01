@@ -41,8 +41,4 @@ nonisolated struct MailboxSnapshot: Codable, Sendable, Hashable, Identifiable {
     static func first(id: String) -> MailboxSnapshot? {
         load().first { $0.id == id }
     }
-
-    static var totalUnread: Int {
-        load().reduce(0) { $0 + $1.unread }
-    }
 }

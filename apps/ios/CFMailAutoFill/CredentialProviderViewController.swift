@@ -18,7 +18,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
               let stored = CodeVault.code(forRecord: recordIdentifier),
               stored.isLive
         else {
-            cancel(.credentialIdentityNotFound)
+            // A stale identity stays in the QuickType bar until someone
+            // republishes the set; do it before answering.
+            Task {
+                await CodeVault.prune()
+                cancel(.credentialIdentityNotFound)
+            }
             return
         }
         extensionContext.completeOneTimeCodeRequest(
@@ -34,6 +39,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
               let stored = CodeVault.code(forRecord: recordIdentifier),
               stored.isLive
         else {
+            Task { await CodeVault.prune() }
             present(codes: CodeVault.load())
             return
         }

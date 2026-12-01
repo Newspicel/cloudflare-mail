@@ -72,7 +72,11 @@ nonisolated enum CookieJar {
     static func save(for url: URL) {
         let jar = HTTPCookieStorage.shared
         let cookies = (jar.cookies(for: url) ?? []).sorted { $0.name < $1.name }
-        let fingerprint = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: ";")
+        // The expiry is part of it: a session refresh re-sends the same token
+        // with a later Max-Age, and the snapshot has to follow.
+        let fingerprint = cookies.map {
+            "\($0.name)=\($0.value)@\($0.expiresDate?.timeIntervalSince1970 ?? 0)"
+        }.joined(separator: ";")
         let changed = lastWritten.withLock { stored -> Bool in
             guard stored != fingerprint else { return false }
             stored = fingerprint
@@ -95,9 +99,16 @@ nonisolated enum CookieJar {
               let stored = try? JSONDecoder().decode([Stored].self, from: data)
         else { return }
         let jar = HTTPCookieStorage.shared
+        let live = jar.cookies ?? []
         for s in stored {
             // A cookie whose expiry has passed is dead weight; let it lapse.
             if let expires = s.expires, expires < Date() { continue }
+            // Never wind back a copy the system kept with a later expiry.
+            let newer = live.contains {
+                $0.name == s.name && $0.domain == s.domain && $0.path == s.path
+                    && ($0.expiresDate ?? .distantFuture) > (s.expires ?? .distantFuture)
+            }
+            if newer { continue }
             var props: [HTTPCookiePropertyKey: Any] = [
                 .name: s.name,
                 .value: s.value,

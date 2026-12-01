@@ -180,6 +180,8 @@ nonisolated struct SearchQuery: Sendable, Hashable {
         add("direction", direction?.rawValue)
         add("mailboxId", mailboxId)
         if let hasAttachment { add("hasAttachment", hasAttachment ? "true" : "false") }
+        // `after`/`before` are the reader's calendar days; the server bounds them in this zone.
+        add("tz", TimeZone.current.identifier)
         return items
     }
 }
@@ -200,25 +202,51 @@ extension APIClient {
     func signIn(email: String, password: String) async throws -> SignInOutcome {
         struct Body: Encodable { var email: String; var password: String; var rememberMe: Bool }
         struct Response: Decodable { var twoFactorRedirect: Bool? }
-        let res: Response = try await post(
-            "api/auth/sign-in/email",
-            body: Body(email: email, password: password, rememberMe: true)
-        )
+        let res: Response = try await credentialCheck("Wrong email or password.") {
+            try await post("api/auth/sign-in/email", body: Body(email: email, password: password, rememberMe: true))
+        }
         return res.twoFactorRedirect == true ? .needsTwoFactor : .signedIn
     }
 
     func verifyTotp(code: String) async throws {
         struct Body: Encodable { var code: String; var trustDevice: Bool }
-        try await send("POST", "api/auth/two-factor/verify-totp", body: Body(code: code, trustDevice: true))
+        try await credentialCheck("That code isn't valid.") {
+            try await send("POST", "api/auth/two-factor/verify-totp", body: Body(code: code, trustDevice: true))
+        }
     }
 
     func verifyBackupCode(code: String) async throws {
         struct Body: Encodable { var code: String }
-        try await send("POST", "api/auth/two-factor/verify-backup-code", body: Body(code: code))
+        try await credentialCheck("That backup code isn't valid.") {
+            try await send("POST", "api/auth/two-factor/verify-backup-code", body: Body(code: code))
+        }
     }
 
-    func signOut() async throws {
-        try await send("POST", "api/auth/sign-out", body: EmptyBody())
+    /// On a credential route a 401 is the answer to what was typed (wrong
+    /// password, wrong code, a lockout), not a lost session.
+    private func credentialCheck<T>(_ fallback: String, _ call: () async throws -> T) async throws -> T {
+        do {
+            return try await call()
+        } catch APIError.unauthorized(let message) {
+            throw APIError.http(status: 401, message: message ?? fallback)
+        }
+    }
+
+    /// Fire and forget: the reader is signed out locally either way, and
+    /// offline this waits for a route. It carries its own copy of the session
+    /// cookies, so clearing the jar right after doesn't strip them, and ignores
+    /// the reply's, so a late one can't touch a newer session.
+    func signOut() {
+        var req = URLRequest(url: url("api/auth/sign-out"))
+        req.httpMethod = "POST"
+        req.httpBody = Data("{}".utf8)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpShouldHandleCookies = false
+        let cookies = HTTPCookieStorage.shared.cookies(for: baseURL) ?? []
+        for (field, value) in HTTPCookie.requestHeaderFields(with: cookies) {
+            req.setValue(value, forHTTPHeaderField: field)
+        }
+        Task { _ = try? await upload(req, as: OKResponse.self) }
     }
 
     func me() async throws -> MeUser? {
@@ -226,9 +254,21 @@ extension APIClient {
         return res.user
     }
 
-    func updateProfile(name: String? = nil, preferences: String? = nil) async throws {
-        struct Body: Encodable { var name: String?; var preferences: String? }
-        try await send("POST", "api/auth/update-user", body: Body(name: name, preferences: preferences))
+    func updateProfile(name: String) async throws {
+        struct Body: Encodable { var name: String }
+        try await send("POST", "api/auth/update-user", body: Body(name: name))
+    }
+
+    /// `patch` is an RFC 7396 merge patch (only the changed keys, null removing
+    /// one); the server applies it to its own copy and returns the result.
+    func updatePreferences(_ patch: Data) async throws -> String {
+        var req = URLRequest(url: url("api/me/preferences"))
+        req.httpMethod = "PATCH"
+        req.httpBody = patch
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct Response: Decodable { var preferences: String }
+        let res: Response = try await upload(req)
+        return res.preferences
     }
 
     func changePassword(current: String, new: String) async throws {
@@ -492,8 +532,10 @@ extension APIClient {
         return res.labels
     }
 
-    func createLabel(mailboxId: String, name: String, color: String?) async throws -> MailLabel {
-        try await post("api/labels", body: LabelInput(mailboxId: mailboxId, name: name, color: color))
+    /// The new label's id.
+    func createLabel(mailboxId: String, name: String, color: String?) async throws -> String {
+        let res: Created = try await post("api/labels", body: LabelInput(mailboxId: mailboxId, name: name, color: color))
+        return res.id
     }
 
     func updateLabel(_ id: String, name: String?, color: String?) async throws {
@@ -527,8 +569,10 @@ extension APIClient {
         return res.folders
     }
 
-    func createFolder(name: String, color: String?) async throws -> Folder {
-        try await post("api/folders", body: FolderInput(name: name, color: color))
+    /// The new folder's id.
+    func createFolder(name: String, color: String?) async throws -> String {
+        let res: Created = try await post("api/folders", body: FolderInput(name: name, color: color))
+        return res.id
     }
 
     func updateFolder(_ id: String, name: String? = nil, color: String? = nil, position: Int? = nil) async throws {
@@ -562,8 +606,10 @@ extension APIClient {
         return res.rules
     }
 
-    func createRule(_ input: RuleInput) async throws -> Rule {
-        try await post("api/rules", body: input)
+    /// The new rule's id.
+    func createRule(_ input: RuleInput) async throws -> String {
+        let res: Created = try await post("api/rules", body: input)
+        return res.id
     }
 
     func updateRule(_ id: String, _ input: RuleInput) async throws {
@@ -582,13 +628,15 @@ extension APIClient {
     }
 
     func createReminder(mailboxId: String, threadId: String, messageId: String?, at date: Date, note: String?) async throws -> Reminder {
-        try await post(
+        struct Response: Decodable { var reminder: Reminder }
+        let res: Response = try await post(
             "api/reminders",
             body: ReminderInput(
                 mailboxId: mailboxId, threadId: threadId, messageId: messageId,
                 remindAt: Int(date.timeIntervalSince1970 * 1000), note: note?.nilIfBlank
             )
         )
+        return res.reminder
     }
 
     func dismissReminder(_ id: String) async throws {
@@ -630,9 +678,20 @@ extension APIClient {
         req.httpMethod = "POST"
         req.httpBody = data
         req.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        req.setValue(filename, forHTTPHeaderField: "X-Filename")
-        return try await upload(req)
+        // Header values are Latin-1 bytes; the name travels percent-encoded UTF-8,
+        // like the web's encodeURIComponent.
+        req.setValue(
+            filename.addingPercentEncoding(withAllowedCharacters: Self.filenameUnreserved) ?? "upload.bin",
+            forHTTPHeaderField: "X-Filename"
+        )
+        var uploaded: UploadedAttachment = try await upload(req)
+        uploaded.filename = filename
+        return uploaded
     }
+
+    private static let filenameUnreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
 
     // App passwords (IMAP)
 
@@ -675,4 +734,7 @@ extension APIClient {
     }
 }
 
-nonisolated struct EmptyBody: Encodable, Sendable {}
+/// What the create routes answer (`201 { id }`).
+nonisolated struct Created: Decodable, Sendable {
+    var id: String
+}

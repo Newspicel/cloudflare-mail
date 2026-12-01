@@ -1,4 +1,3 @@
-import CoreSpotlight
 import SwiftUI
 
 /// Where a push in the mail stack can land.
@@ -79,19 +78,9 @@ struct MailHomeView: View {
                 perform(action)
             }
         }
-        // A tap on a cfmail result in system search.
-        .onContinueUserActivity(CSSearchableItemActionType) { activity in
-            guard let identifier = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
-                  let found = SpotlightIndex.parse(identifier: identifier)
-            else { return }
-            open(threadId: found.threadId, mailboxId: found.mailboxId)
-        }
-        // Handoff from another device running cfmail, or from the web app.
-        .onContinueUserActivity(ThreadActivity.type) { activity in
-            guard let found = ThreadActivity.parse(activity) else { return }
-            open(threadId: found.threadId, mailboxId: found.mailboxId)
-        }
-        .onChange(of: app.pendingTap) { _, tap in
+        // Notification taps, Spotlight and Handoff (routed by RootView). On a
+        // cold launch the route is already waiting when this view appears.
+        .onChange(of: app.pendingTap, initial: true) { _, tap in
             guard let tap else { return }
             app.pendingTap = nil
             open(threadId: tap.threadId, mailboxId: tap.mailboxId)
@@ -204,7 +193,7 @@ struct MailHomeView: View {
                 mailboxId: mail.currentMailbox?.id ?? mail.writableMailboxes.first?.id,
                 initialBody: body,
                 initialSubject: subject,
-                initialTo: to.flatMap(RecipientField.parse).map { [$0] } ?? []
+                initialTo: to.map { RecipientField.parseList($0).people } ?? []
             )
         }
     }
@@ -235,10 +224,12 @@ struct MailHomeView: View {
         }
     }
 
-    private func closeThread() {
+    /// Only while that conversation is still the one on screen: an action
+    /// that finishes after the reader stepped elsewhere mustn't close that.
+    private func closeThread(_ threadId: String) {
         if isCompact {
-            if stackPath.last.flatMap(Self.threadId) != nil { stackPath.removeLast() }
-        } else {
+            if stackPath.last.flatMap(Self.threadId) == threadId { stackPath.removeLast() }
+        } else if openThread.flatMap(Self.threadId) == threadId {
             openThread = nil
         }
     }
@@ -249,7 +240,6 @@ struct MailHomeView: View {
             return
         }
         if isCompact {
-            if stackPath.isEmpty { stackPath = [.list] }
             stackPath.append(route)
         } else {
             contentPath.append(route)

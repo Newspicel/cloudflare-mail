@@ -3,7 +3,10 @@ import UniformTypeIdentifiers
 
 nonisolated enum APIError: LocalizedError, Sendable {
     case noServer
-    case unauthorized
+    /// A 401. The payload is the server's message, which only the sign-in
+    /// routes surface (a wrong password or code); everywhere else a 401 means
+    /// the session is gone.
+    case unauthorized(String?)
     case forbidden(String)
     case http(status: Int, message: String)
     case transport(String)
@@ -24,10 +27,15 @@ nonisolated enum APIError: LocalizedError, Sendable {
     var isAuthFailure: Bool { if case .unauthorized = self { true } else { false } }
 }
 
-/// The worker's one error envelope: `{ "error": "…" }` (api/index.ts `onError`).
+/// The worker's one error envelope (api/util.ts `onApiError`): `error` is a
+/// sentence; `issues` comes with a validation failure. Better Auth's own
+/// routes answer `{ message, code }` instead.
 private nonisolated struct ErrorEnvelope: Decodable {
+    struct Issue: Decodable { var path: String; var message: String }
     var error: String?
     var message: String?
+    var code: String?
+    var issues: [Issue]?
 }
 
 nonisolated final class APIClient: Sendable {
@@ -147,13 +155,15 @@ nonisolated final class APIClient: Sendable {
         }
         // Any request can rotate the session cookie (Better Auth refreshes it on
         // `updateAge`), so re-snapshot the jar rather than only doing it at login.
-        CookieJar.save(for: baseURL)
+        // A request that stands apart from the jar (the parting sign-out) may
+        // land after another session has begun, and must not snapshot over it.
+        if req.httpShouldHandleCookies { CookieJar.save(for: baseURL) }
 
         switch http.statusCode {
         case 200..<300:
             return data
         case 401:
-            throw APIError.unauthorized
+            throw APIError.unauthorized(Self.message(from: data))
         case 403:
             throw APIError.forbidden(Self.message(from: data) ?? "You don't have access to that.")
         default:
@@ -162,14 +172,15 @@ nonisolated final class APIClient: Sendable {
         }
     }
 
+    /// Nil for a body that isn't the envelope (an edge HTML error page, say):
+    /// callers fall back to a status line rather than show raw markup.
     private static func message(from data: Data) -> String? {
-        guard let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) else {
-            return String(data: data, encoding: .utf8)?.nilIfBlank
-        }
-        return (env.error ?? env.message)?.nilIfBlank.map(humanize)
+        guard let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) else { return nil }
+        if let text = (env.error ?? env.message)?.nilIfBlank { return humanize(text) }
+        return env.issues?.prefix(3).map { "\($0.path): \($0.message)" }.joined(separator: "; ").nilIfBlank
     }
 
-    /// Server codes read like `mailbox_not_found`; make them presentable.
+    /// Older servers sent codes like `mailbox_not_found`; make them presentable.
     private static func humanize(_ raw: String) -> String {
         guard !raw.contains(" "), raw.contains("_") else { return raw }
         let words = raw.split(separator: "_").map(String.init)
@@ -231,7 +242,7 @@ nonisolated final class APIClient: Sendable {
         let (temp, response) = try await streamSession.download(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             try? FileManager.default.removeItem(at: temp)
-            if http.statusCode == 401 { throw APIError.unauthorized }
+            if http.statusCode == 401 { throw APIError.unauthorized(nil) }
             throw APIError.http(status: http.statusCode, message: "Download failed (\(http.statusCode)).")
         }
         let dir = FileManager.default.temporaryDirectory
@@ -252,10 +263,14 @@ nonisolated final class APIClient: Sendable {
         return dest
     }
 
+    /// The name is the sender's, so it must stay one entry inside the
+    /// attachments directory: `..` would resolve to tmp itself, which the
+    /// replace-then-move above would wipe.
     private static func safeFilename(_ name: String) -> String {
         let cleaned = name.replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        return cleaned.nilIfBlank ?? "attachment"
+            .replacingOccurrences(of: "\0", with: "")
+        return String(cleaned.drop { $0 == "." || $0.isWhitespace }).nilIfBlank ?? "attachment"
     }
 
     /// The raw SSE byte stream for `GET /api/stream`.
@@ -267,7 +282,7 @@ nonisolated final class APIClient: Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw APIError.transport("Not an HTTP response.")
         }
-        if http.statusCode == 401 { throw APIError.unauthorized }
+        if http.statusCode == 401 { throw APIError.unauthorized(nil) }
         guard (200..<300).contains(http.statusCode) else {
             throw APIError.http(status: http.statusCode, message: "Stream failed (\(http.statusCode)).")
         }

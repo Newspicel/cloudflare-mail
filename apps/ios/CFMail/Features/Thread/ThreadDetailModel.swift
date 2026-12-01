@@ -30,6 +30,8 @@ final class ThreadDetailModel {
 
     private(set) var unsubscribing = false
 
+    @ObservationIgnored private var hubReload: Task<Void, Never>?
+
     init(threadId: String, mailboxId: String, client: APIClient, app: AppModel, mail: MailStore) {
         self.threadId = threadId
         self.mailboxId = mailboxId
@@ -41,7 +43,7 @@ final class ThreadDetailModel {
     var mailbox: MailboxSummary? { mail.mailbox(id: mailboxId) }
     var canWrite: Bool { mailbox?.canWrite ?? false }
     var hasAI: Bool { mailbox?.aiFeatures ?? false }
-    var subject: String { messages.last?.displaySubject ?? thread?.subject ?? "Conversation" }
+    var subject: String { thread?.subject ?? messages.last?.displaySubject ?? "Conversation" }
 
     var latestInbound: Message? {
         messages.filter(\.isInbound).max(by: { $0.date < $1.date })
@@ -54,15 +56,16 @@ final class ThreadDetailModel {
     func load(markRead: Bool) async {
         do {
             let detail = try await client.thread(threadId)
+            let known = Set(messages.map(\.id))
             thread = detail.thread
-            messages = detail.messages.sorted { $0.date < $1.date }
+            messages = Self.shown(detail, inTrash: mail.view == .trash)
             error = nil
             isLoading = false
 
-            // Open the newest message; older ones stay collapsed like a thread
-            // view should.
-            if expanded.isEmpty, let newest {
-                expanded = [newest.id]
+            // Open the newest message, including one that arrived while the
+            // conversation was open; older ones stay collapsed.
+            if let newest, expanded.isEmpty || !known.contains(newest.id) {
+                expanded.insert(newest.id)
                 await loadBody(for: newest)
             }
             if markRead, detail.thread.isUnread {
@@ -79,6 +82,27 @@ final class ThreadDetailModel {
 
     func reload() async {
         await load(markRead: false)
+    }
+
+    /// As the web reader: a message trashed on its own leaves the conversation
+    /// everywhere but Trash, which shows just those (or all of a trashed one).
+    private static func shown(_ detail: ThreadDetailResponse, inTrash: Bool) -> [Message] {
+        let all = detail.messages.sorted { $0.date < $1.date }
+        guard !detail.thread.trashed else { return all }
+        let shown = all.filter { $0.isTrashed == inTrash }
+        return shown.isEmpty ? all : shown
+    }
+
+    /// The hub named this conversation (a reply landed, a peer moved or
+    /// labelled it). Delivery fans out several events, so reload once the
+    /// burst settles.
+    func hubTouched() {
+        hubReload?.cancel()
+        hubReload = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            await self.reload()
+        }
     }
 
     func loadBody(for message: Message) async {
@@ -106,17 +130,17 @@ final class ThreadDetailModel {
 
     private func setThreadRead() async {
         do {
-            try await client.patchThread(threadId, read: true)
+            try await mail.writeRead(threadId: threadId, mailboxId: mailboxId, read: true, messages: messages)
             mail.noteThreadRead(threadId, mailboxId: mailboxId)
             applyLocally { $0.flags |= Flag.seen }
         } catch {
-            Self.log.debug("mark read failed: \(error.localizedDescription, privacy: .public)")
+            app.handle(error)
         }
     }
 
     func markUnread() async {
         do {
-            try await client.patchThread(threadId, read: false)
+            try await mail.writeRead(threadId: threadId, mailboxId: mailboxId, read: false, messages: messages)
             applyLocally { $0.flags &= ~Flag.seen }
             await mail.loadList(reset: true)
             await mail.refreshCatalogue()
@@ -126,17 +150,37 @@ final class ThreadDetailModel {
     }
 
     func toggleStar(_ message: Message) async {
-        let next = !message.isStarred
-        update(message.id) { $0.flags = next ? $0.flags | Flag.starred : $0.flags & ~Flag.starred }
-        do {
-            _ = try await client.patchMessage(message.id, starred: next)
-        } catch {
-            update(message.id) { $0.flags = message.flags }
-            app.handle(error)
-        }
+        await setStarred(!message.isStarred, on: [message])
     }
 
-    func trashMessage(_ message: Message) async {
+    /// The conversation's star, as the list has it: starred while any message
+    /// is; starring marks the newest, unstarring clears them all.
+    var isStarred: Bool { messages.contains(where: \.isStarred) }
+
+    func toggleThreadStar() async {
+        let marked = messages.filter(\.isStarred)
+        await setStarred(marked.isEmpty, on: marked.isEmpty ? [newest].compactMap(\.self) : marked)
+    }
+
+    private func setStarred(_ starred: Bool, on targets: [Message]) async {
+        guard !targets.isEmpty else { return }
+        for message in targets {
+            update(message.id) { $0.flags = starred ? $0.flags | Flag.starred : $0.flags & ~Flag.starred }
+        }
+        do {
+            for message in targets { _ = try await client.patchMessage(message.id, starred: starred) }
+        } catch {
+            for message in targets { update(message.id) { $0.flags = message.flags } }
+            app.handle(error)
+            return
+        }
+        await mail.loadCounts()
+        if mail.view == .marked { await mail.loadList(reset: true) }
+    }
+
+    /// Both return true when that was the conversation's last message, so the
+    /// reader has nothing left to show and should close.
+    func trashMessage(_ message: Message) async -> Bool {
         do {
             _ = try await client.patchMessage(message.id, trash: true)
             messages.removeAll { $0.id == message.id }
@@ -144,20 +188,28 @@ final class ThreadDetailModel {
                 guard let self else { return }
                 _ = try? await self.client.patchMessage(message.id, trash: false)
                 await self.reload()
+                await self.mail.loadList(reset: true)
+                await self.mail.loadCounts()
             }
+            await mail.loadList(reset: true)
             await mail.loadCounts()
+            return messages.isEmpty
         } catch {
             app.handle(error)
+            return false
         }
     }
 
-    func deleteMessage(_ message: Message) async {
+    func deleteMessage(_ message: Message) async -> Bool {
         do {
             try await client.deleteMessage(message.id)
             messages.removeAll { $0.id == message.id }
             await mail.loadList(reset: true)
+            await mail.loadCounts()
+            return messages.isEmpty
         } catch {
             app.handle(error)
+            return false
         }
     }
 
@@ -199,7 +251,7 @@ final class ThreadDetailModel {
             update(message.id) {
                 $0.pgpVerify = result.verify
                 $0.pgpKey = MessagePgpKey(
-                    fingerprint: result.fingerprint, source: result.source, verified: true
+                    fingerprint: result.fingerprint, source: result.source, verified: false
                 )
                 $0.pgpKeyEvent = nil
             }

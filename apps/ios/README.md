@@ -15,6 +15,20 @@ The project ships without a team, so set yours once (Signing & Capabilities, or
 `DEVELOPMENT_TEAM=… xcodebuild … -allowProvisioningUpdates`) before building to
 a device. `PRODUCT_BUNDLE_IDENTIFIER` is `dev.newspicel.cfmail`.
 
+## Releases
+
+Every push to `main` that touches `apps/ios` is built, tested in the simulator
+and uploaded to TestFlight by `.github/workflows/ios.yml`; the internal testing
+group gets it automatically once App Store Connect has processed it. Nothing is
+signed on the runner: the archive is built unsigned, the two `.entitlements`
+files are sealed into it ad hoc, and `xcodebuild -exportArchive` cloud-signs and
+uploads with an App Store Connect API key (the `testflight` environment's
+`ASC_KEY_P8`, `ASC_KEY_ID` and `ASC_ISSUER_ID` secrets; the key needs the Admin
+role). The build number is the UTC time of the run (`YYYY.MMDD.HHMM`); bump
+`MARKETING_VERSION` by hand to start a new version. A capability added to an
+`.entitlements` file has to be enabled on the App ID first — build once to a
+device from Xcode and automatic signing does it — or the export fails.
+
 ## Requirements
 
 | | |
@@ -95,9 +109,10 @@ Where iOS already has an answer, the app uses it rather than inventing one.
 ## Verification codes
 
 `CFMailAutoFill` is an AutoFill Credential Provider extension that offers
-one-time codes found in your mail. The app scans inbound messages for a code
-(conservatively — there has to be code-ish language nearby, and shapes like
-years and order numbers are rejected), stores it in a Keychain group shared with
+one-time codes found in your mail. The Worker finds the code when the message
+arrives (`worker/src/mail/otp.ts` — conservatively: there has to be code-ish
+language nearby, and shapes like years and order numbers are rejected); the app
+stores it in a Keychain group shared with
 the extension, and registers an `ASOneTimeCodeCredentialIdentity` against the
 sender's domain. iOS does the rest. Codes expire after 15 minutes, never leave
 the device, and are wiped on sign-out.

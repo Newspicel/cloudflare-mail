@@ -7,15 +7,26 @@ import OSLog
 /// iOS decides when (and whether) this runs, so it is a best-effort courtesy,
 /// not a delivery guarantee — the same bar the Worker holds push to. It asks
 /// for unread inbox threads across every mailbox, and notifies about the ones
-/// it hasn't already announced.
+/// with mail newer than what an earlier run announced, or than the last time
+/// the signed-in app went to the background.
 nonisolated enum BackgroundRefresh {
     static let taskIdentifier = "dev.newspicel.cfmail.refresh"
     private static let log = Logger(subsystem: "dev.newspicel.cfmail", category: "refresh")
-    private static let seenKey = "cfmail.notifiedThreads"
+    private static let sinceKey = "cfmail.notifiedSince"
     private static let configKey = "cfmail.notifyConfigs"
 
-    /// Ask iOS to schedule the next check. Called when the app backgrounds.
+    /// Mail dated past this is a bad Date header (an import, an APPEND), not
+    /// news: it neither alerts nor moves the mark, so it can't silence later mail.
+    private static var horizon: Date { .now.addingTimeInterval(2 * 60) }
+
+    /// Called when the signed-in app backgrounds. What it showed until now is
+    /// not news; the margin covers a device clock running ahead of the server.
     static func schedule() {
+        advance(to: .now.addingTimeInterval(-60))
+        submit()
+    }
+
+    private static func submit() {
         let request = BGAppRefreshTaskRequest(identifier: taskIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         do {
@@ -28,9 +39,11 @@ nonisolated enum BackgroundRefresh {
     }
 
     static func run() async {
+        await CodeVault.prune()
         guard let config = ServerConfig.load() else { return }
         CookieJar.restore()
         guard CookieJar.hasSession(for: config.baseURL) else { return }
+        submit()
         let client = APIClient(baseURL: config.baseURL)
 
         do {
@@ -39,16 +52,28 @@ nonisolated enum BackgroundRefresh {
             let list = try await client.threads(
                 mailboxId: APIClient.allMailboxes, view: .inbox, limit: 20, unreadOnly: true
             )
+            await Notifications.shared.setBadge(
+                mailboxes.filter { !$0.excludeFromAll }.reduce(0) { $0 + $1.unread }
+            )
 
-            var seen = notifiedThreads()
+            let current = list.threads.filter { $0.lastMsgAt <= horizon }
+            if let mark = since, mark > horizon { since = .now }
+            guard let watermark = since else {
+                since = current.map(\.lastMsgAt).max() ?? .now
+                return
+            }
             var announced = 0
             // A verification code is worth a round-trip; a hundred of them is
             // not, and the refresh window is seconds long.
             var codeLookups = 0
             // Oldest first so the newest alert lands on top of the stack.
-            for thread in list.threads.sorted(by: { $0.lastMsgAt < $1.lastMsgAt }) {
-                guard !seen.contains(thread.id) else { continue }
-                seen.insert(thread.id)
+            // A thread counts again once a reply moves its lastMsgAt past the mark.
+            let fresh = current.filter { $0.lastMsgAt > watermark }
+            for thread in fresh.sorted(by: { $0.lastMsgAt < $1.lastMsgAt }) {
+                if codeLookups < 5 {
+                    codeLookups += 1
+                    await captureCode(from: thread, using: client)
+                }
                 let level = level(for: thread, config: levels[thread.mailboxId])
                 guard level != .none, !FocusFilterState.silences(mailboxId: thread.mailboxId) else { continue }
                 await Notifications.shared.newMail(
@@ -60,16 +85,8 @@ nonisolated enum BackgroundRefresh {
                     level: level
                 )
                 announced += 1
-
-                if codeLookups < 5 {
-                    codeLookups += 1
-                    await captureCode(from: thread, using: client)
-                }
             }
-            store(notifiedThreads: seen)
-
-            let unread = mailboxes.reduce(0) { $0 + $1.unread }
-            await Notifications.shared.setBadge(unread)
+            if let newest = fresh.map(\.lastMsgAt).max() { since = newest }
             log.debug("refresh announced \(announced, privacy: .public) of \(list.threads.count, privacy: .public)")
         } catch {
             log.debug("refresh failed: \(error.localizedDescription, privacy: .public)")
@@ -107,7 +124,7 @@ nonisolated enum BackgroundRefresh {
     /// (`GET /api/push/mailboxes`). Cached locally because a refresh task should
     /// spend its seconds on mail, not settings.
     private static func level(for thread: MailThread, config: NotifyConfig?) -> NotifyLevel {
-        let config = config ?? .defaultOn
+        let config = config ?? .unsaved
         return switch thread.aiPriority ?? .normal {
         case .high: config.high
         case .normal: config.normal
@@ -129,25 +146,32 @@ nonisolated enum BackgroundRefresh {
 
     // ─── "Already announced" bookkeeping ────────────────────────────────────
 
-    private static func notifiedThreads() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: seenKey) ?? [])
+    /// Server `lastMsgAt` of the newest mail already announced or present at
+    /// the baseline; only threads past it alert.
+    private static var since: Date? {
+        get { UserDefaults.standard.object(forKey: sinceKey) as? Date }
+        set { UserDefaults.standard.set(newValue, forKey: sinceKey) }
     }
 
-    private static func store(notifiedThreads ids: Set<String>) {
-        // Bounded: only recent ids matter, and the set is rebuilt from whatever
-        // is still unread on the next run.
-        UserDefaults.standard.set(Array(ids.prefix(500)), forKey: seenKey)
+    /// An alert the live stream raised moves the mark too, so the next run
+    /// doesn't announce the same thread again. Before the baseline exists
+    /// there is nothing to move: it starts at "now" anyway.
+    static func noteAnnounced(lastMsgAt: Date) {
+        guard since != nil, lastMsgAt <= horizon else { return }
+        advance(to: lastMsgAt)
     }
 
-    /// Reading a thread retires its alert, so a later re-notify would be wrong.
-    static func forget(threadId: String) {
-        var ids = notifiedThreads()
-        guard ids.remove(threadId) != nil else { return }
-        store(notifiedThreads: ids)
+    /// Forward only, except out of a mark already past the horizon.
+    private static func advance(to date: Date) {
+        if let mark = since, mark >= date, mark <= horizon { return }
+        since = date
     }
 
+    /// Signed out, nothing may run again or take a baseline: the next one is
+    /// taken when the next signed-in session backgrounds.
     static func reset() {
-        UserDefaults.standard.removeObject(forKey: seenKey)
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: taskIdentifier)
+        UserDefaults.standard.removeObject(forKey: sinceKey)
         UserDefaults.standard.removeObject(forKey: configKey)
     }
 }

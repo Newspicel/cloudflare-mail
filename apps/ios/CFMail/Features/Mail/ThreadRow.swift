@@ -136,7 +136,7 @@ struct ThreadRow: View {
         .listRowBackground(rowBackground)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(isSelecting && isSelected ? [.isButton, .isSelected] : .isButton)
         // Stable handle for UI tests; the combined label above reads well for
         // VoiceOver but isn't something a test can match on.
         .accessibilityIdentifier(thread.subject)

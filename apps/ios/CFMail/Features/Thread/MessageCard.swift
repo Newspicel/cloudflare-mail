@@ -3,6 +3,9 @@ import SwiftUI
 
 struct MessageCard: View {
     @Environment(\.openURL) private var openURL
+    @Environment(\.mailNavigator) private var navigator
+    @Environment(\.composeAction) private var composeAction
+    @Environment(MailStore.self) private var mail
     @Bindable var model: ThreadDetailModel
     let message: Message
     var isExpanded: Bool
@@ -16,6 +19,7 @@ struct MessageCard: View {
     @State private var blockNote = ""
     @State private var showingBlockPrompt = false
     @State private var showsRemoteHTML = true
+    @State private var confirmingDelete = false
 
     private var body_: MessageBody? { model.bodies[message.id] }
 
@@ -52,6 +56,13 @@ struct MessageCard: View {
         } message: {
             Text("The blocklist is deployment-wide, so an admin reviews the request before \(message.fromAddr) is blocked for everyone.")
         }
+        .confirmationDialog("Delete this message permanently?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete Permanently", role: .destructive) {
+                Task { if await model.deleteMessage(message) { navigator.closeThread(model.threadId) } }
+            }
+        } message: {
+            Text("This can't be undone.")
+        }
     }
 
     // ─── Header ─────────────────────────────────────────────────────────────
@@ -67,6 +78,7 @@ struct MessageCard: View {
                     Text(message.sender.displayName)
                         .font(.headline)
                         .lineLimit(1)
+                        .accessibilityAction(named: "Collapse", onToggle)
                     if message.isStarred {
                         Image(systemName: "star.fill")
                             .font(.caption2)
@@ -245,11 +257,15 @@ struct MessageCard: View {
                 Button("Report Sender…", systemImage: "hand.raised") { showingBlockPrompt = true }
             }
             Divider()
-            Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                Task { await model.trashMessage(message) }
-            }
-            Button("Delete Permanently", systemImage: "trash.fill", role: .destructive) {
-                Task { await model.deleteMessage(message) }
+            // As the web reader: only what is already in Trash can be purged.
+            if message.isTrashed || model.thread?.trashed == true {
+                Button("Delete Permanently…", systemImage: "trash.fill", role: .destructive) {
+                    confirmingDelete = true
+                }
+            } else {
+                Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                    Task { if await model.trashMessage(message) { navigator.closeThread(model.threadId) } }
+                }
             }
         }
     }
@@ -374,12 +390,15 @@ struct MessageCard: View {
                     html: html,
                     baseURL: model.baseURL,
                     height: $bodyHeight,
-                    onOpenURL: { openURL($0) }
+                    onOpenURL: { url in
+                        if !composeIfMailto(url) { openURL(url) }
+                    }
                 )
                 .frame(height: bodyHeight)
                 .animation(.smooth(duration: 0.2), value: bodyHeight)
             } else if let text = body.text?.nilIfBlank {
                 PlainTextBodyView(text: text)
+                    .environment(\.openURL, OpenURLAction { composeIfMailto($0) ? .handled : .systemAction })
             } else {
                 Text("This message has no readable body.")
                     .font(.footnote)
@@ -397,6 +416,16 @@ struct MessageCard: View {
                 .font(.body)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    /// A `mailto:` link opens this app's composer, as on the web, from the
+    /// message's mailbox when it can send. With nowhere to send from, the
+    /// system handles it.
+    private func composeIfMailto(_ url: URL) -> Bool {
+        guard !mail.writableMailboxes.isEmpty,
+              let context = ComposeContext(mailto: url, mailboxId: model.mailboxId) else { return false }
+        composeAction(context)
+        return true
     }
 
     // ─── Attachments ────────────────────────────────────────────────────────
@@ -536,14 +565,50 @@ struct CalendarBanner: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.mint.opacity(0.22)))
     }
 
+    /// All-day and floating times are wall clocks carried as UTC, so they are
+    /// formatted in UTC; real instants in the reader's zone.
     private var when: String? {
-        guard let start = event.start else { return nil }
-        if event.allDay {
-            guard let end = event.end, Calendar.current.dateComponents([.day], from: start, to: end).day ?? 0 > 1
-            else { return start.formatted(date: .complete, time: .omitted) }
-            return "\(start.formatted(date: .abbreviated, time: .omitted)) – \(end.formatted(date: .abbreviated, time: .omitted))"
+        guard let start = event.startDate else { return nil }
+        let zone: TimeZone = event.isWallClock ? .gmt : .current
+        func fmt(_ date: Date, _ d: Date.FormatStyle.DateStyle, _ t: Date.FormatStyle.TimeStyle) -> String {
+            var style = Date.FormatStyle(date: d, time: t)
+            style.timeZone = zone
+            return date.formatted(style)
         }
-        guard let end = event.end else { return Fmt.messageDate(start) }
-        return "\(Fmt.messageDate(start)) – \(end.formatted(date: .omitted, time: .shortened))"
+        if event.allDay {
+            var cal = Calendar.current
+            cal.timeZone = zone
+            guard let end = event.endDate, let days = cal.dateComponents([.day], from: start, to: end).day, days > 1,
+                  let last = cal.date(byAdding: .day, value: -1, to: end)
+            else { return fmt(start, .complete, .omitted) }
+            return "\(fmt(start, .abbreviated, .omitted)) – \(fmt(last, .abbreviated, .omitted))"
+        }
+        guard let end = event.endDate else { return fmt(start, .abbreviated, .shortened) }
+        return "\(fmt(start, .abbreviated, .shortened)) – \(fmt(end, .omitted, .shortened))"
+    }
+}
+
+extension ComposeContext {
+    /// RFC 6068: addresses in the path and any `to`, plus `cc`, `bcc`,
+    /// `subject` and `body`. Values arrive percent-decoded; `+` stays literal.
+    init?(mailto url: URL, mailboxId: String?) {
+        guard url.scheme?.lowercased() == "mailto",
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        var fields: [String: [String]] = ["to": [parts.path]]
+        for item in parts.queryItems ?? [] {
+            fields[item.name.lowercased(), default: []].append(item.value ?? "")
+        }
+        func people(_ key: String) -> [AddressObject] {
+            RecipientField.parseList((fields[key] ?? []).joined(separator: ",")).people
+        }
+        self.init(
+            kind: .new,
+            mailboxId: mailboxId,
+            initialBody: fields["body"]?.first,
+            initialSubject: fields["subject"]?.first?.nilIfBlank,
+            initialTo: people("to"),
+            initialCc: people("cc"),
+            initialBcc: people("bcc")
+        )
     }
 }

@@ -274,6 +274,9 @@ struct NotificationSettingsView: View {
     @Environment(MailStore.self) private var mail
 
     @State private var status: UNAuthorizationStatus = .notDetermined
+    /// Saves run one after another, each sending the latest config, so two
+    /// quick edits can't land out of order.
+    @State private var lastSave: Task<Void, Never>?
 
     var body: some View {
         Form {
@@ -323,27 +326,33 @@ struct NotificationSettingsView: View {
         mailbox: MailboxSummary,
         keyPath: WritableKeyPath<NotifyConfig, NotifyLevel>
     ) -> some View {
-        let config = mail.notifyConfigs[mailbox.id] ?? .defaultOn
-        return Picker(title, selection: Binding(
-            get: { config[keyPath: keyPath] },
+        Picker(title, selection: Binding(
+            get: { (mail.notifyConfigs[mailbox.id] ?? .unsaved)[keyPath: keyPath] },
             set: { value in
-                var next = config
+                var next = mail.notifyConfigs[mailbox.id] ?? .unsaved
+                next.mailboxId = mailbox.id
                 next[keyPath: keyPath] = value
-                Task { await save(next, for: mailbox) }
+                mail.setNotifyConfig(next)
+                let previous = lastSave
+                lastSave = Task {
+                    await previous?.value
+                    await save(mailbox)
+                }
             }
         )) {
             ForEach(NotifyLevel.allCases) { Text($0.title).tag($0) }
         }
     }
 
-    private func save(_ config: NotifyConfig, for mailbox: MailboxSummary) async {
+    private func save(_ mailbox: MailboxSummary) async {
+        let config = mail.notifyConfigs[mailbox.id] ?? .unsaved
         do {
             try await mail.client.setNotifyConfig(
                 mailboxId: mailbox.id, high: config.high, normal: config.normal, low: config.low
             )
-            await mail.refreshCatalogue()
         } catch {
             app.handle(error)
+            await mail.refreshCatalogue()
         }
     }
 }

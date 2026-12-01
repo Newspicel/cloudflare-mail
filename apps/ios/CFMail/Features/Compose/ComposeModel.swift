@@ -18,6 +18,8 @@ struct ComposeContext: Identifiable {
     var initialBody: String?
     var initialSubject: String?
     var initialTo: [AddressObject] = []
+    var initialCc: [AddressObject] = []
+    var initialBcc: [AddressObject] = []
 }
 
 @Observable
@@ -31,9 +33,16 @@ final class ComposeModel {
 
     // Fields
     var mailboxId: String = ""
+    /// A plus-alias of the mailbox to send as (kept from a draft); nil sends as
+    /// the mailbox's own address.
+    var fromAddress: String?
     var to: [AddressObject] = []
     var cc: [AddressObject] = []
     var bcc: [AddressObject] = []
+    /// Typed into a recipient field but not yet a chip.
+    var pendingTo = ""
+    var pendingCc = ""
+    var pendingBcc = ""
     var subject = ""
     var body = ""
     var format: EditorFormat = .text
@@ -57,8 +66,15 @@ final class ComposeModel {
     private(set) var isSavingDraft = false
     private(set) var blockedRecipients: [String] = []
     private(set) var signature: String?
+    /// Set by the first edit. Until then an opened draft is never written
+    /// back: its row may hold web formatting this editor has already dropped.
+    private(set) var edited = false
 
+    /// The debounce only: cancelling it never cancels a save on the wire.
     private var saveTask: Task<Void, Never>?
+    /// The last queued save. Saves run one after another so a create that is
+    /// still in flight can't be followed by a second create.
+    private var lastSave: Task<Bool, Never>?
     private var loadedSignatureFor: String?
     /// Set once the message is sent or discarded: an autosave that was already
     /// in flight must not resurrect it as a fresh draft.
@@ -74,10 +90,21 @@ final class ComposeModel {
 
     // ─── Setup ──────────────────────────────────────────────────────────────
 
+    /// A mailbox the user can send from: the preferred one when writable,
+    /// otherwise the first writable one (a read-only share or a service mailbox
+    /// can be the one on screen).
+    private func sendable(_ preferred: String?) -> String {
+        let writable = mail.writableMailboxes
+        if let preferred, writable.contains(where: { $0.id == preferred }) { return preferred }
+        return writable.first?.id ?? ""
+    }
+
     private func configure() {
-        let fallback = context.mailboxId ?? mail.writableMailboxes.first?.id ?? ""
-        mailboxId = fallback
+        mailboxId = sendable(context.mailboxId)
         to = context.initialTo
+        cc = context.initialCc
+        bcc = context.initialBcc
+        showsCcBcc = !cc.isEmpty || !bcc.isEmpty
         if let initial = context.initialBody { body = initial }
         if let initial = context.initialSubject { subject = initial }
 
@@ -86,19 +113,23 @@ final class ComposeModel {
             break
 
         case .reply(let message, let replyAll):
-            mailboxId = context.mailboxId ?? message.mailboxId
+            mailboxId = sendable(context.mailboxId ?? message.mailboxId)
             subject = Self.prefixed(message.subject, with: "Re:")
             quote = MessageQuoteRef(messageId: message.id, kind: .reply)
             inReplyTo = message.messageIdHdr
             references = (message.references ?? []) + [message.messageIdHdr].compactMap(\.self)
             // Reply goes back to the sender — or, replying to something this
             // mailbox sent, back to whoever it was sent to. Reply-all adds the
-            // other recipients minus this mailbox's own address.
-            let own = mail.mailbox(id: message.mailboxId)?.address.lowercased()
+            // other recipients minus the user's own addresses: the mailbox's,
+            // the alias it was delivered to and the one this reply goes out from.
+            let own = Set(
+                [mail.mailbox(id: message.mailboxId)?.address, message.deliveredTo, fromMailbox?.address]
+                    .compactMap { $0?.lowercased() }
+            )
             if message.isInbound {
                 to = [message.sender]
             } else {
-                to = Self.deduplicated(message.toAddrs)
+                to = Self.deduplicated(message.toAddrs).filter { !own.contains($0.address.lowercased()) }
                 if to.isEmpty { to = [message.sender] }
             }
             if replyAll {
@@ -106,27 +137,46 @@ final class ComposeModel {
                 let others = (message.toAddrs + (message.ccAddrs ?? []))
                     .filter {
                         let address = $0.address.lowercased()
-                        return address != own && address != message.fromAddr.lowercased() && !chosen.contains(address)
+                        return !own.contains(address) && address != message.fromAddr.lowercased() && !chosen.contains(address)
                     }
                 cc = Self.deduplicated(others)
                 showsCcBcc = !cc.isEmpty
             }
 
         case .forward(let message):
-            mailboxId = context.mailboxId ?? message.mailboxId
+            mailboxId = sendable(context.mailboxId ?? message.mailboxId)
             subject = Self.prefixed(message.subject, with: "Fwd:")
             quote = MessageQuoteRef(messageId: message.id, kind: .forward)
 
         case .draft(let draft):
             draftId = draft.id
             mailboxId = draft.mailboxId
+            if let alias = draft.fromAddress,
+               alias.lowercased() != mail.mailbox(id: draft.mailboxId)?.address.lowercased() {
+                fromAddress = alias
+            }
             to = draft.toAddrs
             cc = draft.ccAddrs ?? []
             bcc = draft.bccAddrs ?? []
             subject = draft.subject
             body = draft.body
-            format = draft.format
+            format = draft.format == .html ? .text : draft.format
             attachments = draft.attachments
+            // Older iOS builds also saved plain text as html: only real markup
+            // is converted.
+            if draft.format == .html, ComposeBody.isMarkup(draft.body) {
+                // A rich-text draft from the web: its body is markup this
+                // editor can't keep, so it carries on as plain text and its
+                // inline images as ordinary attachments.
+                body = ComposeBody.text(fromHTML: draft.body)
+                attachments = attachments.map {
+                    var attachment = $0
+                    attachment.inline = nil
+                    attachment.contentId = nil
+                    return attachment
+                }
+                app.show("Formatting from the web editor isn't kept here; this draft continues as plain text.", kind: .info)
+            }
             quote = draft.quote
             inReplyTo = draft.inReplyTo
             references = draft.references ?? []
@@ -135,7 +185,7 @@ final class ComposeModel {
         }
 
         if case .draft = context.kind {} else {
-            format = app.prefs.composeDefaultMode ?? .text
+            format = app.prefs.composeDefaultMode == .markdown ? .markdown : .text
         }
     }
 
@@ -150,37 +200,85 @@ final class ComposeModel {
         return people.filter { seen.insert($0.address.lowercased()).inserted }
     }
 
-    /// Signatures live in mailbox settings; fetch once per chosen mailbox and
-    /// append to a fresh body so the reader can edit it before sending.
+    /// The server appends the sending mailbox's signature to every message, so
+    /// it is only shown here (below the body), never written into it.
     func loadSignature() async {
         guard !mailboxId.isEmpty, loadedSignatureFor != mailboxId else { return }
         loadedSignatureFor = mailboxId
         do {
-            let settings = try await client.mailboxSettings(mailboxId)
-            guard let signature = settings.signature?.nilIfBlank else {
-                self.signature = nil
-                return
-            }
-            self.signature = signature
-            if case .draft = context.kind { return }
-            guard !body.contains(signature) else { return }
-            body = body.isEmpty ? "\n\n-- \n\(signature)" : "\(body)\n\n-- \n\(signature)"
+            signature = try await client.mailboxSettings(mailboxId).signature?.nilIfBlank
         } catch {
+            signature = nil
             Self.log.debug("signature lookup failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// The From picker moved the message to another mailbox: an alias of the
+    /// old one would be refused there, and the draft row has to follow.
+    func mailboxChanged() async {
+        fromAddress = nil
+        scheduleDraftSave()
+        await loadSignature()
+    }
+
+    /// The cron replays the payload frozen at schedule time, so edits to a
+    /// scheduled (or failed) draft would never be sent. Opening it for editing
+    /// turns it back into an ordinary draft, as the web does.
+    func unscheduleIfNeeded() async {
+        guard case .draft(let draft) = context.kind,
+              draft.scheduledFor != nil || draft.scheduledError != nil
+        else { return }
+        do {
+            try await client.cancelScheduledDraft(draft.id)
+            scheduledDate = nil
+            app.show("Scheduled send cancelled — editing draft.", kind: .info)
+            await mail.loadList(reset: true)
+        } catch {
+            app.handle(error)
         }
     }
 
     // ─── Validation ─────────────────────────────────────────────────────────
 
     var canSend: Bool {
-        !to.isEmpty && !mailboxId.isEmpty && !isSending && !isUploading
+        (!to.isEmpty || !pendingTo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && !mailboxId.isEmpty && !isSending && !isUploading
     }
 
     var fromMailbox: MailboxSummary? { mail.mailbox(id: mailboxId) }
+    var fromDisplay: String { fromAddress ?? fromMailbox?.address ?? "" }
+
+    /// An opened draft nothing was done to: closing it leaves the row as it is.
+    var isUntouchedDraft: Bool {
+        guard case .draft = context.kind, !edited else { return false }
+        return [pendingTo, pendingCc, pendingBcc].allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
 
     var hasContent: Bool {
         !to.isEmpty || !subject.isEmpty || !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !attachments.isEmpty
+            || [pendingTo, pendingCc, pendingBcc].contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// Turns what's still typed in the recipient fields into recipients before
+    /// a send or an explicit save. False, with the field named, while any of
+    /// it isn't an address: dropping it would silently leave someone off.
+    func commitPendingRecipients() -> Bool {
+        var invalid: [String] = []
+        func take(_ pending: inout String, into people: inout [AddressObject], _ field: String) {
+            let (found, rest) = RecipientField.parseList(pending)
+            if RecipientField.merge(found, into: &people) { edited = true }
+            pending = rest
+            if !rest.isEmpty { invalid.append("\(field): “\(rest)”") }
+        }
+        take(&pendingTo, into: &to, "To")
+        take(&pendingCc, into: &cc, "Cc")
+        take(&pendingBcc, into: &bcc, "Bcc")
+        guard invalid.isEmpty else {
+            app.show("Not an email address — \(invalid.joined(separator: ", ")).", kind: .failure)
+            return false
+        }
+        return true
     }
 
     /// The deployment-wide blocklist rejects outbound to blocked addresses, so
@@ -245,6 +343,7 @@ final class ComposeModel {
     /// Debounced autosave. The composer is a sheet the reader can swipe away,
     /// so anything typed should already be on the server by then.
     func scheduleDraftSave() {
+        edited = true
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
@@ -253,16 +352,38 @@ final class ComposeModel {
         }
     }
 
+    /// Queues a save behind any still on the wire. The request runs in its own
+    /// task, so a caller going away (or the debounce restarting) can't cancel
+    /// a create the server may already have committed.
     @discardableResult
     func saveDraft(silent: Bool) async -> Bool {
+        if !silent, !commitPendingRecipients() { return false }
+        saveTask?.cancel()
+        let previous = lastSave
+        let save = Task { [weak self] () -> Bool in
+            _ = await previous?.value
+            return await self?.persistDraft(silent: silent) ?? false
+        }
+        lastSave = save
+        return await save.value
+    }
+
+    /// Lets every queued save land, so `draftId` is final.
+    private func settleSaves() async {
+        saveTask?.cancel()
+        _ = await lastSave?.value
+    }
+
+    private func persistDraft(silent: Bool) async -> Bool {
         guard !isClosed, hasContent, !mailboxId.isEmpty else { return false }
         isSavingDraft = true
         defer { isSavingDraft = false }
         let input = DraftInput(
-            mailboxId: draftId == nil ? mailboxId : nil,
+            mailboxId: mailboxId,
+            fromAddress: fromAddress ?? fromMailbox?.address,
             to: to,
-            cc: cc.isEmpty ? nil : cc,
-            bcc: bcc.isEmpty ? nil : bcc,
+            cc: cc,
+            bcc: bcc,
             subject: subject,
             body: body,
             format: format,
@@ -273,7 +394,7 @@ final class ComposeModel {
         )
         do {
             if let draftId {
-                _ = try await client.updateDraft(draftId, input)
+                if edited { _ = try await client.updateDraft(draftId, input) }
             } else {
                 let created = try await client.createDraft(input)
                 if isClosed {
@@ -293,8 +414,8 @@ final class ComposeModel {
     }
 
     func discardDraft() async {
-        saveTask?.cancel()
         isClosed = true
+        await settleSaves()
         guard let draftId else { return }
         do {
             try await client.deleteDraft(draftId)
@@ -313,13 +434,13 @@ final class ComposeModel {
     private func payload() -> SendMessageInput {
         SendMessageInput(
             mailboxId: mailboxId,
-            fromAddress: nil,
+            fromAddress: fromAddress,
             to: to,
             cc: cc.isEmpty ? nil : cc,
             bcc: bcc.isEmpty ? nil : bcc,
             subject: subject,
             text: body,
-            html: nil,
+            html: format == .markdown ? ComposeBody.html(fromMarkdown: body) : nil,
             inReplyTo: inReplyTo,
             references: references.isEmpty ? nil : references,
             quote: quote,
@@ -330,10 +451,10 @@ final class ComposeModel {
 
     /// Returns true when the composer should close.
     func send() async -> Bool {
-        guard canSend else { return false }
+        guard canSend, commitPendingRecipients(), !to.isEmpty else { return false }
         isSending = true
         defer { isSending = false }
-        saveTask?.cancel()
+        await settleSaves()
         do {
             let result = try await client.sendMessage(payload())
             isClosed = true
@@ -354,7 +475,7 @@ final class ComposeModel {
     /// Deferred send. The server replays the resolved payload at the chosen
     /// time, so a draft has to exist first for it to hang off.
     func schedule(at date: Date) async -> Bool {
-        guard canSend else { return false }
+        guard canSend, commitPendingRecipients(), !to.isEmpty else { return false }
         isSending = true
         defer { isSending = false }
         guard await saveDraft(silent: true), let draftId else {
