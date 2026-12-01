@@ -1,4 +1,13 @@
-import { domain, domainGrant, mailbox, session, user, userInvite } from "@cfmail/db/schema";
+import {
+  domain,
+  domainGrant,
+  mailbox,
+  pushDevice,
+  pushSubscription,
+  session,
+  user,
+  userInvite,
+} from "@cfmail/db/schema";
 import {
   acceptInvite,
   adminCreateUser,
@@ -35,10 +44,11 @@ export function usersRoutes() {
       const inv = await db.query.userInvite.findFirst({
         where: eq(userInvite.token, body.token),
       });
-      if (!inv) throw new HTTPException(404, { message: "invite not found" });
-      if (inv.usedAt) throw new HTTPException(410, { message: "invite already used" });
+      if (!inv) throw new HTTPException(404, { message: "This invite doesn't exist." });
+      if (inv.usedAt)
+        throw new HTTPException(410, { message: "This invite has already been used." });
       if (inv.expiresAt.getTime() < Date.now()) {
-        throw new HTTPException(410, { message: "invite expired" });
+        throw new HTTPException(410, { message: "This invite has expired." });
       }
 
       await createUserWithPassword(db, {
@@ -60,7 +70,7 @@ export function usersRoutes() {
         where: eq(userInvite.token, token),
         columns: { email: true, role: true, usedAt: true, expiresAt: true },
       });
-      if (!inv) throw new HTTPException(404, { message: "invite not found" });
+      if (!inv) throw new HTTPException(404, { message: "This invite doesn't exist." });
       return c.json({
         email: inv.email,
         role: inv.role,
@@ -121,10 +131,10 @@ export function usersRoutes() {
       const body = c.req.valid("json");
 
       if (id === me.id && body.role && body.role !== "admin") {
-        throw new HTTPException(400, { message: "cannot demote yourself" });
+        throw new HTTPException(400, { message: "You can't demote yourself." });
       }
       if (id === me.id && body.banned) {
-        throw new HTTPException(400, { message: "cannot ban yourself" });
+        throw new HTTPException(400, { message: "You can't ban yourself." });
       }
 
       const patch: Partial<{ role: "admin" | "user"; banned: boolean; banExpires: Date | null }> =
@@ -138,10 +148,16 @@ export function usersRoutes() {
       if (Object.keys(patch).length === 0) return c.json({ ok: true });
 
       // Better Auth only checks a ban when a session is created, so end the live
-      // ones with it (the cookie cache may serve one for up to a minute more).
+      // ones with it (the cookie cache may serve one for up to a minute more),
+      // and unbind their devices so no push reaches them either.
       const update = db.update(user).set(patch).where(eq(user.id, id));
       const [res] = body.banned
-        ? await db.batch([update, db.delete(session).where(eq(session.userId, id))])
+        ? await db.batch([
+            update,
+            db.delete(session).where(eq(session.userId, id)),
+            db.delete(pushDevice).where(eq(pushDevice.userId, id)),
+            db.delete(pushSubscription).where(eq(pushSubscription.userId, id)),
+          ])
         : [await update];
       if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.json({ ok: true });
@@ -151,7 +167,7 @@ export function usersRoutes() {
       const db = dbFromCtx(c);
       const me = c.get("user")!;
       const id = c.req.param("id");
-      if (id === me.id) throw new HTTPException(400, { message: "cannot delete yourself" });
+      if (id === me.id) throw new HTTPException(400, { message: "You can't delete yourself." });
       await refuseWhileMailboxes(db, and(eq(mailbox.ownerUserId, id), ne(mailbox.type, "service")));
       // A service mailbox is key-driven; its owner is only the admin who made it,
       // and no UI can transfer it, so it passes to the admin deleting that one.
@@ -186,7 +202,8 @@ export function usersRoutes() {
         where: eq(user.email, email),
         columns: { id: true },
       });
-      if (existingUser) throw new HTTPException(409, { message: "user exists" });
+      if (existingUser)
+        throw new HTTPException(409, { message: "An account with that email already exists." });
 
       const token = randomToken(32);
       const id = crypto.randomUUID();

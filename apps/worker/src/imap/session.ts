@@ -13,6 +13,7 @@ import { Flag } from "@cfmail/shared/flags";
 import { loginWithAppPassword } from "../app-passwords.ts";
 import type { Env } from "../env.ts";
 import { AppError } from "../errors.ts";
+import type { WaitUntil } from "../hub.ts";
 import { MAX_EMAIL_BYTES } from "../mail/ingest.ts";
 import {
   extractSection,
@@ -108,9 +109,12 @@ export interface SessionSocket {
   close(): Promise<void> | void;
 }
 
+// examine: the client asked for EXAMINE. A login without WRITE is read-only
+// too, but only for shared state: it may still MOVE between INBOX, Sent and
+// its own folders, which is personal filing.
 interface Selected {
   view: FolderView;
-  readOnly: boolean;
+  examine: boolean;
 }
 
 export class ImapSession {
@@ -128,6 +132,7 @@ export class ImapSession {
     private readonly env: Env,
     private readonly db: DB,
     private readonly clientIp: string | null,
+    private readonly waitUntil?: WaitUntil,
   ) {
     this.reader = new LineReader(socket.readable.getReader());
     this.writer = socket.writable.getWriter();
@@ -433,7 +438,7 @@ export class ImapSession {
   private async finishLogin(tag: string, username: string, password: string): Promise<void> {
     const login = await loginWithAppPassword(this.db, username, password, this.clientIp);
     if (!login) return this.tagged(tag, "NO", "[AUTHENTICATIONFAILED] Invalid credentials");
-    this.store = new ImapStore(this.env, this.db, login);
+    this.store = new ImapStore(this.env, this.db, login, this.waitUntil);
     this.state = "auth";
     this.accessCheckedAt = Date.now();
     this.hub = new HubListener(this.env, login.userId, login.mailboxId);
@@ -464,15 +469,22 @@ export class ImapSession {
     return this.store!.resolveFolder(decodeMutf7(raw).replace(/\/+$/, ""));
   }
 
-  private async cmdSelect(tag: string, args: Tok[], readOnly: boolean): Promise<void> {
+  // Shared state (flags, expunge) can't change: EXAMINE, or a login without
+  // WRITE, re-checked per command so a downgrade applies at once.
+  private readOnly(): boolean {
+    return this.selected!.examine || !this.store!.canWrite;
+  }
+
+  private async cmdSelect(tag: string, args: Tok[], examine: boolean): Promise<void> {
     this.selected = null;
+    const readOnly = examine || !this.store!.canWrite;
     const ref = await this.folderArg(args[0]);
     if (!ref) return this.tagged(tag, "NO", "[NONEXISTENT] No such mailbox");
     // Clear the hub latch before the snapshot: an event landing during the load
     // must still wake the IDLE that follows.
     this.hub?.take();
     const view = await this.store!.loadView(ref);
-    this.selected = { view, readOnly };
+    this.selected = { view, examine };
     const unseenIdx = view.entries.findIndex((e) => !(e.msg.flags & Flag.SEEN));
     await this.send(`* FLAGS ${FLAGS_LIST}`);
     await this.send(
@@ -488,7 +500,7 @@ export class ImapSession {
     await this.tagged(
       tag,
       "OK",
-      `[${readOnly ? "READ-ONLY" : "READ-WRITE"}] ${readOnly ? "EXAMINE" : "SELECT"} completed`,
+      `[${readOnly ? "READ-ONLY" : "READ-WRITE"}] ${examine ? "EXAMINE" : "SELECT"} completed`,
     );
   }
 
@@ -694,7 +706,7 @@ export class ImapSession {
 
   private async cmdClose(tag: string): Promise<void> {
     const sel = this.selected!;
-    if (!sel.readOnly) {
+    if (!this.readOnly()) {
       const doomed = sel.view.entries.filter((e) => e.msg.flags & Flag.DELETED);
       if (doomed.length) await this.store!.expunge(sel.view.ref, doomed);
     }
@@ -704,7 +716,7 @@ export class ImapSession {
 
   private async cmdExpunge(tag: string, uidSet: string | null): Promise<void> {
     const sel = this.selected!;
-    if (sel.readOnly) return this.tagged(tag, "NO", "[READ-ONLY] Mailbox is read-only");
+    if (this.readOnly()) return this.tagged(tag, "NO", "[READ-ONLY] Mailbox is read-only");
     let doomed = sel.view.entries.filter((e) => e.msg.flags & Flag.DELETED);
     if (uidSet !== null) {
       const uids = new Set(
@@ -776,8 +788,7 @@ export class ImapSession {
   }
 
   private async cmdStore(tag: string, args: Tok[], uid: boolean): Promise<void> {
-    const sel = this.selected!;
-    if (sel.readOnly) return this.tagged(tag, "NO", "[READ-ONLY] Mailbox is read-only");
+    if (this.readOnly()) return this.tagged(tag, "NO", "[READ-ONLY] Mailbox is read-only");
     const entries = this.resolveSet(tokString(args[0]), uid);
     const op = (tokAtom(args[1]) ?? "").toUpperCase();
     const m = /^([+-]?)FLAGS(\.SILENT)?$/.exec(op);
@@ -797,9 +808,10 @@ export class ImapSession {
     await this.tagged(tag, "OK", `${uid ? "UID " : ""}STORE completed`);
   }
 
+  // Without WRITE the store still refuses Trash, Spam and leaving them.
   private async cmdMove(tag: string, args: Tok[], uid: boolean): Promise<void> {
     const sel = this.selected!;
-    if (sel.readOnly) return this.tagged(tag, "NO", "[READ-ONLY] Mailbox is read-only");
+    if (sel.examine) return this.tagged(tag, "NO", "[READ-ONLY] Mailbox is read-only");
     const entries = this.resolveSet(tokString(args[0]), uid);
     const target = await this.folderArg(args[1]);
     if (!target) return this.tagged(tag, "NO", "[TRYCREATE] No such mailbox");
@@ -825,16 +837,16 @@ export class ImapSession {
   // ─── FETCH ────────────────────────────────────────────────────────────────
 
   private async cmdFetch(tag: string, args: Tok[], uid: boolean): Promise<void> {
-    const sel = this.selected!;
     const entries = this.resolveSet(tokString(args[0]), uid);
     const items = parseFetchItems(args.slice(1));
     if (uid && !items.some((i) => i.kind === "UID")) items.push({ kind: "UID" });
 
     // A non-PEEK body fetch implicitly sets \Seen; do it in one batch first so
-    // every response already shows the new flags.
+    // every response already shows the new flags. Not for a reader: \Seen is
+    // shared state, and a WRITE downgrade mid-session counts too.
     const setsSeen = items.some((i) => i.kind === "BODY[]" && !i.peek);
     let flagged = new Set<string>();
-    if (setsSeen && !sel.readOnly) {
+    if (setsSeen && !this.readOnly()) {
       const unseen = entries.filter((e) => !(e.msg.flags & Flag.SEEN));
       if (unseen.length) {
         await this.store!.storeFlags(unseen, "add", ["\\Seen"]);

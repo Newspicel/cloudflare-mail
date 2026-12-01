@@ -1,0 +1,9 @@
+{
+  "domains": [
+    {
+      "allowedKinds": 15,
+      "id": "domain-1",
+      "name": "example.com"
+    }
+  ]
+}

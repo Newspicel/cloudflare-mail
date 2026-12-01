@@ -1,10 +1,13 @@
 import type { DB } from "@cfmail/db";
 import type { AiPriority } from "@cfmail/db/enums";
 import { mailboxNotify, pushSubscription, systemConfig } from "@cfmail/db/schema";
+import { APNS_DEFAULT_TIERS } from "@cfmail/shared/push";
 import { and, eq, inArray } from "drizzle-orm";
 import { getConfig } from "../config.ts";
 import { bytesToB64url } from "../lib/encoding.ts";
 import { safeRedirectFetch } from "../ssrf.ts";
+import { type AlertStyle, sendApnsAlert } from "./apns.ts";
+import { chunk } from "./thread-ops.ts";
 import { b64urlToBytes, buildPushRequest } from "./webpush.ts";
 
 const VAPID_PRIVATE = "vapid_private_jwk";
@@ -59,10 +62,28 @@ export type PushPayload = {
 
 export interface MailNotification extends Omit<PushPayload, "level"> {
   mailboxId: string;
+  mailboxAddress: string;
+  messageId: string;
   userIds: string[];
   // AI-judged priority of the message; resolved per-user against the mailbox's
   // per-tier config to pick the notification style (or skip).
   priority: AiPriority;
+}
+
+// A new-mail alert's wording, shared by Web Push and the APNs preview the iOS
+// extension fetches. `unverified` (stored auth without dmarc=pass) is surfaced
+// so a spoofed From isn't rendered as a trusted sender.
+export function mailAlertText(m: {
+  fromName: string | null | undefined;
+  fromAddr: string;
+  subject: string | null | undefined;
+  unverified: boolean;
+}): { title: string; body: string } {
+  const sender = m.fromName ? `${m.fromName} <${m.fromAddr}>` : m.fromAddr;
+  return {
+    title: m.unverified ? `⚠ Unverified sender: ${sender}` : sender,
+    body: m.subject?.trim() ? m.subject : "(no subject)",
+  };
 }
 
 // Best-effort push fan-out to every device of the given users; prunes
@@ -72,15 +93,21 @@ export async function pushToUsers(db: DB, userIds: string[], payload: PushPayloa
   try {
     if (userIds.length === 0) return;
 
-    const subs = await db
-      .select({
-        id: pushSubscription.id,
-        endpoint: pushSubscription.endpoint,
-        p256dh: pushSubscription.p256dh,
-        auth: pushSubscription.auth,
-      })
-      .from(pushSubscription)
-      .where(inArray(pushSubscription.userId, userIds));
+    const subs = (
+      await Promise.all(
+        chunk(userIds).map((part) =>
+          db
+            .select({
+              id: pushSubscription.id,
+              endpoint: pushSubscription.endpoint,
+              p256dh: pushSubscription.p256dh,
+              auth: pushSubscription.auth,
+            })
+            .from(pushSubscription)
+            .where(inArray(pushSubscription.userId, part)),
+        ),
+      )
+    ).flat();
     if (subs.length === 0) return;
 
     const { publicKey, privateJWK } = await getOrCreateVapid(db);
@@ -119,9 +146,11 @@ export async function pushToUsers(db: DB, userIds: string[], payload: PushPayloa
       }),
     );
 
-    if (dead.length > 0) {
-      await db.delete(pushSubscription).where(inArray(pushSubscription.id, dead));
-    }
+    await Promise.all(
+      chunk(dead).map((part) =>
+        db.delete(pushSubscription).where(inArray(pushSubscription.id, part)),
+      ),
+    );
   } catch (err) {
     console.error("pushToUsers failed", err);
   }
@@ -130,29 +159,39 @@ export async function pushToUsers(db: DB, userIds: string[], payload: PushPayloa
 // Push fan-out gated on each user's per-mailbox config. The message's AI
 // priority selects which configured tier (high/normal/low) applies; each user's
 // tier value maps to a notification style — "none" skips them, otherwise we fan
-// out with the resolved "normal"/"important" style. Never throws (invariant 8).
+// out with the resolved "normal"/"important" style. Web Push needs a saved row;
+// APNs falls back to APNS_DEFAULT_TIERS without one. Never throws (invariant 8).
 export async function notifyMailbox(db: DB, n: MailNotification): Promise<void> {
   try {
     if (n.userIds.length === 0) return;
 
-    const rows = await db
-      .select({
-        userId: mailboxNotify.userId,
-        high: mailboxNotify.high,
-        normal: mailboxNotify.normal,
-        low: mailboxNotify.low,
-      })
-      .from(mailboxNotify)
-      .where(
-        and(eq(mailboxNotify.mailboxId, n.mailboxId), inArray(mailboxNotify.userId, n.userIds)),
-      );
-    if (rows.length === 0) return;
+    const rows = (
+      await Promise.all(
+        chunk(n.userIds).map((part) =>
+          db
+            .select({
+              userId: mailboxNotify.userId,
+              high: mailboxNotify.high,
+              normal: mailboxNotify.normal,
+              low: mailboxNotify.low,
+            })
+            .from(mailboxNotify)
+            .where(
+              and(eq(mailboxNotify.mailboxId, n.mailboxId), inArray(mailboxNotify.userId, part)),
+            ),
+        ),
+      )
+    ).flat();
+    const saved = new Map(rows.map((r) => [r.userId, r]));
 
-    const byStyle: Record<"normal" | "important", string[]> = { normal: [], important: [] };
-    for (const r of rows) {
-      const style = r[n.priority];
-      if (style === "none") continue;
-      byStyle[style].push(r.userId);
+    const byStyle: Record<AlertStyle, string[]> = { normal: [], important: [] };
+    const apns = new Map<string, AlertStyle>();
+    for (const userId of n.userIds) {
+      const row = saved.get(userId);
+      const web = row?.[n.priority];
+      if (web && web !== "none") byStyle[web].push(userId);
+      const style = (row ?? APNS_DEFAULT_TIERS)[n.priority];
+      if (style !== "none") apns.set(userId, style);
     }
 
     const payload = {
@@ -162,11 +201,17 @@ export async function notifyMailbox(db: DB, n: MailNotification): Promise<void> 
       threadId: n.threadId,
       mailboxId: n.mailboxId,
     };
-    await Promise.all(
-      (["normal", "important"] as const)
+    await Promise.all([
+      ...(["normal", "important"] as const)
         .filter((style) => byStyle[style].length > 0)
         .map((style) => pushToUsers(db, byStyle[style], { ...payload, level: style })),
-    );
+      sendApnsAlert(db, apns, {
+        mailboxId: n.mailboxId,
+        mailboxAddress: n.mailboxAddress,
+        threadId: n.threadId,
+        messageId: n.messageId,
+      }),
+    ]);
   } catch (err) {
     console.error("notifyMailbox failed", err);
   }

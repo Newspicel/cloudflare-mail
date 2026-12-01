@@ -1,5 +1,5 @@
 import { contactKey, draft, message, thread, threadSummary } from "@cfmail/db/schema";
-import { Perm } from "@cfmail/shared/permissions";
+import { CHANGE_STATE, has, Perm } from "@cfmail/shared/permissions";
 import type { FolderCountsResponseDto, ThreadSummaryDto } from "@cfmail/shared/responses";
 import { markAllRead, updateThread } from "@cfmail/shared/schemas";
 import { and, asc, count, desc, eq, gt, inArray, type SQL, sql } from "drizzle-orm";
@@ -7,7 +7,9 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
+import { AppError } from "../errors.ts";
 import { generateThreadSummary } from "../mail/ai.ts";
+import { bimiSenders } from "../mail/bimi.ts";
 import {
   activeFor,
   deleteThreads,
@@ -29,6 +31,7 @@ import {
   requireEntity,
   requireEntityAccess,
   requirePerm,
+  resolveAccess,
 } from "../permissions.ts";
 import { cursorBefore, decodeCursor, nextCursor, parseLimit } from "./pagination.ts";
 import { serializeMessage, serializeThread } from "./serialize.ts";
@@ -48,7 +51,7 @@ export function threadsRoutes() {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const mailboxId = c.req.query("mailboxId");
-      if (!mailboxId) throw new HTTPException(400, { message: "mailboxId required" });
+      if (!mailboxId) throw new HTTPException(400, { message: "Choose a mailbox." });
 
       // The combined "All" view spans every mailbox the user can read and hasn't
       // opted out of All Mail; a normal request is scoped (and permission-checked)
@@ -83,8 +86,12 @@ export function threadsRoutes() {
         // the cursor never straddles or repeats a row across pages.
         .orderBy(desc(thread.lastMsgAt), desc(thread.id))
         .limit(limit);
+      const logos = await bimiSenders(
+        db,
+        rows.map((row) => row.id),
+      );
       return c.json({
-        threads: rows.map(serializeThread),
+        threads: rows.map((row) => serializeThread(row, logos.get(row.id) ?? [])),
         nextCursor: nextCursor(rows, limit, (row) => ({ ts: row.lastMsgAt, id: row.id })),
       });
     })
@@ -95,7 +102,7 @@ export function threadsRoutes() {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const mailboxId = c.req.query("mailboxId");
-      if (!mailboxId) throw new HTTPException(400, { message: "mailboxId required" });
+      if (!mailboxId) throw new HTTPException(400, { message: "Choose a mailbox." });
 
       const isAll = mailboxId === ALL_MAILBOXES;
       let inMailbox: SQL;
@@ -110,8 +117,15 @@ export function threadsRoutes() {
         draftIds = ids;
         inMailbox = inArray(thread.mailboxId, allIds);
       } else {
-        const access = await requirePerm(db, user.id, mailboxId, Perm.READ);
-        inMailbox = and(eq(thread.mailboxId, mailboxId), purgeSurvivors(access.purgeCutoff))!;
+        // A send-only (WRITE) member sees their own drafts' count and nothing of
+        // the mailbox's threads.
+        const access = await resolveAccess(db, user.id, mailboxId);
+        if (!access || !(access.perms & (Perm.READ | Perm.WRITE))) {
+          throw new AppError("forbidden", "You don't have permission to do that.");
+        }
+        inMailbox = has(access.perms, Perm.READ)
+          ? and(eq(thread.mailboxId, mailboxId), purgeSurvivors(access.purgeCutoff))!
+          : sql`0`;
       }
 
       const active = and(inMailbox, activeFor(user.id));
@@ -157,8 +171,8 @@ export function threadsRoutes() {
       } satisfies FolderCountsResponseDto);
     })
 
-    // Mark every unread thread in one view of a mailbox read. Gated on WRITE like
-    // the per-thread PATCH: read state is shared by everyone on the mailbox.
+    // Mark every unread thread in one view of a mailbox read. Gated on READ and
+    // WRITE like the per-thread PATCH: read state is shared by everyone on the mailbox.
     .post("/read-all", validate("json", markAllRead), async (c) => {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
@@ -168,10 +182,10 @@ export function threadsRoutes() {
       if (mailboxId === ALL_MAILBOXES) {
         ids = await accessibleMailboxIds(db, user.id, {
           combinedView: true,
-          perm: Perm.READ | Perm.WRITE,
+          perm: CHANGE_STATE,
         });
       } else {
-        await requirePerm(db, user.id, mailboxId, Perm.WRITE);
+        await requirePerm(db, user.id, mailboxId, CHANGE_STATE);
         ids = [mailboxId];
       }
       return c.json({ threads: await markViewRead(opsCtx(c), user.id, ids, view) });
@@ -209,9 +223,10 @@ export function threadsRoutes() {
           })
         : [];
       const keyByEmail = new Map(keyRows.map((k) => [k.email, k]));
+      const logos = await bimiSenders(db, [th.id]);
 
       return c.json({
-        thread: serializeThread(th),
+        thread: serializeThread(th, logos.get(th.id) ?? []),
         messages: msgs.map((m) => {
           const k = m.direction === "in" ? keyByEmail.get(m.fromAddr.toLowerCase()) : undefined;
           return serializeMessage(
@@ -234,7 +249,8 @@ export function threadsRoutes() {
         where: (m) => eq(m.id, th.mailboxId),
         columns: { aiFeatures: true, aiTokenCap: true },
       });
-      if (!mb?.aiFeatures) throw new HTTPException(403, { message: "AI features are off" });
+      if (!mb?.aiFeatures)
+        throw new HTTPException(403, { message: "AI features are turned off for this mailbox." });
 
       // Reuse a cached summary while the thread is unchanged: an arrival moves
       // `msgCount`, and a permanent delete drops the row (reconcileThreads).
@@ -291,7 +307,7 @@ export function threadsRoutes() {
       const id = c.req.param("id");
       const body = c.req.valid("json");
 
-      const { access } = await requireEntity(db, user.id, thread, id, Perm.WRITE);
+      const { access } = await requireEntity(db, user.id, thread, id, CHANGE_STATE);
       const [state] = await updateThreads(opsCtx(c), access, [id], body);
       return c.json({
         trashed: state!.trashed,
@@ -308,7 +324,7 @@ export function threadsRoutes() {
       const user = c.get("user")!;
       const id = c.req.param("id");
 
-      const { access } = await requireEntity(db, user.id, thread, id, Perm.WRITE);
+      const { access } = await requireEntity(db, user.id, thread, id, CHANGE_STATE);
       await deleteThreads(opsCtx(c), access, [id]);
       return c.json({ deleted: true });
     });

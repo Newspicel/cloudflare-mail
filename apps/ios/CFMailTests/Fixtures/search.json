@@ -1,0 +1,29 @@
+{
+  "hasMore": false,
+  "results": [
+    {
+      "direction": "in",
+      "dmarcPass": true,
+      "flags": 0,
+      "fromAddr": "alice@elsewhere.test",
+      "fromName": "Alice Boss",
+      "hasAttachments": true,
+      "mailboxAddress": "team@example.com",
+      "mailboxId": "mailbox-team",
+      "messageId": "msg-invite",
+      "receivedAt": "2025-05-01T09:00:00.000Z",
+      "sentAt": null,
+      "snippet": "Agenda attached. See you there.",
+      "spam": false,
+      "subject": "Quarterly planning",
+      "threadId": "thread-invite",
+      "toAddrs": [
+        {
+          "address": "team@example.com",
+          "name": "Team"
+        }
+      ],
+      "trashed": false
+    }
+  ]
+}

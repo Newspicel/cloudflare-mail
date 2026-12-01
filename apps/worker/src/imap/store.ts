@@ -33,7 +33,7 @@ import { and, asc, eq, gt, inArray, isNotNull, isNull, or, type SQL, sql } from 
 import { getConfig, setConfig } from "../config.ts";
 import type { Env } from "../env.ts";
 import { AppError, wrapUnique } from "../errors.ts";
-import { broadcastToMailbox, broadcastToUsers } from "../hub.ts";
+import { broadcastToMailbox, broadcastToUsers, type WaitUntil } from "../hub.ts";
 import { loadServedRaw } from "../mail/blobs.ts";
 import { ingestRaw } from "../mail/ingest.ts";
 import { parseMime } from "../mail/mime.ts";
@@ -54,6 +54,8 @@ import {
   updateThreads,
 } from "../mail/thread-ops.ts";
 import { resolveAccess } from "../permissions.ts";
+
+const FOLDER_NAME_RULE = "A folder name needs 1 to 64 characters.";
 
 export interface Account {
   // The app_password row the session logged in with.
@@ -185,8 +187,9 @@ export class ImapStore {
     private readonly env: Env,
     private readonly db: DB,
     readonly account: Account,
+    waitUntil?: WaitUntil,
   ) {
-    this.ops = { env, db };
+    this.ops = { env, db, waitUntil };
   }
 
   // Re-confirm a long-lived login: the app password still exists, the user is
@@ -211,9 +214,15 @@ export class ImapStore {
     return true;
   }
 
+  // Seen, starred and every other flag are shared with the mailbox's other
+  // members, so without WRITE the session sees its folders read-only.
+  get canWrite(): boolean {
+    return has(this.account.perms, Perm.WRITE);
+  }
+
   private requireWrite(): void {
-    if (!has(this.account.perms, Perm.WRITE)) {
-      throw new AppError("forbidden", "write access to this mailbox is required");
+    if (!this.canWrite) {
+      throw new AppError("forbidden", "You need write access to this mailbox to do that.");
     }
   }
 
@@ -249,7 +258,7 @@ export class ImapStore {
 
   async createFolder(name: string): Promise<FolderRef> {
     const trimmed = name.trim();
-    if (!trimmed || trimmed.length > 64) throw new AppError("bad_request", "invalid folder name");
+    if (!trimmed || trimmed.length > 64) throw new AppError("bad_request", FOLDER_NAME_RULE);
     await this.assertNameFree(trimmed);
     const max = await this.db
       .select({ m: sql<number>`coalesce(max(${folder.position}), -1)` })
@@ -264,7 +273,7 @@ export class ImapStore {
           name: trimmed,
           position: (max[0]?.m ?? -1) + 1,
         }),
-      "folder already exists",
+      "A folder with that name already exists.",
     );
     await this.notify();
     return { kind: "folder", folderId: id, name: trimmed, key: `folder:${id}` };
@@ -278,12 +287,12 @@ export class ImapStore {
     const taken = (await this.listFolders()).some(
       (f) => f.name.toLowerCase() === lower && f.folderId !== exceptFolderId,
     );
-    if (taken) throw new AppError("conflict", "folder already exists");
+    if (taken) throw new AppError("conflict", "A folder with that name already exists.");
   }
 
   async deleteFolder(ref: FolderRef): Promise<void> {
     if (ref.kind !== "folder" || !ref.folderId) {
-      throw new AppError("forbidden", "system folders cannot be deleted");
+      throw new AppError("forbidden", "System folders can't be deleted.");
     }
     // Unfile first so every mailbox the folder held threads of hears they're
     // back in view; the imap_folder row cascades on the FK.
@@ -307,10 +316,10 @@ export class ImapStore {
 
   async renameFolder(ref: FolderRef, newName: string): Promise<void> {
     if (ref.kind !== "folder" || !ref.folderId) {
-      throw new AppError("forbidden", "system folders cannot be renamed");
+      throw new AppError("forbidden", "System folders can't be renamed.");
     }
     const trimmed = newName.trim();
-    if (!trimmed || trimmed.length > 64) throw new AppError("bad_request", "invalid folder name");
+    if (!trimmed || trimmed.length > 64) throw new AppError("bad_request", FOLDER_NAME_RULE);
     await this.assertNameFree(trimmed, ref.folderId);
     await wrapUnique(
       () =>
@@ -318,7 +327,7 @@ export class ImapStore {
           .update(folder)
           .set({ name: trimmed })
           .where(and(eq(folder.id, ref.folderId!), eq(folder.userId, this.account.userId))),
-      "folder already exists",
+      "A folder with that name already exists.",
     );
     await this.notify();
   }
@@ -386,7 +395,7 @@ export class ImapStore {
         where: and(eq(folder.id, ref.folderId!), eq(folder.userId, this.account.userId)),
         columns: { id: true },
       });
-      if (!live) throw new AppError("not_found", "no such mailbox");
+      if (!live) throw new AppError("not_found", "That folder doesn't exist.");
     }
     // Seconds since the epoch fits the 32-bit UIDVALIDITY and is fresh per
     // (re)creation; concurrent first loads collapse via the unique key.
@@ -407,7 +416,7 @@ export class ImapStore {
       where,
       columns: { id: true, uidValidity: true, uidNext: true },
     });
-    if (!row) throw new AppError("internal", "failed to create imap folder state");
+    if (!row) throw new AppError("internal", "The folder couldn't be opened. Try again.");
     return row;
   }
 
@@ -684,7 +693,7 @@ export class ImapStore {
         // A message's direction fixes which of the two it lands in; moving an
         // outbound message "to INBOX" just restores it (it reappears in Sent).
         if (source.kind === "inbox" || source.kind === "sent") {
-          throw new AppError("bad_request", "messages cannot move between INBOX and Sent");
+          throw new AppError("bad_request", "Messages can't move between INBOX and Sent.");
         }
         if (source.kind === "trash" || source.kind === "spam") this.requireWrite();
         await this.restore(source, entries);

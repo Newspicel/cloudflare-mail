@@ -379,3 +379,74 @@ describe("search text tokenization", () => {
     expect(await ids(`q=${encodeURIComponent("black OR")}`)).toEqual([m.messageId]);
   });
 });
+
+async function seedCombo() {
+  const a = await seedMessage({
+    subject: "QA release notes",
+    fromAddr: "lead@acme.test",
+    fromName: "Zoë Lead",
+    toText: "team@example.com",
+    bodyText: "ship the follow-up today",
+  });
+  const b = await seedMessage({
+    subject: "QA release notes",
+    fromAddr: "other@zeta.test",
+    fromName: "Other",
+    toText: "Ops <ops@example.com>",
+    bodyText: "near and far",
+  });
+  const c = await seedMessage({
+    subject: "attachments review",
+    fromAddr: "lead@acme.test",
+    fromName: "Zoë Lead",
+    toText: "ops@example.com",
+    bodyText: "QA sign-off",
+  });
+  return { a: a.messageId, b: b.messageId, c: c.messageId };
+}
+const qs = (p: Record<string, string>) => new URLSearchParams(p).toString();
+const sorted = (...xs: string[]) => xs.toSorted();
+
+describe("search combining free text with field filters", () => {
+  it("ANDs every pair of q, from, to and subject, and all four together", async () => {
+    const { a, b, c } = await seedCombo();
+    const cases: [Record<string, string>, string[]][] = [
+      [{ q: "QA", from: "lead@acme.test" }, [a, c]],
+      [{ q: "QA", to: "ops" }, [b, c]],
+      [{ q: "QA", subject: "release" }, [a, b]],
+      [{ from: "lead", to: "ops" }, [c]],
+      [{ from: "lead", subject: "attachments" }, [c]],
+      [{ to: "team", subject: "release" }, [a]],
+      [{ q: "QA", from: "lead", to: "ops" }, [c]],
+      [{ q: "QA", from: "lead", to: "team", subject: "release" }, [a]],
+      [{ q: "QA", from: "lead", to: "team", subject: "attachments" }, []],
+      [{ q: "QA -ship", from: "lead" }, [c]],
+      [{ q: "QA", searchIn: "subject", from: "other" }, [b]],
+    ];
+    for (const [p, want] of cases) {
+      // oxlint-disable-next-line no-await-in-loop
+      expect(await ids(qs(p)), qs(p)).toEqual(sorted(...want));
+    }
+  });
+
+  it("keeps quotes, hyphens, @, non-ASCII letters and operator words literal in any combination", async () => {
+    const { a, b, c } = await seedCombo();
+    const cases: [Record<string, string>, string[]][] = [
+      [{ q: '"QA"', from: "zoë" }, [a, c]],
+      [{ q: "follow-up", from: '"lead@acme.test"' }, [a]],
+      [{ q: "sign-off", to: "ops@example.com", subject: "attachments" }, [c]],
+      [{ q: "NEAR", from: "other" }, [b]],
+      [{ q: "AND", to: "ops", subject: "release" }, [b]],
+      [{ q: "OR", from: "lead" }, []],
+      [{ q: "NOT", subject: "attachments" }, []],
+      [{ q: "NOT", subject: "QA" }, [a, b]],
+      [{ q: "QA", from: "AND", to: "OR", subject: "NEAR" }, []],
+      [{ q: "(QA", from: "lead)", subject: "{release}" }, [a]],
+      [{ q: "QA*", to: "^team:" }, [a]],
+    ];
+    for (const [p, want] of cases) {
+      // oxlint-disable-next-line no-await-in-loop
+      expect(await ids(qs(p)), qs(p)).toEqual(sorted(...want));
+    }
+  });
+});

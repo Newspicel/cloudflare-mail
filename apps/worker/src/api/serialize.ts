@@ -11,11 +11,12 @@ import type {
 // emits. The return types are the canonical DTOs, so any schema change that
 // breaks a response shape fails typecheck right here.
 
-export function serializeThread(r: typeof thread.$inferSelect): ThreadDto {
+export function serializeThread(r: typeof thread.$inferSelect, bimiSenders: string[]): ThreadDto {
   return {
     ...r,
     lastMsgAt: r.lastMsgAt.toISOString(),
     trashedAt: r.trashedAt?.toISOString() ?? null,
+    bimiSenders,
   };
 }
 
@@ -30,6 +31,7 @@ export function serializeMessage(
     createdAt: r.createdAt.toISOString(),
     trashedAt: r.trashedAt?.toISOString() ?? null,
     pgpKey: pgpKey ?? null,
+    dmarcPass: r.spamAuth?.dmarc === "pass",
   };
 }
 

@@ -86,7 +86,7 @@ export function domainsRoutes() {
             name: body.name.toLowerCase(),
             allowedKinds: body.allowedKinds,
           }),
-        "domain already exists",
+        "That domain has already been added.",
       );
       return c.json({ id }, 201);
     })

@@ -1,0 +1,11 @@
+{
+  "members": [
+    {
+      "email": "member@example.com",
+      "name": "Member",
+      "perms": 1,
+      "userId": "user-member"
+    }
+  ],
+  "ownerUserId": "user-owner"
+}

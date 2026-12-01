@@ -1,0 +1,19 @@
+{
+  "users": [
+    {
+      "email": "member@example.com",
+      "id": "user-member",
+      "name": "Member"
+    },
+    {
+      "email": "owner@example.com",
+      "id": "user-owner",
+      "name": "Owner"
+    },
+    {
+      "email": "reader@example.com",
+      "id": "user-reader",
+      "name": "Reader"
+    }
+  ]
+}

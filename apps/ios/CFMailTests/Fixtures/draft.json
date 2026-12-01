@@ -1,0 +1,30 @@
+{
+  "draft": {
+    "attachments": [],
+    "bccAddrs": null,
+    "body": "Count me in.",
+    "ccAddrs": null,
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "format": "text",
+    "fromAddress": null,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "inReplyTo": null,
+    "mailboxId": "mailbox-team",
+    "markdown": false,
+    "quoteKind": null,
+    "quoteMessageId": null,
+    "quoteOmitAttachmentIds": null,
+    "references": null,
+    "scheduledError": null,
+    "scheduledFor": null,
+    "subject": "Re: Quarterly planning",
+    "toAddrs": [
+      {
+        "address": "alice@elsewhere.test",
+        "name": "Alice Boss"
+      }
+    ],
+    "updatedAt": "2026-01-01T00:00:00.000Z",
+    "userId": "user-owner"
+  }
+}

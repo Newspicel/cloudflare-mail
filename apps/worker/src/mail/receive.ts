@@ -18,6 +18,7 @@ import { and, eq, gte, inArray } from "drizzle-orm";
 import { getOrCreatePgpMasterKey } from "../config.ts";
 import type { Env } from "../env.ts";
 import { broadcastToMailbox, broadcastToUsers } from "../hub.ts";
+import { mailboxAddress } from "../imap/store.ts";
 import { mailboxAudience, mailboxNotDeletePending } from "../permissions.ts";
 import { generateMessageInsights } from "./ai.ts";
 import { isSenderBlocked } from "./blocklist.ts";
@@ -37,7 +38,7 @@ import {
   readPublicKeyInfo,
   unwrapSecret,
 } from "./pgp.ts";
-import { notifyMailbox } from "./push.ts";
+import { mailAlertText, notifyMailbox } from "./push.ts";
 import { runRuleSends } from "./rule-sends.ts";
 import { evaluateRules, type RuleOutcome } from "./rules.ts";
 import { evaluateSpam, parseAuthResults, type SpamEvaluation } from "./spam.ts";
@@ -317,6 +318,9 @@ export async function handleInbound(
     return;
   }
 
+  // A failed spam evaluation still leaves the Authentication-Results header.
+  const auth = spam?.auth ?? parseAuthResults(parsed);
+
   const { messageId, threadId, autoReply } = await ingestRaw(env, db, {
     mailboxId: mb.id,
     raw,
@@ -327,6 +331,7 @@ export async function handleInbound(
     receivedAt: new Date(),
     sentAt: null,
     spam,
+    auth: mb.spamFilter !== "off" ? auth : undefined,
     forceSpam: outcome.markSpam,
     pgp,
     live: true,
@@ -355,9 +360,6 @@ export async function handleInbound(
         ),
     );
   }
-
-  // A failed spam evaluation still leaves the Authentication-Results header.
-  const auth = spam?.auth ?? parseAuthResults(parsed);
 
   // Best-effort outbound rule actions (forward / auto-reply). Never block
   // delivery — the message is already stored (invariant 8).
@@ -417,17 +419,17 @@ export async function handleInbound(
           });
         }
         if (wantNotify) {
-          // Surface the authentication result so a spoofed From isn't rendered
-          // as a trusted sender in the notification.
-          const fromAddr = parsed.from?.address ?? msg.from;
-          const fromName = parsed.from?.name;
-          const sender = fromName ? `${fromName} <${fromAddr}>` : fromAddr;
-          const unverified = mb.spamFilter !== "off" && !isAuthenticated(auth);
           await notifyMailbox(db, {
             mailboxId: mb.id,
+            mailboxAddress: (await mailboxAddress(db, mb.id)) ?? msg.to,
+            messageId,
             userIds,
-            title: unverified ? `⚠ Unverified sender: ${sender}` : sender,
-            body: parsed.subject?.trim() ? parsed.subject : "(no subject)",
+            ...mailAlertText({
+              fromName: parsed.from?.name,
+              fromAddr: parsed.from?.address ?? msg.from,
+              subject: parsed.subject,
+              unverified: mb.spamFilter !== "off" && !isAuthenticated(auth),
+            }),
             url: `/app/m/${mb.id}/t/${threadId}`,
             threadId,
             priority: priority ?? "normal",

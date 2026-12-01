@@ -75,15 +75,48 @@ describe("thread-ops — trash bookkeeping", () => {
 });
 
 describe("thread-ops — permissions", () => {
-  it("lets a READ member mark seen but not trash or change thread state", async () => {
+  it("lets a READ member change no shared state: seen, star, trash or thread state", async () => {
     const { threadId, messageId } = await seedThread(db());
-    await updateMessageFlags(ctx(), reader, [messageId], { add: Flag.SEEN });
-    await expect(
-      updateMessageFlags(ctx(), reader, [messageId], { add: Flag.TRASH }),
-    ).rejects.toMatchObject({ code: "forbidden" });
+    await Promise.all(
+      [{ add: Flag.SEEN }, { add: Flag.STARRED }, { add: Flag.TRASH }].map((change) =>
+        expect(updateMessageFlags(ctx(), reader, [messageId], change)).rejects.toMatchObject({
+          code: "forbidden",
+        }),
+      ),
+    );
+    expect((await msgRow(messageId)).flags & (Flag.SEEN | Flag.STARRED | Flag.TRASH)).toBe(0);
+    const [row] = await updateMessageFlags(ctx(), reader, [messageId], {});
+    expect(row?.messageId).toBe(messageId);
     await expect(updateThreads(ctx(), reader, [threadId], { read: true })).rejects.toMatchObject({
       code: "forbidden",
     });
+  });
+
+  it("lets a READ member make a flag change that changes no row, and refuses one that would", async () => {
+    const { messageId } = await seedThread(db());
+    const [row] = await updateMessageFlags(ctx(), reader, [messageId], { remove: Flag.DELETED });
+    expect(row).toMatchObject({ messageId, flags: 0 });
+    await db().update(message).set({ flags: Flag.DELETED }).where(eq(message.id, messageId));
+    await expect(
+      updateMessageFlags(ctx(), reader, [messageId], { remove: Flag.DELETED }),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    expect((await msgRow(messageId)).flags).toBe(Flag.DELETED);
+  });
+
+  it("refuses a WRITE-only member every change to thread or message state", async () => {
+    const { threadId, messageId } = await seedThread(db());
+    const sender = { userId: MEMBER_ID, mailboxId: MAILBOX_ID, perms: Perm.WRITE };
+    for (const run of [
+      () => updateMessageFlags(ctx(), sender, [messageId], { add: Flag.SEEN }),
+      () => updateMessageFlags(ctx(), sender, [messageId], { remove: Flag.DELETED }),
+      () => updateThreads(ctx(), sender, [threadId], { trashed: true }),
+      () => deleteMessages(ctx(), sender, [messageId]),
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- one refusal at a time
+      await expect(run()).rejects.toMatchObject({ code: "forbidden" });
+    }
+    expect(await msgRow(messageId)).toMatchObject({ flags: 0 });
+    expect(await threadRow(threadId)).toMatchObject({ trashed: false });
   });
 
   it("is not_found for an id outside the actor's mailbox", async () => {

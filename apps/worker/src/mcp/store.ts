@@ -15,7 +15,7 @@ import {
   thread,
 } from "@cfmail/db/schema";
 import { Flag, hasFlag } from "@cfmail/shared/flags";
-import { has, Perm, type PermBit } from "@cfmail/shared/permissions";
+import { has, Perm } from "@cfmail/shared/permissions";
 import { type ReplySource, replyAddresses } from "@cfmail/shared/reply";
 import {
   type AddressObject,
@@ -34,6 +34,7 @@ import { sendFromMailbox } from "../mail/send.ts";
 import {
   LIVE_MSG,
   MSG_DATE,
+  type OpsCtx,
   setLabel,
   updateMessageFlags,
   updateThreads,
@@ -313,11 +314,11 @@ export async function replyToThread(
     where: and(eq(message.threadId, th.id), eq(message.mailboxId, s.mailboxId)),
     orderBy: [desc(LIVE_MSG), desc(MSG_DATE), desc(message.createdAt)],
   });
-  if (!target) throw new AppError("not_found", "thread has no messages to reply to");
+  if (!target) throw new AppError("not_found", "This conversation has no message to reply to.");
 
   const recipients = replyRecipients(target, s.address, a.replyAll);
   if (recipients.to.length === 0) {
-    throw new AppError("unprocessable", "no reply recipient could be resolved");
+    throw new AppError("unprocessable", "No one could be found to send the reply to.");
   }
 
   const quote = a.quoteOriginal
@@ -359,12 +360,11 @@ export async function replyToThread(
 }
 
 export async function updateThread(
-  env: Env,
-  db: DB,
+  ops: OpsCtx,
   s: McpMailbox,
   a: { threadId: string; read?: boolean; trashed?: boolean; spam?: boolean },
 ) {
-  const [state] = await updateThreads({ env, db }, s, [a.threadId], {
+  const [state] = await updateThreads(ops, s, [a.threadId], {
     read: a.read,
     trashed: a.trashed,
     spam: a.spam,
@@ -379,13 +379,12 @@ export async function updateThread(
 }
 
 export async function starMessage(
-  env: Env,
-  db: DB,
+  ops: OpsCtx,
   s: McpMailbox,
   a: { messageId: string; starred: boolean },
 ) {
   const [row] = await updateMessageFlags(
-    { env, db },
+    ops,
     s,
     [a.messageId],
     a.starred ? { add: Flag.STARRED } : { remove: Flag.STARRED },
@@ -394,17 +393,16 @@ export async function starMessage(
 }
 
 export async function setThreadLabel(
-  env: Env,
-  db: DB,
+  ops: OpsCtx,
   s: McpMailbox,
   a: { threadId: string; labelName: string; attached: boolean },
 ) {
-  const lb = await db.query.label.findFirst({
+  const lb = await ops.db.query.label.findFirst({
     where: and(eq(label.mailboxId, s.mailboxId), eq(label.name, a.labelName)),
     columns: { id: true, name: true },
   });
-  if (!lb) throw new AppError("not_found", `no label named "${a.labelName}" in this mailbox`);
-  await setLabel({ env, db }, s, lb.id, { threadId: a.threadId }, a.attached);
+  if (!lb) throw new AppError("not_found", `This mailbox has no label named "${a.labelName}".`);
+  await setLabel(ops, s, lb.id, { threadId: a.threadId }, a.attached);
   return { threadId: a.threadId, label: lb.name, attached: a.attached };
 }
 
@@ -460,7 +458,7 @@ export async function resolveTarget(
   db: DB,
   userId: string,
   target: McpTarget,
-  perm: PermBit,
+  perm: number,
 ): Promise<McpMailbox[]> {
   const mbs = await loadMailboxes(db, userId);
   if (target.kind === "mailboxes" && target.address === undefined) {
@@ -471,17 +469,23 @@ export async function resolveTarget(
   if (target.kind === "mailbox" || target.kind === "mailboxes") {
     const want = target.address?.toLowerCase();
     mb = mbs.find((m) => m.address.toLowerCase() === want);
-    if (!mb) throw new AppError("not_found", `no mailbox ${target.address} on this account`);
+    if (!mb) throw new AppError("not_found", `This account has no mailbox ${target.address}.`);
   } else {
     const id =
       target.kind === "thread"
         ? await mailboxOfThread(db, target.id)
         : await mailboxOfMessage(db, target.id);
     mb = mbs.find((m) => m.mailboxId === id);
-    if (!mb) throw new AppError("not_found", `${target.kind} not found`);
+    if (!mb)
+      throw new AppError(
+        "not_found",
+        target.kind === "thread"
+          ? "This conversation no longer exists."
+          : "This message no longer exists.",
+      );
   }
   if (!has(mb.perms, perm)) {
-    throw new AppError("forbidden", `you may not do that in ${mb.address}`);
+    throw new AppError("forbidden", `You don't have permission to do that in ${mb.address}.`);
   }
   return [mb];
 }
@@ -510,7 +514,7 @@ async function requireThread(db: DB, s: McpMailbox, threadId: string) {
   const th = await db.query.thread.findFirst({
     where: and(eq(thread.id, threadId), eq(thread.mailboxId, s.mailboxId)),
   });
-  if (!th) throw new AppError("not_found", "thread not found");
+  if (!th) throw new AppError("not_found", "This conversation no longer exists.");
   return th;
 }
 

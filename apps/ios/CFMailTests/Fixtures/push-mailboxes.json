@@ -1,0 +1,10 @@
+{
+  "configs": [
+    {
+      "high": "important",
+      "low": "none",
+      "mailboxId": "mailbox-team",
+      "normal": "normal"
+    }
+  ]
+}

@@ -1,13 +1,15 @@
-import { bimiLogo } from "@cfmail/db/schema";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { bimiLogo, message } from "@cfmail/db/schema";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  bimiSenders,
   cachedBimiLogo,
   domainOfAddress,
   fetchBimiIndicator,
   normalizeDomain,
   sanitizeSvg,
 } from "../src/mail/bimi.ts";
-import { applyMigrationsOnce, db } from "./support/app.ts";
+import { applyMigrationsOnce, db, resetDb } from "./support/app.ts";
+import { MAILBOX_ID, seedBase, seedThread } from "./support/seed.ts";
 
 const LOGO =
   '<svg xmlns="http://www.w3.org/2000/svg" baseProfile="tiny-ps" viewBox="0 0 64 64"><title>Acme</title><rect width="64" height="64" fill="#f60"/></svg>';
@@ -252,5 +254,35 @@ describe("cachedBimiLogo", () => {
       .values(row)
       .onConflictDoUpdate({ target: bimiLogo.domain, set: row });
     expect(await cachedBimiLogo(db(), "stale-rules.example")).toBeNull();
+  });
+});
+
+describe("bimiSenders", () => {
+  beforeEach(async () => {
+    await resetDb();
+    await seedBase(db());
+  });
+
+  it("lists a sender only when every inbound message of theirs passed DMARC", async () => {
+    const { threadId, messageId } = await seedThread(db());
+    await db().delete(message);
+    const add = (id: string, fromAddr: string, dmarc?: string, direction: "in" | "out" = "in") =>
+      db()
+        .insert(message)
+        .values({
+          id,
+          mailboxId: MAILBOX_ID,
+          threadId,
+          direction,
+          fromAddr,
+          spamAuth: dmarc ? { dmarc } : null,
+        });
+    await add(messageId, "News@Brand.test", "pass");
+    await add("m-forged-1", "x@forged.test", "pass");
+    await add("m-forged-2", "x@forged.test", "fail");
+    await add("m-unchecked", "y@unchecked.test");
+    await add("m-out", "me@ours.test", "pass", "out");
+
+    expect((await bimiSenders(db(), [threadId])).get(threadId)).toEqual(["news@brand.test"]);
   });
 });

@@ -66,13 +66,15 @@ export function appPasswordsRoutes() {
         .where(eq(mailbox.id, body.mailboxId))
         .limit(1);
       const row = mb[0];
-      if (!row) throw new HTTPException(404, { message: "mailbox not found" });
+      if (!row) throw new HTTPException(404, { message: "This mailbox no longer exists." });
       if (row.type === "service") {
-        throw new HTTPException(400, { message: "service mailboxes have no IMAP access" });
+        throw new HTTPException(400, { message: "Service mailboxes have no IMAP access." });
       }
       const existing = await db.$count(appPassword, eq(appPassword.userId, u.id));
       if (existing >= MAX_PER_USER) {
-        throw new HTTPException(409, { message: `at most ${MAX_PER_USER} app passwords` });
+        throw new HTTPException(409, {
+          message: `You can have at most ${MAX_PER_USER} app passwords.`,
+        });
       }
       const password = generateAppPassword();
       const id = crypto.randomUUID();

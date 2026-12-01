@@ -1,14 +1,20 @@
 import { NOTIFY_LEVELS } from "@cfmail/db/enums";
-import { mailboxNotify, pushSubscription } from "@cfmail/db/schema";
+import { mailboxNotify, message, pushDevice, pushSubscription } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
-import { and, eq } from "drizzle-orm";
+import type { PushConfigDto, PushDeviceDto, PushPreviewDto } from "@cfmail/shared/responses";
+import { registerPushDevice } from "@cfmail/shared/schemas";
+import { and, desc, eq, ne, notInArray } from "drizzle-orm";
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
+import { getApnsConfig } from "../config.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
-import { getOrCreateVapid } from "../mail/push.ts";
+import { getOrCreateVapid, mailAlertText } from "../mail/push.ts";
+import { unreadByMailbox } from "../mail/thread-ops.ts";
 import { requireUser } from "../middleware.ts";
-import { requirePerm } from "../permissions.ts";
+import { accessibleMailboxIds, requirePerm } from "../permissions.ts";
+import { clientIp, enforceRateLimit } from "../rate-limit.ts";
 import { isBlockedHost } from "../ssrf.ts";
 import { validate } from "./util.ts";
 
@@ -41,10 +47,21 @@ const subscribeBody = z.object({
 });
 
 const lvl = z.enum(NOTIFY_LEVELS);
+const MAX_DEVICES_PER_USER = 10;
 const configBody = z.object({ high: lvl, normal: lvl, low: lvl });
 
 export function pushRoutes() {
   const r = new Hono<AppBindings>()
+
+    // Unbinds an app install on sign-out, even one whose session already
+    // expired: holding the token proves it is that device, and no API ever
+    // hands a token out. 204 whether or not it matched.
+    .delete("/devices/:token", async (c) => {
+      const db = dbFromCtx(c);
+      await enforceRateLimit(db, "push-device-delete", clientIp(c.req.raw.headers), 20, 60_000);
+      await db.delete(pushDevice).where(eq(pushDevice.token, c.req.param("token").toLowerCase()));
+      return c.body(null, 204);
+    })
 
     .use("*", requireUser)
 
@@ -120,6 +137,93 @@ export function pushRoutes() {
           set: cfg,
         });
       return c.json({ ok: true });
+    })
+
+    // ─── APNs (iOS) ─────────────────────────────────────────────────────────
+
+    .get("/config", async (c) => {
+      const cfg = await getApnsConfig(dbFromCtx(c));
+      return c.json({ apnsTopic: cfg?.bundleId ?? null } satisfies PushConfigDto);
+    })
+
+    // One row per app install: a token re-binds to whoever is signed in now.
+    // A user keeps their MAX_DEVICES_PER_USER most recently registered.
+    .put("/devices", validate("json", registerPushDevice), async (c) => {
+      const db = dbFromCtx(c);
+      const u = c.get("user")!;
+      const body = c.req.valid("json");
+      const others = and(eq(pushDevice.userId, u.id), ne(pushDevice.token, body.token));
+      await db.batch([
+        db
+          .insert(pushDevice)
+          .values({ id: crypto.randomUUID(), userId: u.id, ...body })
+          .onConflictDoUpdate({
+            target: pushDevice.token,
+            set: {
+              userId: u.id,
+              environment: body.environment,
+              bundleId: body.bundleId,
+              updatedAt: new Date(),
+            },
+          }),
+        db.delete(pushDevice).where(
+          and(
+            others,
+            notInArray(
+              pushDevice.id,
+              db
+                .select({ id: pushDevice.id })
+                .from(pushDevice)
+                .where(others)
+                .orderBy(desc(pushDevice.updatedAt), desc(pushDevice.createdAt))
+                .limit(MAX_DEVICES_PER_USER - 1),
+            ),
+          ),
+        ),
+      ]);
+      const cfg = await getApnsConfig(db);
+      return c.json({
+        active: cfg !== null && body.bundleId === cfg.bundleId,
+      } satisfies PushDeviceDto);
+    })
+
+    // What the iOS Notification Service Extension shows in place of the
+    // generic alert APNs carried. Reads only; marks nothing.
+    .get("/preview/:messageId", async (c) => {
+      const db = dbFromCtx(c);
+      const u = c.get("user")!;
+      const m = await db.query.message.findFirst({
+        where: eq(message.id, c.req.param("messageId")),
+        columns: {
+          mailboxId: true,
+          fromName: true,
+          fromAddr: true,
+          subject: true,
+          snippet: true,
+          spamAuth: true,
+        },
+      });
+      if (!m) throw new HTTPException(404, { message: "This message no longer exists." });
+      await requirePerm(db, u.id, m.mailboxId, Perm.READ);
+      const { title, body } = mailAlertText({
+        fromName: m.fromName,
+        fromAddr: m.fromAddr,
+        subject: m.subject,
+        unverified: m.spamAuth !== null && m.spamAuth.dmarc !== "pass",
+      });
+      const unread = await unreadByMailbox(
+        db,
+        u.id,
+        await accessibleMailboxIds(db, u.id, { combinedView: true }),
+      );
+      let unreadTotal = 0;
+      for (const n of unread.values()) unreadTotal += n;
+      return c.json({
+        title,
+        subtitle: body,
+        body: m.snippet,
+        unreadTotal,
+      } satisfies PushPreviewDto);
     });
 
   return r;

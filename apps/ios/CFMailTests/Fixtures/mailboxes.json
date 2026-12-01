@@ -1,0 +1,30 @@
+{
+  "mailboxes": [
+    {
+      "address": "team@example.com",
+      "aiFeatures": false,
+      "displayName": "Team",
+      "excludeFromAll": false,
+      "expiresAt": null,
+      "id": "mailbox-team",
+      "perms": 7,
+      "pgpMode": "off",
+      "role": "owner",
+      "type": "group",
+      "unread": 2
+    },
+    {
+      "address": "owner@example.com",
+      "aiFeatures": false,
+      "displayName": null,
+      "excludeFromAll": false,
+      "expiresAt": null,
+      "id": "mailbox-personal",
+      "perms": 7,
+      "pgpMode": "off",
+      "role": "owner",
+      "type": "personal",
+      "unread": 0
+    }
+  ]
+}

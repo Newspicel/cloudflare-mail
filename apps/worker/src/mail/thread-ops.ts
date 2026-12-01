@@ -15,6 +15,7 @@ import type { DB } from "@cfmail/db";
 import {
   folder,
   label,
+  mailbox,
   message,
   messageLabel,
   thread,
@@ -23,11 +24,11 @@ import {
 } from "@cfmail/db/schema";
 import type { HubEvent } from "@cfmail/shared/events";
 import { Flag } from "@cfmail/shared/flags";
-import { has, Perm, type PermBit } from "@cfmail/shared/permissions";
-import { and, eq, gt, inArray, or, type SQL, sql } from "drizzle-orm";
+import { CHANGE_STATE, has, Perm } from "@cfmail/shared/permissions";
+import { and, count, eq, gt, inArray, isNotNull, isNull, or, type SQL, sql } from "drizzle-orm";
 import type { Env } from "../env.ts";
 import { AppError } from "../errors.ts";
-import { broadcastToMailbox, broadcastToUsers } from "../hub.ts";
+import { broadcastToMailbox, broadcastToUsers, collapse, type WaitUntil } from "../hub.ts";
 import { requirePerm } from "../permissions.ts";
 import {
   collectMessageBlobKeys,
@@ -36,9 +37,12 @@ import {
   deleteThreadsByIds,
 } from "./blobs.ts";
 
+// waitUntil, when the transport has an execution context, takes best-effort
+// work (APNs) off the request or command that caused it.
 export interface OpsCtx {
   env: Env;
   db: DB;
+  waitUntil?: WaitUntil;
 }
 
 // Who acts, in which mailbox, holding which perms — what requirePerm returns
@@ -129,23 +133,14 @@ export function chunk<T>(arr: T[], size = CHUNK): T[][] {
 const uniq = <T>(xs: Iterable<T>): T[] => [...new Set(xs)];
 const nowSec = () => Math.floor(Date.now() / 1000);
 
-function need(actor: Actor, bit: PermBit): void {
-  if (!has(actor.perms, bit))
-    throw new AppError("forbidden", "You don't have permission to do that.");
-}
+const forbidden = () => new AppError("forbidden", "You don't have permission to do that.");
 
-// Past this many per-thread events one coarse mailbox event says the same for
-// less: clients refetch the mailbox either way, IMAP re-reconciles. Never
-// mailbox_read — that dismisses every notification of the mailbox, and a batch
-// of threads read says nothing about the rest of it.
-const COLLAPSE_AT = 10;
-function collapse(mailboxId: string, evts: HubEvent[]): HubEvent[] {
-  if (evts.length <= COLLAPSE_AT) return evts;
-  return [{ type: "mailbox_changed", mailboxId }];
+function need(actor: Actor, bits: number): void {
+  if (!has(actor.perms, bits)) throw forbidden();
 }
 
 async function emitShared(ctx: OpsCtx, mailboxId: string, evts: HubEvent[]): Promise<void> {
-  await broadcastToMailbox(ctx.env, ctx.db, mailboxId, collapse(mailboxId, evts));
+  await broadcastToMailbox(ctx.env, ctx.db, mailboxId, evts, ctx.waitUntil);
 }
 
 async function emitPersonal(
@@ -250,8 +245,8 @@ export interface ThreadState {
   unreadCount: number;
 }
 
-// Set read/trash/spam on threads of the actor's mailbox. Needs WRITE: all of
-// it is shared state every member sees. Trash and spam are exclusive buckets —
+// Set read/trash/spam on threads of the actor's mailbox. Needs READ and WRITE:
+// all of it is shared state every member sees. Trash and spam are exclusive buckets —
 // entering one leaves the other — and trashedAt is set on entry (kept if the
 // thread was already there) and cleared on every exit. read flips SEEN on
 // every inbound message. Emits thread_read (read) and thread_updated
@@ -263,7 +258,7 @@ export async function updateThreads(
   threadIds: string[],
   patch: ThreadPatch,
 ): Promise<ThreadState[]> {
-  need(actor, Perm.WRITE);
+  need(actor, CHANGE_STATE);
   const { db } = ctx;
   const ids = uniq(threadIds);
   if (ids.length === 0) return [];
@@ -315,7 +310,7 @@ export async function updateThreads(
       });
     states.push(...rows);
   }
-  if (states.length === 0) throw new AppError("not_found", "thread not found");
+  if (states.length === 0) throw new AppError("not_found", "This conversation no longer exists.");
 
   const evts: HubEvent[] = [];
   for (const s of states) {
@@ -335,11 +330,43 @@ export async function updateThreads(
   return states;
 }
 
+// Per mailbox, how many active threads (not filed away by the user) hold unread
+// inbound mail: the sidebar badge, and summed over the All Mail mailboxes the
+// app badge. An empty-pending mailbox counts only mail delivered after its
+// cutoff, as its thread list shows.
+export async function unreadByMailbox(
+  db: DB,
+  userId: string,
+  mailboxIds: string[],
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  for (const part of chunk(uniq(mailboxIds))) {
+    const rows = await db
+      .select({ mailboxId: thread.mailboxId, c: count() })
+      .from(thread)
+      .innerJoin(mailbox, eq(thread.mailboxId, mailbox.id))
+      .where(
+        and(
+          inArray(thread.mailboxId, part),
+          or(
+            isNull(mailbox.pendingPurge),
+            hasMessage(gt(message.createdAt, mailbox.pendingPurgeAt)),
+          ),
+          activeFor(userId),
+          UNREAD_THREAD,
+        ),
+      )
+      .groupBy(thread.mailboxId);
+    for (const r of rows) out.set(r.mailboxId, r.c);
+  }
+  return out;
+}
+
 const NOT_INBOX_VIEWS = new Set(["sent", "marked", "trash", "spam"]);
 
 // Mark every unread thread of one view read, across the given mailboxes. The
-// caller has resolved WRITE on each (requirePerm / accessibleMailboxIds with
-// perm WRITE). Flips SEEN on the targeted threads' unseen inbound messages in
+// caller has resolved CHANGE_STATE on each (requirePerm / accessibleMailboxIds
+// with that perm). Flips SEEN on the targeted threads' unseen inbound messages in
 // one statement, then lets each thread recount itself so a message landing
 // between the two writes isn't clobbered to zero. One event per touched mailbox
 // to its audience: mailbox_read (clients dismiss its notifications) when the
@@ -383,13 +410,13 @@ export async function markViewRead(
 }
 
 // Permanently delete threads of the actor's mailbox with all their messages
-// and blobs. WRITE. One mailbox_changed to the audience.
+// and blobs. READ and WRITE. One mailbox_changed to the audience.
 export async function deleteThreads(
   ctx: OpsCtx,
   actor: Actor,
   threadIds: string[],
 ): Promise<number> {
-  need(actor, Perm.WRITE);
+  need(actor, CHANGE_STATE);
   const { env, db } = ctx;
   const ids: string[] = [];
   for (const part of chunk(uniq(threadIds))) {
@@ -399,7 +426,7 @@ export async function deleteThreads(
       .where(and(inArray(thread.id, part), eq(thread.mailboxId, actor.mailboxId)));
     ids.push(...rows.map((r) => r.id));
   }
-  if (ids.length === 0) throw new AppError("not_found", "thread not found");
+  if (ids.length === 0) throw new AppError("not_found", "This conversation no longer exists.");
   await deleteBlobs(env, await collectThreadBlobKeys(db, ids));
   await deleteThreadsByIds(db, ids);
   await emitShared(ctx, actor.mailboxId, [{ type: "mailbox_changed", mailboxId: actor.mailboxId }]);
@@ -421,13 +448,15 @@ export interface MessageFlags {
   flags: number;
 }
 
-// Change flag bits on messages of the actor's mailbox. TRASH needs WRITE (it
-// hides mail thread-wide); every other bit needs READ, as a reader marking
-// what they opened must not need more. Touching TRASH sets trashedAt with the
-// flag (kept when it was already set) and clears it with the flag. SEEN/TRASH
-// changes recount the thread badge. Emits per touched thread: thread_read when
-// SEEN moved (read = the thread has no unread left), thread_updated when any
-// other bit did. Unknown ids are skipped; none found is not_found.
+// Change flag bits on messages of the actor's mailbox. Every bit is state the
+// whole mailbox shares, so changing any of them (seen and starred included)
+// needs READ and WRITE; a call that would leave every row as it is only reads
+// and needs READ (IMAP clearing a \Deleted nobody set while filing). Touching
+// TRASH sets trashedAt with the flag (kept when it was already set) and clears
+// it with the flag. SEEN/TRASH changes recount the thread badge. Emits per thread whose messages actually
+// changed: thread_read when SEEN was asked for (read = the thread has no unread
+// left), thread_updated when any other bit was. Unknown ids are skipped; none
+// found is not_found.
 export async function updateMessageFlags(
   ctx: OpsCtx,
   actor: Actor,
@@ -437,37 +466,53 @@ export async function updateMessageFlags(
   const add = change.add ?? 0;
   const remove = change.remove ?? 0;
   const touched = add | remove;
-  need(actor, touched & Flag.TRASH ? Perm.WRITE : Perm.READ);
+  need(actor, Perm.READ);
+  const write = touched !== 0 && has(actor.perms, CHANGE_STATE);
   const { db } = ctx;
   const ids = uniq(messageIds);
   if (ids.length === 0) return [];
 
-  const set: { flags: SQL; trashedAt?: SQL | null } = {
-    flags: sql`(${message.flags} & ${~remove}) | ${add}`,
-  };
+  const next = sql`(${message.flags} & ${~remove}) | ${add}`;
+  const set: { flags: SQL; trashedAt?: SQL | null } = { flags: next };
+  // Only rows this write changes are written and announced: a no-op (IMAP
+  // clearing a \Deleted that isn't set) would otherwise tell everyone.
+  let differs = sql`${next} <> ${message.flags}`;
   if (add & Flag.TRASH) {
     set.trashedAt = sql`case when (${message.flags} & ${Flag.TRASH}) = 0 then ${nowSec()} else coalesce(${message.trashedAt}, ${nowSec()}) end`;
-  } else if (remove & Flag.TRASH) set.trashedAt = null;
+    differs = or(differs, isNull(message.trashedAt))!;
+  } else if (remove & Flag.TRASH) {
+    set.trashedAt = null;
+    differs = or(differs, isNotNull(message.trashedAt))!;
+  }
 
+  const cols = { messageId: message.id, threadId: message.threadId, flags: message.flags };
   const rows: MessageFlags[] = [];
+  const changed: MessageFlags[] = [];
   for (const part of chunk(ids)) {
     const scope = and(inArray(message.id, part), eq(message.mailboxId, actor.mailboxId));
-    const out = touched
-      ? await db
-          .update(message)
-          .set(set)
-          .where(scope)
-          .returning({ messageId: message.id, threadId: message.threadId, flags: message.flags })
-      : await db
-          .select({ messageId: message.id, threadId: message.threadId, flags: message.flags })
-          .from(message)
-          .where(scope);
+    if (touched && !write) {
+      const [would] = await db
+        .select({ id: message.id })
+        .from(message)
+        .where(and(scope, differs))
+        .limit(1);
+      if (would) throw forbidden();
+    }
+    const out = write
+      ? await db.update(message).set(set).where(and(scope, differs)).returning(cols)
+      : [];
+    changed.push(...out);
     rows.push(...out);
+    if (out.length < part.length) {
+      const done = new Set(out.map((r) => r.messageId));
+      const rest = await db.select(cols).from(message).where(scope);
+      rows.push(...rest.filter((r) => !done.has(r.messageId)));
+    }
   }
-  if (rows.length === 0) throw new AppError("not_found", "message not found");
-  if (!touched) return rows;
+  if (rows.length === 0) throw new AppError("not_found", "This message no longer exists.");
+  if (changed.length === 0) return rows;
 
-  const threadIds = uniq(rows.map((r) => r.threadId));
+  const threadIds = uniq(changed.map((r) => r.threadId));
   const unread =
     touched & (Flag.SEEN | Flag.TRASH) ? await recountUnread(db, threadIds) : new Map();
   const evts: HubEvent[] = [];
@@ -488,14 +533,15 @@ export async function updateMessageFlags(
   return rows;
 }
 
-// Permanently delete messages of the actor's mailbox (removeMessages), WRITE.
+// Permanently delete messages of the actor's mailbox (removeMessages), READ
+// and WRITE.
 // One mailbox_changed to the audience.
 export async function deleteMessages(
   ctx: OpsCtx,
   actor: Actor,
   messageIds: string[],
 ): Promise<{ deleted: number; deletedThreadIds: string[] }> {
-  need(actor, Perm.WRITE);
+  need(actor, CHANGE_STATE);
   const { env, db } = ctx;
   const ids: string[] = [];
   for (const part of chunk(uniq(messageIds))) {
@@ -505,7 +551,7 @@ export async function deleteMessages(
       .where(and(inArray(message.id, part), eq(message.mailboxId, actor.mailboxId)));
     ids.push(...rows.map((r) => r.id));
   }
-  if (ids.length === 0) throw new AppError("not_found", "message not found");
+  if (ids.length === 0) throw new AppError("not_found", "This message no longer exists.");
   const { deletedThreadIds } = await removeMessages(env, db, ids);
   await emitShared(ctx, actor.mailboxId, [{ type: "mailbox_changed", mailboxId: actor.mailboxId }]);
   return { deleted: ids.length, deletedThreadIds };
@@ -516,7 +562,7 @@ export async function deleteMessages(
 export type LabelTarget = { threadId: string } | { messageId: string };
 
 // Attach or detach a label of the actor's mailbox on one message or on every
-// message of a thread. WRITE. A label outside the mailbox is not_found; a
+// message of a thread. READ and WRITE. A label outside the mailbox is not_found; a
 // target in another mailbox is bad_request. thread_updated to the audience.
 export async function setLabel(
   ctx: OpsCtx,
@@ -525,13 +571,13 @@ export async function setLabel(
   target: LabelTarget,
   attached: boolean,
 ): Promise<void> {
-  need(actor, Perm.WRITE);
+  need(actor, CHANGE_STATE);
   const { db } = ctx;
   const lab = await db.query.label.findFirst({
     where: and(eq(label.id, labelId), eq(label.mailboxId, actor.mailboxId)),
     columns: { id: true },
   });
-  if (!lab) throw new AppError("not_found", "label not found");
+  if (!lab) throw new AppError("not_found", "This label no longer exists.");
 
   let threadId: string;
   let messageIds: string[];
@@ -540,9 +586,12 @@ export async function setLabel(
       where: eq(message.id, target.messageId),
       columns: { id: true, mailboxId: true, threadId: true },
     });
-    if (!msg) throw new AppError("not_found", "message not found");
+    if (!msg) throw new AppError("not_found", "This message no longer exists.");
     if (msg.mailboxId !== actor.mailboxId) {
-      throw new AppError("bad_request", "label and message belong to different mailboxes");
+      throw new AppError(
+        "bad_request",
+        "That label belongs to a different mailbox than the message.",
+      );
     }
     threadId = msg.threadId;
     messageIds = [msg.id];
@@ -551,9 +600,12 @@ export async function setLabel(
       where: eq(thread.id, target.threadId),
       columns: { id: true, mailboxId: true },
     });
-    if (!th) throw new AppError("not_found", "thread not found");
+    if (!th) throw new AppError("not_found", "This conversation no longer exists.");
     if (th.mailboxId !== actor.mailboxId) {
-      throw new AppError("bad_request", "label and thread belong to different mailboxes");
+      throw new AppError(
+        "bad_request",
+        "That label belongs to a different mailbox than the conversation.",
+      );
     }
     threadId = th.id;
     messageIds = (

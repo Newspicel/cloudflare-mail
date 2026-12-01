@@ -11,7 +11,16 @@ import type { AppBindings } from "../env.ts";
 import { AppError, type AppErrorCode, httpStatus } from "../errors.ts";
 import type { OpsCtx } from "../mail/thread-ops.ts";
 
-export const opsCtx = (c: Context<AppBindings>): OpsCtx => ({ env: c.env, db: dbFromCtx(c) });
+export function opsCtx(c: Context<AppBindings>): OpsCtx {
+  let waitUntil: OpsCtx["waitUntil"];
+  try {
+    const exec = c.executionCtx;
+    waitUntil = (work) => exec.waitUntil(work);
+  } catch {
+    // No execution context (tests): best-effort work is awaited instead.
+  }
+  return { env: c.env, db: dbFromCtx(c), waitUntil };
+}
 
 // Deleting a user or domain would cascade through every mailbox row on it in one
 // statement, past markMailboxPurge (R2 blobs orphaned, D1 limits). Refuse while
@@ -29,7 +38,7 @@ export async function refuseWhileMailboxes(db: DB, where: SQL | undefined): Prom
     .map((r) => `${r.localPart}@${r.domain}${r.purge === "delete" ? " (still being deleted)" : ""}`)
     .join(", ");
   throw new HTTPException(409, {
-    message: `transfer or delete these mailboxes first: ${list}${rows.length > 10 ? ", …" : ""}`,
+    message: `Transfer or delete these mailboxes first: ${list}${rows.length > 10 ? ", …" : ""}.`,
   });
 }
 
@@ -77,10 +86,13 @@ const TYPE_NOUN: Record<string, string> = {
   record: "an object",
 };
 
+// Fields whose name doesn't read as words once split on case.
+const FIELD_NAMES: Record<string, string> = { keyP8: "Signing key (.p8)" };
+
 function fieldLabel(path: PropertyKey[]): string {
-  const words = path
-    .filter((s) => typeof s === "string")
-    .join(" ")
+  const joined = path.filter((s) => typeof s === "string").join(" ");
+  if (FIELD_NAMES[joined]) return FIELD_NAMES[joined];
+  const words = joined
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .toLowerCase()
     .replace(/\bid(s?)\b/g, "ID$1");

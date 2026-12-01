@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { DB } from "@cfmail/db";
 import type { HubEvent } from "@cfmail/shared/events";
 import type { Env } from "./env.ts";
+import { sendApnsRead } from "./mail/apns.ts";
 import { mailboxAudience } from "./permissions.ts";
 
 const PING_INTERVAL_MS = 25_000;
@@ -98,14 +99,39 @@ export async function broadcastToUsers(env: Env, userIds: string[], evt: HubEven
   );
 }
 
+export type WaitUntil = (work: Promise<unknown>) => void;
+
+// Past this many per-thread events one coarse mailbox event says the same for
+// less: clients refetch the mailbox either way, IMAP re-reconciles. Never
+// mailbox_read — that dismisses every notification of the mailbox, and a batch
+// of threads read says nothing about the rest of it.
+const COLLAPSE_AT = 10;
+export function collapse(mailboxId: string, evts: HubEvent[]): HubEvent[] {
+  if (evts.length <= COLLAPSE_AT) return evts;
+  return [{ type: "mailbox_changed", mailboxId }];
+}
+
+// Which delivered alerts a batch of events clears: the whole mailbox's, or
+// those of the threads it marked read. Read before collapsing, which keeps
+// neither.
+function readTarget(mailboxId: string, evts: HubEvent[]) {
+  if (evts.some((e) => e.type === "mailbox_read")) return { mailboxId };
+  const threadIds = evts.flatMap((e) => (e.type === "thread_read" && e.read ? [e.threadId] : []));
+  return threadIds.length > 0 ? { mailboxId, threadIds } : null;
+}
+
 // Fan events about a mailbox's shared state out to its whole audience (owner +
-// READ members). Best-effort like broadcastToUsers: an audience lookup failure
-// is logged, never thrown.
+// READ members), collapsed past COLLAPSE_AT. Best-effort like broadcastToUsers:
+// an audience lookup failure is logged, never thrown. Reads also go to the
+// audience's iOS devices as one background push, so their delivered alerts are
+// removed; it runs under waitUntil when the caller has one, else it is awaited
+// (bounded by the APNs request timeout).
 export async function broadcastToMailbox(
   env: Env,
   db: DB,
   mailboxId: string,
   evts: HubEvent | HubEvent[],
+  waitUntil?: WaitUntil,
 ): Promise<void> {
   const list = Array.isArray(evts) ? evts : [evts];
   if (list.length === 0) return;
@@ -116,6 +142,10 @@ export async function broadcastToMailbox(
     console.error("hub audience lookup failed", err);
     return;
   }
+  const read = readTarget(mailboxId, list);
+  const push = read ? sendApnsRead(db, userIds, read) : null;
+  if (push && waitUntil) waitUntil(push);
   // eslint-disable-next-line no-await-in-loop -- events keep their order per stream
-  for (const evt of list) await broadcastToUsers(env, userIds, evt);
+  for (const evt of collapse(mailboxId, list)) await broadcastToUsers(env, userIds, evt);
+  if (push && !waitUntil) await push;
 }

@@ -1,6 +1,6 @@
 import { domain, mailbox } from "@cfmail/db/schema";
 import { has, Perm } from "@cfmail/shared/permissions";
-import type { SearchResultsDto } from "@cfmail/shared/responses";
+import type { SearchResultDto, SearchResultsDto } from "@cfmail/shared/responses";
 import { searchFilters } from "@cfmail/shared/schemas";
 import { eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
@@ -19,7 +19,8 @@ export function searchRoutes() {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const parsed = searchFilters.safeParse(c.req.query());
-      if (!parsed.success) throw new HTTPException(400, { message: "invalid search filters" });
+      if (!parsed.success)
+        throw new HTTPException(400, { message: "Those search filters aren't valid." });
       const f = parsed.data;
 
       // Every mailbox the caller may read; service and purging ones are out.
@@ -75,6 +76,7 @@ export function searchRoutes() {
         snippet: row.snippet,
         fromName: row.fromName,
         fromAddr: row.fromAddr,
+        toAddrs: JSON.parse(row.toAddrs) as SearchResultDto["toAddrs"],
         direction: row.direction,
         flags: row.flags,
         hasAttachments: row.hasAttachments === 1,
@@ -82,6 +84,7 @@ export function searchRoutes() {
         sentAt: row.sentAt ? new Date(row.sentAt * 1000).toISOString() : null,
         trashed: row.trashed === 1,
         spam: row.spam === 1,
+        dmarcPass: row.dmarcPass === 1,
       }));
 
       return c.json({ results, hasMore } satisfies SearchResultsDto);

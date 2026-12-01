@@ -152,6 +152,33 @@ describe("ingestRaw — trash flag", () => {
   });
 });
 
+describe("ingestRaw — future dates", () => {
+  it("stores a Date a year ahead as the time of receipt, inbound and outbound", async () => {
+    const ahead = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    const before = Date.now();
+    await ingestRaw(e, db, importOpts({ receivedAt: ahead }));
+    await ingestRaw(
+      e,
+      db,
+      importOpts({
+        raw: eml({ from: `Me <${ADDRESS}>`, subject: "Sent ahead" }),
+        direction: "out",
+        receivedAt: null,
+        sentAt: ahead,
+      }),
+    );
+    const after = Date.now();
+
+    const rows = await db.query.message.findMany({ where: eq(message.mailboxId, MAILBOX_ID) });
+    const dates = rows.map((r) => (r.receivedAt ?? r.sentAt)!.getTime());
+    const threads = await db.query.thread.findMany({ where: eq(thread.mailboxId, MAILBOX_ID) });
+    for (const t of [...dates, ...threads.map((th) => th.lastMsgAt.getTime())]) {
+      expect(t).toBeGreaterThanOrEqual(Math.floor(before / 1000) * 1000);
+      expect(t).toBeLessThanOrEqual(after);
+    }
+  });
+});
+
 describe("ingestRaw — outbound import", () => {
   it("stores an outbound message with sentAt and never bumps unread", async () => {
     await ingestRaw(

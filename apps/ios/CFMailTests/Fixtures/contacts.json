@@ -1,0 +1,19 @@
+{
+  "contacts": [
+    {
+      "address": "owner@example.com"
+    },
+    {
+      "address": "team@example.com",
+      "name": "Team"
+    },
+    {
+      "address": "alice@elsewhere.test",
+      "name": "Alice Boss"
+    },
+    {
+      "address": "bob@elsewhere.test",
+      "name": "Bob"
+    }
+  ]
+}

@@ -30,8 +30,8 @@ export default {
 
   // IMAP over inbound TCP: a Spectrum application (TLS terminated at the edge)
   // routes port 993 to this Worker. Same script, same bindings, same RBAC.
-  async connect(socket: Socket, env: Env): Promise<void> {
-    await handleImapConnection(socket, env);
+  async connect(socket: Socket, env: Env, ctx: ExecutionContext): Promise<void> {
+    await handleImapConnection(socket, env, ctx);
   },
 
   async scheduled(_ctrl: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {

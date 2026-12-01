@@ -1,0 +1,10 @@
+{
+  "code": "bad_request",
+  "error": "Name is required.",
+  "issues": [
+    {
+      "message": "Too small: expected string to have >=1 characters",
+      "path": "name"
+    }
+  ]
+}

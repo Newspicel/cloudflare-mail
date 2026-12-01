@@ -111,7 +111,7 @@ export interface DqsKeyCheck {
  * degrading every later lookup.
  */
 export async function verifyDqsKey(key: string): Promise<DqsKeyCheck> {
-  if (!KEY_RE.test(key)) return { ok: false, error: "not a DQS query key" };
+  if (!KEY_RE.test(key)) return { ok: false, error: "That isn't a Spamhaus DQS query key." };
   // Raw answers here: an error code is the diagnosis we want to report, not
   // something to swallow the way a live lookup does.
   const [zen, dbl, zrd, hbl] = await Promise.all([
@@ -125,10 +125,10 @@ export async function verifyDqsKey(key: string): Promise<DqsKeyCheck> {
   const err = [...zen, ...dbl, ...zrd].find(isErrorCode);
   if (err) return { ok: false, error: errorMessage(err) };
   if (!zen.includes("127.0.0.2")) {
-    return { ok: false, error: "the IP Data test lookup failed — is this key active?" };
+    return { ok: false, error: "The IP Data test lookup failed. Is this key active?" };
   }
   if (!dbl.includes("127.0.1.2") || !zrd.includes("127.0.2.2")) {
-    return { ok: false, error: "this key has no Content Data (DBL + ZRD) access" };
+    return { ok: false, error: "This key has no Content Data (DBL + ZRD) access." };
   }
   return { ok: true, hbl: hbl.includes("127.0.3.10") };
 }

@@ -1,0 +1,90 @@
+{
+  "messages": [
+    {
+      "aiCategory": null,
+      "aiPriority": null,
+      "aiSummary": null,
+      "autoReply": false,
+      "bccAddrs": null,
+      "bodyText": "Agenda attached. See you there.",
+      "ccAddrs": null,
+      "createdAt": "2025-05-01T09:00:00.000Z",
+      "deliveredTo": "team@example.com",
+      "direction": "in",
+      "dmarcPass": true,
+      "flags": 0,
+      "fromAddr": "alice@elsewhere.test",
+      "fromName": "Alice Boss",
+      "id": "msg-invite",
+      "inReplyTo": null,
+      "listUnsubscribe": null,
+      "listUnsubscribePost": null,
+      "mailboxId": "mailbox-team",
+      "messageIdHdr": "<planning-2025@elsewhere.test>",
+      "otpCode": null,
+      "otpDomain": null,
+      "otpOrigin": null,
+      "pgpEncrypted": false,
+      "pgpKey": null,
+      "pgpKeyEvent": null,
+      "pgpSigned": false,
+      "pgpSignedBy": null,
+      "pgpVerify": null,
+      "plainR2Key": null,
+      "rawR2Key": "raw/mailbox-team/00000000-0000-4000-8000-000000000001.eml",
+      "receivedAt": "2025-05-01T09:00:00.000Z",
+      "references": null,
+      "replyToAddrs": null,
+      "rfc822Size": 913,
+      "sentAt": null,
+      "sizeBytes": 913,
+      "snippet": "Agenda attached. See you there.",
+      "spamAuth": {
+        "dkim": "pass",
+        "dmarc": "pass",
+        "spf": "pass"
+      },
+      "spamReasons": null,
+      "spamScore": null,
+      "spamVerdict": null,
+      "subject": "Quarterly planning",
+      "threadId": "thread-invite",
+      "toAddrs": [
+        {
+          "address": "team@example.com",
+          "name": "Team"
+        }
+      ],
+      "toText": "Team team@example.com",
+      "trashedAt": null
+    }
+  ],
+  "thread": {
+    "aiCategory": null,
+    "aiPriority": null,
+    "aiSummary": null,
+    "bimiSenders": [
+      "alice@elsewhere.test"
+    ],
+    "id": "thread-invite",
+    "lastMsgAt": "2025-05-01T09:00:00.000Z",
+    "mailboxId": "mailbox-team",
+    "msgCount": 1,
+    "participants": [
+      {
+        "address": "alice@elsewhere.test",
+        "name": "Alice Boss"
+      },
+      {
+        "address": "team@example.com",
+        "name": "Team"
+      }
+    ],
+    "spam": false,
+    "subject": "Quarterly planning",
+    "subjectNorm": "quarterly planning",
+    "trashed": false,
+    "trashedAt": null,
+    "unreadCount": 1
+  }
+}

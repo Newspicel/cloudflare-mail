@@ -6,7 +6,11 @@ import { makeDB } from "@cfmail/db";
 import type { Env } from "../env.ts";
 import { ImapSession } from "./session.ts";
 
-export async function handleImapConnection(socket: Socket, env: Env): Promise<void> {
+export async function handleImapConnection(
+  socket: Socket,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<void> {
   let ip: string | null = null;
   try {
     ip = (await socket.opened).remoteAddress ?? null;
@@ -22,6 +26,7 @@ export async function handleImapConnection(socket: Socket, env: Env): Promise<vo
     env,
     makeDB(env.DB),
     ip,
+    (work) => ctx.waitUntil(work),
   );
   await session.run();
 }

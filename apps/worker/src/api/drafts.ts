@@ -1,14 +1,20 @@
 import { draft } from "@cfmail/db/schema";
 import { Perm } from "@cfmail/shared/permissions";
-import { createDraft, scheduleDraft, updateDraft } from "@cfmail/shared/schemas";
+import {
+  type CreateDraftInput,
+  createDraft,
+  scheduleDraft,
+  updateDraft,
+} from "@cfmail/shared/schemas";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
+import { AppError } from "../errors.ts";
 import { assertOwnedAttachmentKeys } from "../mail/attachment-keys.ts";
 import { requireUser } from "../middleware.ts";
-import { ALL_MAILBOXES, accessibleMailboxIds, requirePerm } from "../permissions.ts";
+import { ALL_MAILBOXES, accessibleMailboxIds, requirePerm, resolveAccess } from "../permissions.ts";
 import { cursorBefore, decodeCursor, nextCursor, parseLimit } from "./pagination.ts";
 import { serializeDraft } from "./serialize.ts";
 import { buildPatch, validate } from "./util.ts";
@@ -22,7 +28,7 @@ export function draftsRoutes() {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const mailboxId = c.req.query("mailboxId");
-      if (!mailboxId) throw new HTTPException(400, { message: "mailboxId required" });
+      if (!mailboxId) throw new HTTPException(400, { message: "Choose a mailbox." });
 
       // "All" view: every draft the user authored, minus mailboxes opted out of
       // All Mail. Drafts are already scoped to the author, so the mailbox list is
@@ -37,7 +43,11 @@ export function draftsRoutes() {
         if (ids.length === 0) return c.json({ drafts: [], nextCursor: null });
         scope = and(eq(draft.userId, user.id), inArray(draft.mailboxId, ids));
       } else {
-        await requirePerm(db, user.id, mailboxId, Perm.READ);
+        // Reading or sending: a send-only member opens their drafts here too.
+        const access = await resolveAccess(db, user.id, mailboxId);
+        if (!access || !(access.perms & (Perm.READ | Perm.WRITE))) {
+          throw new AppError("forbidden", "You don't have permission to do that.");
+        }
         scope = and(eq(draft.mailboxId, mailboxId), eq(draft.userId, user.id));
       }
 
@@ -79,8 +89,7 @@ export function draftsRoutes() {
           fromAddress: body.fromAddress ?? null,
           inReplyTo: body.inReplyTo ?? null,
           references: body.references ?? null,
-          quoteMessageId: body.quote?.messageId ?? null,
-          quoteKind: body.quote?.kind ?? null,
+          ...quoteColumns(body.quote),
           toAddrs: body.to,
           ccAddrs: body.cc ?? null,
           bccAddrs: body.bcc ?? null,
@@ -91,7 +100,7 @@ export function draftsRoutes() {
           attachments: body.attachments,
         })
         .returning();
-      if (!row) throw new HTTPException(500, { message: "draft not found after insert" });
+      if (!row) throw new HTTPException(500, { message: "The draft couldn't be saved." });
       return c.json({ draft: serializeDraft(row) }, 201);
     })
 
@@ -128,16 +137,13 @@ export function draftsRoutes() {
           patch.scheduledError = null;
         }
       }
-      // format drives the `markdown` flag; quote fans out to two columns — both
+      // format drives the `markdown` flag; quote fans out to three columns — both
       // are one-to-many so they stay out of the field map.
       if (body.format !== undefined) {
         patch.format = body.format;
         patch.markdown = body.format === "markdown";
       }
-      if (body.quote !== undefined) {
-        patch.quoteMessageId = body.quote?.messageId ?? null;
-        patch.quoteKind = body.quote?.kind ?? null;
-      }
+      if (body.quote !== undefined) Object.assign(patch, quoteColumns(body.quote));
 
       const [row] = await db.update(draft).set(patch).where(eq(draft.id, id)).returning();
       if (!row) throw new HTTPException(404, { message: "Not found." });
@@ -216,6 +222,14 @@ export function draftsRoutes() {
     });
 
   return r;
+}
+
+function quoteColumns(quote: CreateDraftInput["quote"]) {
+  return {
+    quoteMessageId: quote?.messageId ?? null,
+    quoteKind: quote?.kind ?? null,
+    quoteOmitAttachmentIds: quote?.omitAttachmentIds?.length ? quote.omitAttachmentIds : null,
+  };
 }
 
 async function loadOwn(db: ReturnType<typeof dbFromCtx>, id: string, userId: string) {

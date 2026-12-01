@@ -322,6 +322,23 @@ describe("buildQuote", () => {
     expect(call.text).toContain("Forwarded message");
   });
 
+  it("leaves out the attachments the user removed from a forward", async () => {
+    const orig = await seedOriginal('<p>see</p><img src="cid:logo@x">');
+    const quote = await buildQuote(e, db(), OWNER_ID, {
+      messageId: orig,
+      kind: "forward",
+      omitAttachmentIds: [`${orig}-att-0`, `${orig}-att-2`],
+    });
+    expect(quote?.attachments.map((a) => a.filename)).toEqual(["logo.png"]);
+
+    const email = emailOk();
+    const res = await sendFromMailbox(envWith(email), db(), OWNER_ID, input(), quote);
+    const sent = await db().query.attachment.findMany({
+      where: eq(attachment.messageId, res.messageId),
+    });
+    expect(sent.map((a) => a.filename)).toEqual(["logo.png"]);
+  });
+
   it("replies with only the inline images the quote references", async () => {
     const orig = await seedOriginal('<p>see</p><img src="cid:logo%40x">');
     const quote = await buildQuote(e, db(), OWNER_ID, { messageId: orig, kind: "reply" });

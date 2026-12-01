@@ -59,7 +59,8 @@ export async function performUnsubscribe(
     listUnsubscribePost: string | null;
   },
 ): Promise<UnsubscribeResultDto> {
-  if (!msg.listUnsubscribe) throw new AppError("bad_request", "no unsubscribe info");
+  if (!msg.listUnsubscribe)
+    throw new AppError("bad_request", "This message has no unsubscribe information.");
   const targets = parseTargets(msg.listUnsubscribe);
 
   if (/one-click/i.test(msg.listUnsubscribePost ?? "") && targets.https) {
@@ -76,7 +77,7 @@ export async function performUnsubscribe(
 
   if (targets.https) return { status: "open", method: "link", url: targets.https };
 
-  throw new AppError("unprocessable", "no supported unsubscribe method");
+  throw new AppError("unprocessable", "This sender offers no way to unsubscribe that works here.");
 }
 
 // RFC 8058: POST `List-Unsubscribe=One-Click`. Routed through the SSRF guard so
@@ -86,15 +87,23 @@ async function oneClickPost(rawUrl: string): Promise<void> {
   try {
     url = new URL(rawUrl);
   } catch {
-    throw new AppError("unprocessable", "bad unsubscribe URL");
+    throw new AppError("unprocessable", "This message's unsubscribe link isn't valid.");
   }
   const res = await safeRedirectFetch(url, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: "List-Unsubscribe=One-Click",
   });
-  if ("blocked" in res) throw new AppError("bad_request", `unsubscribe blocked: ${res.reason}`);
-  if (!res.ok) throw new AppError("upstream", `unsubscribe failed (${res.status})`);
+  if ("blocked" in res)
+    throw new AppError(
+      "bad_request",
+      "This message's unsubscribe link points somewhere that isn't allowed.",
+    );
+  if (!res.ok)
+    throw new AppError(
+      "upstream",
+      `The sender's unsubscribe page answered with an error (${res.status}).`,
+    );
 }
 
 // The sender writes the mailto, and the user never sees the mail we send for
@@ -129,12 +138,12 @@ async function sendMailto(
     where: eq(mailbox.id, mailboxId),
     columns: { localPart: true, domainId: true, displayName: true },
   });
-  if (!mb) throw new AppError("not_found", "mailbox not found");
+  if (!mb) throw new AppError("not_found", "This mailbox no longer exists.");
   const dom = await db.query.domain.findFirst({
     where: eq(domain.id, mb.domainId),
     columns: { name: true },
   });
-  if (!dom) throw new AppError("internal", "domain missing");
+  if (!dom) throw new AppError("internal", "This mailbox's domain no longer exists.");
 
   // Newsletters are often subscribed under a plus/sub-address ("hi+tag@…") and
   // the sender keys the opt-out on that exact address. Send from the address the
@@ -154,6 +163,6 @@ async function sendMailto(
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    throw new AppError("upstream", `unsubscribe email failed: ${detail}`);
+    throw new AppError("upstream", `The unsubscribe email couldn't be sent: ${detail}`);
   }
 }

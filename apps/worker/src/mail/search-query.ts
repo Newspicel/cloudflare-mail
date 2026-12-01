@@ -33,12 +33,14 @@ export const SEARCH_SELECT_COLS = `m.id AS messageId,
        m.snippet AS snippet,
        m.from_name AS fromName,
        m.from_addr AS fromAddr,
+       m.to_addrs AS toAddrs,
        m.direction AS direction,
        m.flags AS flags,
        m.received_at AS receivedAt,
        m.sent_at AS sentAt,
        t.trashed AS trashed,
-       t.spam AS spam`;
+       t.spam AS spam,
+       coalesce(json_extract(m.spam_auth, '$.dmarc') = 'pass', 0) AS dmarcPass`;
 
 export interface SearchRow {
   messageId: string;
@@ -48,6 +50,7 @@ export interface SearchRow {
   snippet: string;
   fromName: string | null;
   fromAddr: string;
+  toAddrs: string;
   direction: "in" | "out";
   flags: number;
   hasAttachments: number;
@@ -55,6 +58,7 @@ export interface SearchRow {
   sentAt: number | null;
   trashed: number;
   spam: number;
+  dmarcPass: number;
 }
 
 // Compose the statement for one search over `mailboxIds` by `userId` (whose
@@ -198,7 +202,7 @@ function buildMatch(f: SearchFilters): TextQuery {
   if (never) return { never };
   const excludes = [...negatives, ...tokensOf(f.exclude)].join(" OR ");
   if (!clauses.length) return excludes ? { exclude: excludes } : {};
-  const core = clauses.join(" ");
+  const core = clauses.join(" AND ");
   return { match: excludes ? `(${core}) NOT (${excludes})` : core };
 }
 

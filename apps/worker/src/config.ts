@@ -8,6 +8,14 @@ const SECRET_KEY = "auth_secret";
 const PGP_MASTER_KEY = "pgp_master_key";
 export const IMAP_HOST_KEY = "imap_host";
 export const IMAP_PORT_KEY = "imap_port";
+export const APNS_CONFIG_KEY = "apns_config";
+
+export interface ApnsConfig {
+  keyP8: string;
+  keyId: string;
+  teamId: string;
+  bundleId: string;
+}
 
 export async function getConfig(db: DB, key: string): Promise<string | null> {
   const row = await db.query.systemConfig.findFirst({
@@ -54,6 +62,19 @@ export async function getOrCreatePgpMasterKey(db: DB): Promise<CryptoKey> {
     if (!secret) throw new Error("failed to persist pgp master key");
   }
   return importMasterKey(secret);
+}
+
+// The APNs token-signing key and ids an admin stored, or null while unset.
+export async function getApnsConfig(db: DB): Promise<ApnsConfig | null> {
+  const raw = await getConfig(db, APNS_CONFIG_KEY);
+  if (!raw) return null;
+  try {
+    const c = JSON.parse(raw) as Partial<ApnsConfig>;
+    if (!c.keyP8 || !c.keyId || !c.teamId || !c.bundleId) return null;
+    return { keyP8: c.keyP8, keyId: c.keyId, teamId: c.teamId, bundleId: c.bundleId };
+  } catch {
+    return null;
+  }
 }
 
 // The IMAP endpoint an admin configured (the Spectrum app's hostname), or null

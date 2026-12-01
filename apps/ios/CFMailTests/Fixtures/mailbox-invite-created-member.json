@@ -1,0 +1,9 @@
+{
+  "member": {
+    "email": "reader@example.com",
+    "name": "Reader",
+    "perms": 3,
+    "userId": "user-reader"
+  },
+  "status": "member"
+}

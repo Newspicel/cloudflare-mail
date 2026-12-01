@@ -222,6 +222,46 @@ describe("drafts", () => {
     expect(res.status).toBe(403);
   });
 
+  it("lists a send-only (WRITE) member's own drafts in that mailbox", async () => {
+    await grantMember(db(), Perm.WRITE);
+    await createDraft(asOwner());
+    const d = await createDraft(asMember());
+    const res = await request(asMember(), "GET", `/?mailboxId=${MAILBOX_ID}`);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { drafts: DraftDto[] }).drafts.map((x) => x.id)).toEqual([d.id]);
+  });
+
+  it("403s a member holding neither READ nor WRITE listing the mailbox", async () => {
+    await grantMember(db(), Perm.MANAGE);
+    expect((await request(asMember(), "GET", `/?mailboxId=${MAILBOX_ID}`)).status).toBe(403);
+  });
+
+  it("keeps the forward's omitted attachments until the quote changes or goes", async () => {
+    type Quoted = { quoteMessageId: string | null; quoteOmitAttachmentIds: string[] | null };
+    const quote = { messageId: "orig-1", kind: "forward", omitAttachmentIds: ["att-1"] };
+    const created = (await createDraft(asOwner(), { quote })) as unknown as Quoted & { id: string };
+    expect(created.quoteOmitAttachmentIds).toEqual(["att-1"]);
+
+    const patch = async (body: unknown) => {
+      const res = await request(asOwner(), "PATCH", `/${created.id}`, body);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { draft: Quoted }).draft;
+    };
+    expect((await patch({ subject: "still" })).quoteOmitAttachmentIds).toEqual(["att-1"]);
+    expect(
+      (await patch({ quote: { ...quote, omitAttachmentIds: ["att-1", "att-2"] } }))
+        .quoteOmitAttachmentIds,
+    ).toEqual(["att-1", "att-2"]);
+    expect(
+      (await patch({ quote: { messageId: "orig-1", kind: "forward", omitAttachmentIds: [] } }))
+        .quoteOmitAttachmentIds,
+    ).toBeNull();
+    expect(await patch({ quote: null })).toMatchObject({
+      quoteMessageId: null,
+      quoteOmitAttachmentIds: null,
+    });
+  });
+
   // ─── get ───────────────────────────────────────────────────────────────────
   it("gets an own draft by id", async () => {
     const d = await createDraft();

@@ -1,0 +1,27 @@
+{
+  "rules": [
+    {
+      "actions": [
+        {
+          "type": "markRead"
+        }
+      ],
+      "conditionMode": "all",
+      "conditions": [
+        {
+          "field": "from",
+          "op": "contains",
+          "value": "news@"
+        }
+      ],
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "createdBy": "user-owner",
+      "enabled": true,
+      "id": "00000000-0000-4000-8000-000000000001",
+      "mailboxId": "mailbox-team",
+      "name": "Newsletters",
+      "priority": 0,
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  ]
+}

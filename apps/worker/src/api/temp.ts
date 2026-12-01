@@ -50,7 +50,7 @@ export function tempRoutes() {
         where: eq(domain.id, body.domainId),
         columns: { id: true, name: true },
       });
-      if (!dom) throw new HTTPException(400, { message: "domain not found" });
+      if (!dom) throw new HTTPException(400, { message: "That domain doesn't exist." });
 
       const localPart = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
       const id = crypto.randomUUID();

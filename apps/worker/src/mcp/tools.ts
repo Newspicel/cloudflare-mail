@@ -1,14 +1,13 @@
 // The MCP tool surface. Each entry owns its input schema (which also emits the
-// JSON Schema in `tools/list`), the permission bit it needs, and the mailbox(es)
+// JSON Schema in `tools/list`), the permission bits it needs, and the mailbox(es)
 // it acts on. The dispatcher (api/mcp.ts → resolveTarget) turns that target
 // into mailboxes the caller holds the bit on before the handler runs, so RBAC
 // stays one choke point (invariant 2) and no tool sees a mailbox it can't use.
 
-import type { DB } from "@cfmail/db";
-import { Perm, type PermBit } from "@cfmail/shared/permissions";
+import { CHANGE_STATE, Perm } from "@cfmail/shared/permissions";
 import { addressObject } from "@cfmail/shared/schemas";
 import { z } from "zod";
-import type { Env } from "../env.ts";
+import type { OpsCtx } from "../mail/thread-ops.ts";
 import {
   listLabels,
   listMailboxes,
@@ -29,12 +28,12 @@ export interface McpTool {
   title: string;
   description: string;
   schema: z.ZodType;
-  perm: PermBit;
+  perm: number;
   // Advertised as an MCP tool annotation so a client can show read-only tools
   // without a confirmation prompt and gate the rest.
   readOnly: boolean;
   target(args: never): McpTarget;
-  run(env: Env, db: DB, mailboxes: McpMailbox[], args: never): Promise<unknown>;
+  run(ops: OpsCtx, mailboxes: McpMailbox[], args: never): Promise<unknown>;
 }
 
 interface Spec<S extends z.ZodType> {
@@ -42,7 +41,7 @@ interface Spec<S extends z.ZodType> {
   title: string;
   description: string;
   schema: S;
-  perm: PermBit;
+  perm: number;
   readOnly: boolean;
 }
 
@@ -52,7 +51,7 @@ interface Spec<S extends z.ZodType> {
 function many<S extends z.ZodType>(
   t: Spec<S> & {
     target(args: z.output<S>): McpTarget;
-    run(env: Env, db: DB, mailboxes: McpMailbox[], args: z.output<S>): Promise<unknown>;
+    run(ops: OpsCtx, mailboxes: McpMailbox[], args: z.output<S>): Promise<unknown>;
   },
 ): McpTool {
   return t as unknown as McpTool;
@@ -61,15 +60,15 @@ function many<S extends z.ZodType>(
 function one<S extends z.ZodType>(
   t: Spec<S> & {
     target(args: z.output<S>): Exclude<McpTarget, { kind: "mailboxes" }>;
-    run(env: Env, db: DB, mailbox: McpMailbox, args: z.output<S>): Promise<unknown>;
+    run(ops: OpsCtx, mailbox: McpMailbox, args: z.output<S>): Promise<unknown>;
   },
 ): McpTool {
   return {
     ...t,
-    run: (env: Env, db: DB, mailboxes: McpMailbox[], args: z.output<S>) => {
+    run: (ops: OpsCtx, mailboxes: McpMailbox[], args: z.output<S>) => {
       const [mb] = mailboxes;
       if (!mb) throw new Error("dispatcher resolved no mailbox for a single-mailbox tool");
-      return t.run(env, db, mb, args);
+      return t.run(ops, mb, args);
     },
   } as unknown as McpTool;
 }
@@ -141,7 +140,7 @@ export const TOOLS: McpTool[] = [
     perm: Perm.READ,
     readOnly: true,
     target: () => ({ kind: "mailboxes" }),
-    run: (_env, db, mbs) => listMailboxes(db, mbs),
+    run: ({ db }, mbs) => listMailboxes(db, mbs),
   }),
 
   many({
@@ -162,7 +161,7 @@ export const TOOLS: McpTool[] = [
     perm: Perm.READ,
     readOnly: true,
     target: (a) => ({ kind: "mailboxes", address: a.mailbox }),
-    run: (env, db, mbs, a) => listThreads(env, db, mbs, a),
+    run: ({ env, db }, mbs, a) => listThreads(env, db, mbs, a),
   }),
 
   one({
@@ -176,7 +175,7 @@ export const TOOLS: McpTool[] = [
     perm: Perm.READ,
     readOnly: true,
     target: (a) => ({ kind: "thread", id: a.threadId }),
-    run: (env, db, mb, a) => readThread(env, db, mb, a),
+    run: ({ env, db }, mb, a) => readThread(env, db, mb, a),
   }),
 
   many({
@@ -188,7 +187,7 @@ export const TOOLS: McpTool[] = [
     perm: Perm.READ,
     readOnly: true,
     target: (a) => ({ kind: "mailboxes", address: a.mailbox }),
-    run: (env, db, mbs, a) => searchMail(env, db, mbs, a),
+    run: ({ env, db }, mbs, a) => searchMail(env, db, mbs, a),
   }),
 
   one({
@@ -200,7 +199,7 @@ export const TOOLS: McpTool[] = [
     perm: Perm.READ,
     readOnly: true,
     target: (a) => ({ kind: "mailbox", address: a.mailbox }),
-    run: (env, db, mb) => listLabels(env, db, mb),
+    run: ({ env, db }, mb) => listLabels(env, db, mb),
   }),
 
   one({
@@ -219,7 +218,7 @@ export const TOOLS: McpTool[] = [
     perm: Perm.WRITE,
     readOnly: false,
     target: (a) => ({ kind: "mailbox", address: a.mailbox }),
-    run: (env, db, mb, a) => sendMail(env, db, mb, a),
+    run: ({ env, db }, mb, a) => sendMail(env, db, mb, a),
   }),
 
   one({
@@ -242,7 +241,7 @@ export const TOOLS: McpTool[] = [
     perm: Perm.WRITE,
     readOnly: false,
     target: (a) => ({ kind: "thread", id: a.threadId }),
-    run: (env, db, mb, a) => replyToThread(env, db, mb, a),
+    run: ({ env, db }, mb, a) => replyToThread(env, db, mb, a),
   }),
 
   one({
@@ -261,10 +260,10 @@ export const TOOLS: McpTool[] = [
         (a) => a.read !== undefined || a.trashed !== undefined || a.spam !== undefined,
         "set at least one of read, trashed or spam",
       ),
-    perm: Perm.WRITE,
+    perm: CHANGE_STATE,
     readOnly: false,
     target: (a) => ({ kind: "thread", id: a.threadId }),
-    run: (env, db, mb, a) => updateThread(env, db, mb, a),
+    run: (ops, mb, a) => updateThread(ops, mb, a),
   }),
 
   one({
@@ -275,10 +274,10 @@ export const TOOLS: McpTool[] = [
       messageId: z.string().min(1),
       starred: z.boolean(),
     }),
-    perm: Perm.WRITE,
+    perm: CHANGE_STATE,
     readOnly: false,
     target: (a) => ({ kind: "message", id: a.messageId }),
-    run: (env, db, mb, a) => starMessage(env, db, mb, a),
+    run: (ops, mb, a) => starMessage(ops, mb, a),
   }),
 
   one({
@@ -291,10 +290,10 @@ export const TOOLS: McpTool[] = [
       labelName: z.string().min(1).describe("An existing label name, as list_labels reports it."),
       attached: z.boolean().describe("true attaches the label, false removes it."),
     }),
-    perm: Perm.WRITE,
+    perm: CHANGE_STATE,
     readOnly: false,
     target: (a) => ({ kind: "thread", id: a.threadId }),
-    run: (env, db, mb, a) => setThreadLabel(env, db, mb, a),
+    run: (ops, mb, a) => setThreadLabel(ops, mb, a),
   }),
 ];
 

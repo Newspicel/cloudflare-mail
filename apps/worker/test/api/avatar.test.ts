@@ -1,3 +1,4 @@
+import { bimiLogo } from "@cfmail/db/schema";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { avatarRoutes } from "../../src/api/avatar.ts";
 import { applyMigrationsOnce, db, e, mountApp, request, resetDb } from "../support/app.ts";
@@ -23,6 +24,22 @@ beforeEach(async () => {
 });
 
 describe("avatar", () => {
+  describe("GET /domain/:domain", () => {
+    it("answers a domain with no logo 204, cacheable", async () => {
+      await db()
+        .insert(bimiLogo)
+        .values({
+          domain: "plain.example",
+          status: "none",
+          expiresAt: new Date(Date.now() + 60_000),
+        });
+      const res = await request(asOwner(), "GET", "/domain/plain.example");
+      expect(res.status).toBe(204);
+      expect(await res.text()).toBe("");
+      expect(res.headers.get("cache-control")).toBe("private, max-age=86400");
+    });
+  });
+
   describe("GET /:userId/:id", () => {
     it("401s an anonymous caller", async () => {
       const res = await request(mountApp(avatarRoutes, null), "GET", `/${OWNER_ID}/abc`);

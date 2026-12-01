@@ -4,7 +4,6 @@ import {
   mailboxMember,
   message,
   messageLabel,
-  oauthClient,
   oauthConsent,
   thread,
   user,
@@ -20,7 +19,7 @@ import { labelsRoutes } from "../../src/api/labels.ts";
 import { mcpRoutes } from "../../src/api/mcp.ts";
 import { messagesRoutes } from "../../src/api/messages.ts";
 import { threadsRoutes } from "../../src/api/threads.ts";
-import { createAuth, mcpResource } from "../../src/auth.ts";
+import { mcpResource } from "../../src/auth.ts";
 import type { AppBindings, Env } from "../../src/env.ts";
 import worker from "../../src/index.ts";
 import type {
@@ -38,6 +37,12 @@ import type {
 import { applyMigrationsOnce, db, e, mountApp, request, resetDb } from "../support/app.ts";
 import { captureHub } from "../support/hub.ts";
 import {
+  MCP_BASE as BASE,
+  grantMcpConsent as grant,
+  mintMcpToken as mint,
+  seedMcpClient,
+} from "../support/mcp.ts";
+import {
   grantMember,
   MAILBOX_ID,
   MEMBER_ID,
@@ -49,60 +54,16 @@ import {
   seedThread,
 } from "../support/seed.ts";
 
-// Hono's app.request() targets http://localhost, a loopback origin the MCP
-// plugin accepts as a resource; the token audience has to name the same URL.
-const BASE = "http://localhost";
 const ADDRESS = "team@example.com";
 const OTHER_ADDRESS = "other@example.com";
-const CLIENT_ID = "https://client.example/oauth/metadata.json";
 
 beforeAll(applyMigrationsOnce);
 beforeEach(async () => {
   await resetDb();
   await seedBase(db());
-  await db()
-    .insert(oauthClient)
-    .values({
-      id: "client-1",
-      clientId: CLIENT_ID,
-      name: "Test client",
-      redirectUris: JSON.stringify(["https://client.example/callback"]),
-    });
+  await seedMcpClient();
   await grant(OWNER_ID);
 });
-
-async function grant(userId: string): Promise<void> {
-  await db()
-    .insert(oauthConsent)
-    .values({
-      id: `consent-${userId}`,
-      clientId: CLIENT_ID,
-      userId,
-      scopes: JSON.stringify(["openid"]),
-    });
-}
-
-// A real access token from the Worker's own auth instance: the same JWKS,
-// issuer and audience binding requireMcpAuth checks in production.
-async function mint(userId: string, claims: Record<string, unknown> = {}): Promise<string> {
-  const auth = await createAuth({ env: e as unknown as Env, db: db(), baseURL: BASE });
-  // The provider's token endpoint signs with the auth base URL as issuer; the
-  // generic signJWT would default to the bare origin.
-  const iss = (await auth.$context).baseURL;
-  const { token } = await auth.api.signJWT({
-    body: {
-      payload: {
-        sub: userId,
-        azp: CLIENT_ID,
-        aud: mcpResource(BASE),
-        iss,
-        scope: "openid",
-        ...claims,
-      },
-    },
-  });
-  return token;
-}
 
 const tokens = new Map<string, string>();
 async function bearer(userId = OWNER_ID): Promise<string> {
@@ -456,6 +417,30 @@ describe("MCP tools — reading", () => {
     expect(one.results[0]!.mailbox).toBe(ADDRESS);
   });
 
+  it("combines free text with sender, recipient and subject filters", async () => {
+    const hit = await seedThread(db(), MAILBOX_ID);
+    const miss = await seedThread(db(), MAILBOX_ID);
+    await db()
+      .update(message)
+      .set({ subject: "QA invoice", toText: "ops@example.com" })
+      .where(eq(message.id, hit.messageId));
+    await db()
+      .update(message)
+      .set({ subject: "QA invoice", fromAddr: "other@zeta.test", toText: "ops@example.com" })
+      .where(eq(message.id, miss.messageId));
+
+    const { json } = await call("search_mail", {
+      query: "QA",
+      from: "sender@elsewhere.test",
+      to: "ops",
+      subject: "invoice",
+    });
+    expect(json.result.isError).toBeFalsy();
+    expect(payload<typeof searchMail>(json).results.map((r) => r.messageId)).toEqual([
+      hit.messageId,
+    ]);
+  });
+
   it("never reaches a thread in a mailbox the user can't see", async () => {
     const { threadId } = await seedThread(db(), OTHER_MAILBOX_ID);
     await grantMember(db(), Perm.READ, MAILBOX_ID, MEMBER_ID);
@@ -545,6 +530,16 @@ describe("MCP tools — RBAC", () => {
     const write = await call("update_thread", { threadId, read: true }, auth);
     expect(write.json.result.isError).toBe(true);
     expect(write.json.result.content[0]!.text).toMatch(/forbidden/);
+  });
+
+  it("refuses a READ-only member starring a message", async () => {
+    await grantMember(db(), Perm.READ, MAILBOX_ID, MEMBER_ID);
+    const { messageId } = await seedThread(db());
+    const star = await call("star_message", { messageId, starred: true }, await bearer(MEMBER_ID));
+    expect(star.json.result.isError).toBe(true);
+    expect(star.json.result.content[0]!.text).toMatch(/forbidden/);
+    const row = await db().query.message.findFirst({ where: eq(message.id, messageId) });
+    expect(row!.flags & Flag.STARRED).toBe(0);
   });
 
   it("shows a member only the mailboxes shared with them", async () => {

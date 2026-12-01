@@ -47,7 +47,7 @@ export function adminBlockRoutes() {
 
       if (body.type === "domain" && (await isProtectedDomain(db, value))) {
         throw new HTTPException(400, {
-          message: "this domain is protected — block individual addresses instead",
+          message: "This domain is protected. Block individual addresses instead.",
         });
       }
 
@@ -106,11 +106,12 @@ export function adminBlockRoutes() {
         where: eq(blockRequest.id, c.req.param("id")),
       });
       if (!req) throw new HTTPException(404, { message: "Not found." });
-      if (req.status !== "pending") throw new HTTPException(409, { message: "already reviewed" });
+      if (req.status !== "pending")
+        throw new HTTPException(409, { message: "This request has already been reviewed." });
 
       const value = req.value.trim().toLowerCase();
       if (req.type === "domain" && (await isProtectedDomain(db, value))) {
-        throw new HTTPException(400, { message: "this domain is protected" });
+        throw new HTTPException(400, { message: "This domain is protected." });
       }
 
       // Promote into the blocklist (idempotent if it's already there).

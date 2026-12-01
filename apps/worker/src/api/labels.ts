@@ -1,5 +1,5 @@
 import { label, message, messageLabel } from "@cfmail/db/schema";
-import { Perm } from "@cfmail/shared/permissions";
+import { CHANGE_STATE, Perm } from "@cfmail/shared/permissions";
 import type { LabelListDto, MessageLabelsDto, ThreadLabelsDto } from "@cfmail/shared/responses";
 import { createLabel, updateLabel } from "@cfmail/shared/schemas";
 import { asc, eq, inArray } from "drizzle-orm";
@@ -21,7 +21,7 @@ export function labelsRoutes() {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const mailboxId = c.req.query("mailboxId");
-      if (!mailboxId) throw new HTTPException(400, { message: "mailboxId required" });
+      if (!mailboxId) throw new HTTPException(400, { message: "Choose a mailbox." });
       await requirePerm(db, user.id, mailboxId, Perm.READ);
       const rows = await db
         .select()
@@ -45,7 +45,7 @@ export function labelsRoutes() {
             name: body.name.trim(),
             color: body.color ?? "#64748b",
           }),
-        "name already exists",
+        "A label with that name already exists.",
       );
       return c.json({ id }, 201);
     })
@@ -63,7 +63,7 @@ export function labelsRoutes() {
       if (Object.keys(patch).length === 0) return c.json({ ok: true });
       await wrapUnique(
         () => db.update(label).set(patch).where(eq(label.id, id)),
-        "name already exists",
+        "A label with that name already exists.",
       );
       return c.json({ ok: true });
     })
@@ -220,6 +220,6 @@ async function applyLabel(
   attached: boolean,
 ): Promise<void> {
   const db = dbFromCtx(c);
-  const { access } = await requireEntity(db, c.get("user")!.id, label, id, Perm.WRITE);
+  const { access } = await requireEntity(db, c.get("user")!.id, label, id, CHANGE_STATE);
   await setLabel(opsCtx(c), access, id, target, attached);
 }

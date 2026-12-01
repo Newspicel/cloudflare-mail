@@ -37,6 +37,10 @@ export interface IngestOptions {
   sentAt: Date | null;
   // Spam evaluation result, or null to skip spam fields and auto-filing (import).
   spam: SpamEvaluation | null;
+  // Stored as spamAuth when `spam` is null: live delivery whose spam filter is on
+  // but whose evaluation failed keeps the header's results, so spamAuth still
+  // means what the receipt-time check saw.
+  auth?: AuthResult;
   // A matched markSpam rule files the thread to Spam regardless of the spam
   // verdict or new/existing-thread heuristic (explicit user intent).
   forceSpam?: boolean;
@@ -70,6 +74,11 @@ export interface IngestResult {
 // with the callers.
 export async function ingestRaw(env: Env, db: DB, opts: IngestOptions): Promise<IngestResult> {
   const { mailboxId, raw, spam } = opts;
+  // A Date (or IMAP internal date) from the future would pin the thread to the
+  // top of every list; nothing can have happened after it reached us.
+  const now = new Date();
+  const receivedAt = opts.receivedAt && opts.receivedAt > now ? now : opts.receivedAt;
+  const sentAt = opts.sentAt && opts.sentAt > now ? now : opts.sentAt;
   const size = raw.byteLength;
   const parsed = opts.parsed ?? (await parseMime(raw));
   const messageId = crypto.randomUUID();
@@ -176,7 +185,7 @@ export async function ingestRaw(env: Env, db: DB, opts: IngestOptions): Promise<
 
     // Unread badge only moves for inbound mail that arrives unseen.
     const unreadDelta = opts.direction === "in" && !(opts.flags & Flag.SEEN) ? 1 : 0;
-    const at = opts.receivedAt ?? opts.sentAt ?? new Date();
+    const at = receivedAt ?? sentAt ?? now;
 
     await db.batch([
       db.insert(message).values({
@@ -201,15 +210,15 @@ export async function ingestRaw(env: Env, db: DB, opts: IngestOptions): Promise<
         toText: addrsToText([...toAddrs, ...ccAddrs]),
         flags: opts.flags,
         trashedAt: opts.flags & Flag.TRASH ? new Date() : null,
-        receivedAt: opts.receivedAt,
-        sentAt: opts.sentAt,
+        receivedAt,
+        sentAt,
         rawR2Key: rawKey,
         sizeBytes: size,
         rfc822Size: servedRaw(new Uint8Array(raw), opts.pgp?.plainRaw).byteLength,
         spamVerdict: spam?.verdict ?? null,
         spamScore: spam?.score ?? null,
         spamReasons: spam?.reasons.length ? spam.reasons : null,
-        spamAuth: spam ? spam.auth : null,
+        spamAuth: spam?.auth ?? opts.auth ?? null,
         listUnsubscribe: unsub.listUnsubscribe,
         listUnsubscribePost: unsub.listUnsubscribePost,
         otpCode: otp?.code ?? null,

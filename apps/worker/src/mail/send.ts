@@ -10,6 +10,7 @@ import {
   thread,
 } from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
+import { ATTACHMENT_LIMITS } from "@cfmail/shared/limits";
 import type { SendMessageInput } from "@cfmail/shared/schemas";
 import { and, count, eq, inArray } from "drizzle-orm";
 import { getOrCreatePgpMasterKey } from "../config.ts";
@@ -40,9 +41,6 @@ import { bumpThread, resolveThreadId } from "./threads.ts";
 import { fetchWkdKey } from "./wkd.ts";
 
 const utf8Encoder = new TextEncoder();
-// Base64 grows attachments by a third; this keeps the whole message under the
-// 25 MiB a mail may be.
-const MAX_ATTACHMENT_BYTES = 18 * 1024 * 1024;
 // 8 bound columns per attachment row, under D1's 100-parameter cap.
 const ATTACHMENT_ROWS_PER_INSERT = 12;
 
@@ -71,13 +69,13 @@ export async function sendFromMailbox(
       pgpAutoFetch: true,
     },
   });
-  if (!mb) throw new AppError("not_found", "mailbox not found");
+  if (!mb) throw new AppError("not_found", "This mailbox no longer exists.");
 
   const dom = await db.query.domain.findFirst({
     where: eq(domain.id, mb.domainId),
     columns: { name: true },
   });
-  if (!dom) throw new AppError("internal", "domain missing");
+  if (!dom) throw new AppError("internal", "This mailbox's domain no longer exists.");
 
   const fromAddr = resolveFromAddr(input.fromAddress, mb.localPart, dom.name);
   const fromName = mb.displayName ?? undefined;
@@ -106,12 +104,17 @@ export async function sendFromMailbox(
   const uploads = await Promise.all(
     (input.attachments ?? []).map(async (att) => {
       const obj = await env.BLOBS.get(att.r2Key);
-      if (!obj) throw new AppError("bad_request", `attachment missing: ${att.r2Key}`);
+      if (!obj) {
+        throw new AppError(
+          "bad_request",
+          `The attachment "${att.filename}" is no longer available. Remove it and attach it again.`,
+        );
+      }
       return { att, obj };
     }),
   );
   const uploadBytes = uploads.reduce((n, u) => n + u.obj.size, 0);
-  if (uploadBytes > MAX_ATTACHMENT_BYTES) {
+  if (uploadBytes > ATTACHMENT_LIMITS.maxTotalBytes) {
     throw new AppError(
       "unprocessable",
       "Attachments are too large to send. Keep them under 18 MB in total.",
@@ -122,7 +125,10 @@ export async function sendFromMailbox(
   // through the client's draft-key checks or the draft cleanup. When they would
   // push the message over the size limit, the quote goes out without them.
   let quotedAtts = quote?.attachments ?? [];
-  if (uploadBytes + quotedAtts.reduce((n, a) => n + a.sizeBytes, 0) > MAX_ATTACHMENT_BYTES) {
+  if (
+    uploadBytes + quotedAtts.reduce((n, a) => n + a.sizeBytes, 0) >
+    ATTACHMENT_LIMITS.maxTotalBytes
+  ) {
     quotedAtts = [];
     warnings.push("The original's attachments were too large to include.");
   }
@@ -335,7 +341,7 @@ export async function sendFromMailbox(
     // can't leave duplicate Sent entries, then surface the failure.
     await cleanupFailedSend(env, db, { messageId, rawKey, threadId, attKeys });
     const detail = err instanceof Error ? err.message : String(err);
-    throw new AppError("upstream", `send failed: ${detail}`);
+    throw new AppError("upstream", `The message couldn't be sent: ${detail}`);
   }
 
   // Delivered. Nothing below may fail the send: the caller would retry it and
@@ -656,7 +662,10 @@ function resolveFromAddr(
   const [local, dom] = override.split("@");
   const baseLocal = (local?.split("+")[0] ?? "").toLowerCase();
   if (dom?.toLowerCase() !== domainName.toLowerCase() || baseLocal !== localPart.toLowerCase()) {
-    throw new AppError("bad_request", "from address must be the mailbox or a plus-alias of it");
+    throw new AppError(
+      "bad_request",
+      "The sender must be the mailbox's own address or a plus-alias of it.",
+    );
   }
   return override;
 }

@@ -1,4 +1,5 @@
 import { attachment } from "@cfmail/db/schema";
+import { ATTACHMENT_LIMITS } from "@cfmail/shared/limits";
 import { Perm } from "@cfmail/shared/permissions";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { attachmentsRoutes } from "../../src/api/attachments.ts";
@@ -93,6 +94,18 @@ describe("attachments", () => {
 
       const bad = await raw(asOwner(), "POST", "/upload", "x", { "x-filename": "100%.txt" });
       expect(((await bad.json()) as { filename: string }).filename).toBe("100%.txt");
+    });
+
+    it("413s a file over the shared per-file limit, naming it", async () => {
+      const res = await raw(
+        asOwner(),
+        "POST",
+        "/upload",
+        new Uint8Array(ATTACHMENT_LIMITS.maxFileBytes + 1),
+        { "content-type": "application/octet-stream" },
+      );
+      expect(res.status).toBe(413);
+      expect(((await res.json()) as { error: string }).error).toBe("A file can be at most 18 MB.");
     });
 
     it("400s an empty upload", async () => {

@@ -1,0 +1,17 @@
+{
+  "reminder": {
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "firedAt": null,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "kind": "manual",
+    "mailboxId": "mailbox-team",
+    "messageId": null,
+    "note": "Book the room",
+    "remindAt": "2026-01-03T00:00:00.000Z",
+    "status": "pending",
+    "subject": "Quarterly planning",
+    "threadId": "thread-invite",
+    "updatedAt": "2026-01-01T00:00:00.000Z",
+    "userId": "user-owner"
+  }
+}

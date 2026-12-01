@@ -7,6 +7,7 @@ import { HTTPException } from "hono/http-exception";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { wrapUnique } from "../errors.ts";
+import { bimiSenders } from "../mail/bimi.ts";
 import { ACTIVE_THREAD, fileThreads, unfileThreads } from "../mail/thread-ops.ts";
 import { requireUser } from "../middleware.ts";
 import { accessibleMailboxIds } from "../permissions.ts";
@@ -77,7 +78,7 @@ export function foldersRoutes() {
             color: body.color ?? "#64748b",
             position: (max[0]?.m ?? -1) + 1,
           }),
-        "name already exists",
+        "A folder with that name already exists.",
       );
       return c.json({ id }, 201);
     })
@@ -101,7 +102,7 @@ export function foldersRoutes() {
             .update(folder)
             .set(patch)
             .where(eq(folder.id, c.req.param("id"))),
-        "name already exists",
+        "A folder with that name already exists.",
       );
       return c.json({ ok: true });
     })
@@ -157,8 +158,12 @@ export function foldersRoutes() {
         .orderBy(desc(thread.lastMsgAt), desc(thread.id))
         .limit(limit);
 
+      const logos = await bimiSenders(
+        db,
+        rows.map((row) => row.thread.id),
+      );
       return c.json({
-        threads: rows.map((row) => serializeThread(row.thread)),
+        threads: rows.map((row) => serializeThread(row.thread, logos.get(row.thread.id) ?? [])),
         nextCursor: nextCursor(rows, limit, (row) => ({
           ts: row.thread.lastMsgAt,
           id: row.thread.id,

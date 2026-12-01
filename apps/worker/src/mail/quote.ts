@@ -18,6 +18,8 @@ import { htmlToText, parseMime } from "./mime.ts";
 export interface QuoteRef {
   messageId: string;
   kind: "reply" | "forward";
+  // Attachments of the original the user removed from the forward.
+  omitAttachmentIds?: string[];
 }
 
 export interface QuoteAttachment {
@@ -33,7 +35,7 @@ export interface BuiltQuote {
   html: string;
   text: string;
   // Forward: every attachment of the original. Reply: only the inline parts the
-  // quoted HTML references by `cid:`.
+  // quoted HTML references by `cid:`. Never one the user left out.
   attachments: QuoteAttachment[];
 }
 
@@ -75,17 +77,21 @@ export async function buildQuote(
   const from = orig.fromName ? `${orig.fromName} <${orig.fromAddr}>` : orig.fromAddr;
   const bodyHtml = origHtml ? await bodyContent(origHtml) : textToHtml(origText ?? "");
   const bodyText = origText ?? htmlToText(origHtml ?? "");
-  const atts = await db
-    .select({
-      r2Key: attachment.r2Key,
-      filename: attachment.filename,
-      contentType: attachment.contentType,
-      sizeBytes: attachment.sizeBytes,
-      inline: attachment.inline,
-      contentId: attachment.contentId,
-    })
-    .from(attachment)
-    .where(eq(attachment.messageId, ref.messageId));
+  const omit = new Set(ref.omitAttachmentIds);
+  const atts = (
+    await db
+      .select({
+        id: attachment.id,
+        r2Key: attachment.r2Key,
+        filename: attachment.filename,
+        contentType: attachment.contentType,
+        sizeBytes: attachment.sizeBytes,
+        inline: attachment.inline,
+        contentId: attachment.contentId,
+      })
+      .from(attachment)
+      .where(eq(attachment.messageId, ref.messageId))
+  ).filter((a) => !omit.has(a.id));
 
   if (ref.kind === "reply") {
     const intro = `On ${when}, ${from} wrote:`;

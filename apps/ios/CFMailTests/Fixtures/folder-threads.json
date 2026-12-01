@@ -1,0 +1,33 @@
+{
+  "nextCursor": null,
+  "threads": [
+    {
+      "aiCategory": null,
+      "aiPriority": null,
+      "aiSummary": null,
+      "bimiSenders": [
+        "alice@elsewhere.test"
+      ],
+      "id": "thread-invite",
+      "lastMsgAt": "2025-05-01T09:00:00.000Z",
+      "mailboxId": "mailbox-team",
+      "msgCount": 1,
+      "participants": [
+        {
+          "address": "alice@elsewhere.test",
+          "name": "Alice Boss"
+        },
+        {
+          "address": "team@example.com",
+          "name": "Team"
+        }
+      ],
+      "spam": false,
+      "subject": "Quarterly planning",
+      "subjectNorm": "quarterly planning",
+      "trashed": false,
+      "trashedAt": null,
+      "unreadCount": 1
+    }
+  ]
+}

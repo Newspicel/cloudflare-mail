@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { endWithReconnect } from "../src/api/stream.ts";
 import { broadcastToUsers } from "../src/hub.ts";
 import { e } from "./support/app.ts";
 
@@ -32,6 +33,47 @@ async function subscribe(userId: string): Promise<ReadableStreamDefaultReader<Ui
   if (!res.body) throw new Error("subscribe returned no body");
   return res.body.getReader();
 }
+
+const drain = async (s: ReadableStream<Uint8Array>) => await new Response(s).text();
+
+describe("the stream's end", () => {
+  const chunk = new TextEncoder().encode(": connected\n\n");
+
+  it("closes cleanly with a reconnect hint when the hub breaks off (a deploy)", async () => {
+    let sent = false;
+    const upstream = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        if (sent) throw new Error("Durable Object reset because its code was updated.");
+        sent = true;
+        ctrl.enqueue(chunk);
+      },
+    });
+    expect(await drain(endWithReconnect(upstream))).toBe(
+      ": connected\n\nevent: reconnect\ndata: {}\n\n",
+    );
+  });
+
+  it("does the same when the hub ends the stream", async () => {
+    const upstream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(chunk);
+        ctrl.close();
+      },
+    });
+    expect(await drain(endWithReconnect(upstream))).toMatch(/event: reconnect\n.*\n\n$/);
+  });
+
+  it("hands a client's disconnect back to the hub", async () => {
+    let cancelled: unknown = null;
+    const upstream = new ReadableStream<Uint8Array>({
+      cancel(r) {
+        cancelled = r;
+      },
+    });
+    await endWithReconnect(upstream).cancel("gone");
+    expect(cancelled).toBe("gone");
+  });
+});
 
 describe("UserHub fan-out", () => {
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];

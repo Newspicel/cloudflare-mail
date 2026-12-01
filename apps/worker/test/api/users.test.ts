@@ -1,4 +1,13 @@
-import { domainGrant, mailbox, session, systemConfig, user, userInvite } from "@cfmail/db/schema";
+import {
+  domainGrant,
+  mailbox,
+  pushDevice,
+  pushSubscription,
+  session,
+  systemConfig,
+  user,
+  userInvite,
+} from "@cfmail/db/schema";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApi } from "../../src/api/index.ts";
@@ -293,6 +302,34 @@ describe("users", () => {
     expect(sessions.map((s) => s.id)).toEqual(["s-owner"]);
     const row = await db().query.user.findFirst({ where: eq(user.id, MEMBER_ID) });
     expect(row).toMatchObject({ banned: true, banExpires: null });
+  });
+
+  it("unbinds the banned user's APNs devices and Web Push subscriptions", async () => {
+    const bundleId = "dev.newspicel.cfmail";
+    await db()
+      .insert(pushDevice)
+      .values([
+        { id: "a1", userId: MEMBER_ID, token: "a".repeat(64), environment: "production", bundleId },
+        { id: "b2", userId: OWNER_ID, token: "b".repeat(64), environment: "production", bundleId },
+      ]);
+    await db()
+      .insert(pushSubscription)
+      .values(
+        [
+          ["s1", MEMBER_ID],
+          ["s2", OWNER_ID],
+        ].map(([id, userId]) => ({
+          id: id!,
+          userId: userId!,
+          endpoint: `https://push.example.com/${id}`,
+          p256dh: "p",
+          auth: "a",
+        })),
+      );
+    const res = await request(asAdmin(), "PATCH", `/${MEMBER_ID}`, { banned: true });
+    expect(res.status).toBe(200);
+    expect((await db().select().from(pushDevice)).map((d) => d.id)).toEqual(["b2"]);
+    expect((await db().select().from(pushSubscription)).map((s) => s.id)).toEqual(["s2"]);
   });
 
   it("no-ops an empty update with 200", async () => {

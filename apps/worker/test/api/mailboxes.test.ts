@@ -5,13 +5,16 @@ import {
   mailboxInvite,
   mailboxMember,
   message,
+  reminder,
   thread,
+  user,
 } from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
 import { MailboxKind, Perm } from "@cfmail/shared/permissions";
 import { and, eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { mailboxesRoutes } from "../../src/api/mailboxes.ts";
+import { materializeInvites } from "../../src/invites.ts";
 import { generateKeypair } from "../../src/mail/pgp.ts";
 import { applyMigrationsOnce, db, mountApp, request, resetDb } from "../support/app.ts";
 import {
@@ -217,7 +220,10 @@ describe("POST /", () => {
       type: "personal",
     });
     expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ error: "address already in use", code: "conflict" });
+    expect(await res.json()).toMatchObject({
+      error: "That address is already in use.",
+      code: "conflict",
+    });
   });
 });
 
@@ -654,6 +660,42 @@ describe("members", () => {
     expect(row?.perms).toBe(Perm.READ | Perm.WRITE);
   });
 
+  it("400s adding the owner as a member, with a sentence, and never writes a row", async () => {
+    const res = await request(asOwner(), "POST", `/${MAILBOX_ID}/members`, {
+      mailboxId: MAILBOX_ID,
+      userId: owner.id,
+      read: true,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "The owner already has full access." });
+    const row = await db().query.mailboxMember.findFirst({
+      where: and(eq(mailboxMember.mailboxId, MAILBOX_ID), eq(mailboxMember.userId, owner.id)),
+    });
+    expect(row).toBeUndefined();
+  });
+
+  it("names the owner beside the member list", async () => {
+    const res = await request(asOwner(), "GET", `/${MAILBOX_ID}/members`);
+    expect(((await res.json()) as { ownerUserId: string }).ownerUserId).toBe(owner.id);
+  });
+
+  it("400s taking every permission from a member, leaving theirs as it was", async () => {
+    await grantMember(db(), Perm.READ);
+    const res = await request(asOwner(), "POST", `/${MAILBOX_ID}/members`, {
+      mailboxId: MAILBOX_ID,
+      userId: member.id,
+      read: false,
+      write: false,
+      manage: false,
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/remove the member/);
+    const row = await db().query.mailboxMember.findFirst({
+      where: and(eq(mailboxMember.mailboxId, MAILBOX_ID), eq(mailboxMember.userId, member.id)),
+    });
+    expect(row?.perms).toBe(Perm.READ);
+  });
+
   it("400s sharing a non-group mailbox", async () => {
     await insertMailbox("solo", { type: "personal" });
     const res = await request(asOwner(), "POST", "/solo/members", {
@@ -677,10 +719,62 @@ describe("members", () => {
     expect(row).toBeUndefined();
   });
 
+  it("drops the removed member's pending reminders on that mailbox, and only those", async () => {
+    await grantMember(db(), Perm.READ);
+    const { threadId } = await seedThread(db(), MAILBOX_ID);
+    const other = await seedThread(db(), OTHER_MAILBOX_ID);
+    const remindAt = new Date(Date.now() + 3_600_000);
+    const row = (id: string, overrides: Partial<typeof reminder.$inferInsert> = {}) => ({
+      id,
+      userId: member.id,
+      mailboxId: MAILBOX_ID,
+      threadId,
+      kind: "manual" as const,
+      remindAt,
+      ...overrides,
+    });
+    await db()
+      .insert(reminder)
+      .values([
+        row("r-pending"),
+        row("r-fired", { status: "fired" }),
+        row("r-owner", { userId: OWNER_ID }),
+        row("r-elsewhere", { mailboxId: OTHER_MAILBOX_ID, threadId: other.threadId }),
+      ]);
+    const res = await request(asOwner(), "DELETE", `/${MAILBOX_ID}/members/${member.id}`);
+    expect(res.status).toBe(204);
+    const left = await db().query.reminder.findMany({ columns: { id: true } });
+    expect(left.map((r) => r.id).toSorted()).toEqual(["r-elsewhere", "r-fired", "r-owner"]);
+  });
+
   it("403s a member without MANAGE removing", async () => {
     await grantMember(db(), Perm.READ);
     const res = await request(asMember(), "DELETE", `/${MAILBOX_ID}/members/${OUTSIDER_ID}`);
     expect(res.status).toBe(403);
+  });
+
+  it("leaves the reminders of someone who was no member: the owner, a stranger", async () => {
+    await grantMember(db(), Perm.READ | Perm.MANAGE);
+    const { threadId } = await seedThread(db(), MAILBOX_ID);
+    const remindAt = new Date(Date.now() + 3_600_000);
+    await db()
+      .insert(reminder)
+      .values(
+        [OWNER_ID, OUTSIDER_ID].map((userId) => ({
+          id: `r-${userId}`,
+          userId,
+          mailboxId: MAILBOX_ID,
+          threadId,
+          kind: "manual" as const,
+          remindAt,
+        })),
+      );
+    for (const uid of [OWNER_ID, OUTSIDER_ID]) {
+      // eslint-disable-next-line no-await-in-loop -- one removal at a time
+      const res = await request(asMember(), "DELETE", `/${MAILBOX_ID}/members/${uid}`);
+      expect(res.status).toBe(204);
+    }
+    expect(await db().query.reminder.findMany()).toHaveLength(2);
   });
 });
 
@@ -730,5 +824,181 @@ describe("invites", () => {
     const id = await seedInvite();
     const res = await request(asMember(), "DELETE", `/${MAILBOX_ID}/invites/${id}`);
     expect(res.status).toBe(403);
+  });
+});
+
+const invite = (as: ReturnType<typeof asOwner>, body: object, mailboxId = MAILBOX_ID) =>
+  request(as, "POST", `/${mailboxId}/invites`, body);
+
+describe("POST /:id/invites", () => {
+  it("401s an anonymous caller", async () => {
+    const res = await invite(asAnon(), { email: "new@elsewhere.test", read: true });
+    expect(res.status).toBe(401);
+  });
+
+  it("400s an invalid email", async () => {
+    const res = await invite(asOwner(), { email: "bad@@address", read: true });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: "bad_request" });
+  });
+
+  it("403s members with READ or WRITE but no MANAGE", async () => {
+    await grantMember(db(), Perm.READ | Perm.WRITE);
+    const res = await invite(asMember(), { email: "new@elsewhere.test", read: true });
+    expect(res.status).toBe(403);
+    expect(await db().query.mailboxInvite.findMany()).toHaveLength(0);
+  });
+
+  it("lets a member with MANAGE invite", async () => {
+    await grantMember(db(), Perm.READ | Perm.MANAGE);
+    const res = await invite(asMember(), { email: "new@elsewhere.test", read: true });
+    expect(res.status).toBe(200);
+    const row = await db().query.mailboxInvite.findFirst();
+    expect(row?.invitedByUserId).toBe(member.id);
+  });
+
+  it("400s a non-group mailbox", async () => {
+    const res = await invite(
+      asOwner(),
+      { email: "new@elsewhere.test", read: true },
+      OTHER_MAILBOX_ID,
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      error: "Only group mailboxes can be shared.",
+      code: "bad_request",
+    });
+  });
+
+  it("400s an invite with no permission bit", async () => {
+    const res = await invite(asOwner(), { email: "new@elsewhere.test" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "Pick at least one permission." });
+    expect(await db().query.mailboxInvite.findMany()).toHaveLength(0);
+  });
+
+  it("400s inviting the owner, whatever the case of the address", async () => {
+    const res = await invite(asOwner(), { email: "Owner@Example.com", read: true });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "The owner already has full access." });
+    expect(
+      await db().query.mailboxMember.findFirst({ where: eq(mailboxMember.userId, OWNER_ID) }),
+    ).toBeUndefined();
+  });
+
+  it("grants an existing account at once and leaves no invite row", async () => {
+    await db().insert(mailboxInvite).values({
+      id: "stale",
+      mailboxId: MAILBOX_ID,
+      email: outsider.email,
+      perms: Perm.READ,
+      invitedByUserId: OWNER_ID,
+    });
+    const res = await invite(asOwner(), { email: "Outsider@Example.com", read: true, write: true });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      status: "member",
+      member: {
+        userId: OUTSIDER_ID,
+        perms: Perm.READ | Perm.WRITE,
+        email: outsider.email,
+        name: "Outsider",
+      },
+    });
+    const row = await db().query.mailboxMember.findFirst({
+      where: and(eq(mailboxMember.mailboxId, MAILBOX_ID), eq(mailboxMember.userId, OUTSIDER_ID)),
+    });
+    expect(row?.perms).toBe(Perm.READ | Perm.WRITE);
+    expect(await db().query.mailboxInvite.findMany()).toHaveLength(0);
+  });
+
+  it("409s an address that already belongs to a member and leaves their perms", async () => {
+    await grantMember(db(), Perm.READ);
+    const res = await invite(asOwner(), { email: member.email, read: true, manage: true });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error:
+        "That person is already a member of this mailbox. Change their permissions in the member list.",
+      code: "conflict",
+    });
+    const row = await db().query.mailboxMember.findFirst({
+      where: and(eq(mailboxMember.mailboxId, MAILBOX_ID), eq(mailboxMember.userId, member.id)),
+    });
+    expect(row?.perms).toBe(Perm.READ);
+  });
+
+  it("400s a manager inviting their own address, and keeps their MANAGE", async () => {
+    await grantMember(db(), Perm.READ | Perm.MANAGE);
+    const res = await invite(asMember(), { email: member.email.toUpperCase(), read: true });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "You can't invite yourself." });
+    const row = await db().query.mailboxMember.findFirst({
+      where: and(eq(mailboxMember.mailboxId, MAILBOX_ID), eq(mailboxMember.userId, member.id)),
+    });
+    expect(row?.perms).toBe(Perm.READ | Perm.MANAGE);
+  });
+
+  it("stores an invite for an unknown address, lowercased", async () => {
+    const res = await invite(asOwner(), { email: "New@Elsewhere.Test", read: true });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      status: string;
+      invite: { id: string; email: string; perms: number; createdAt: string };
+    };
+    expect(body.status).toBe("invited");
+    expect(body.invite).toMatchObject({ email: "new@elsewhere.test", perms: Perm.READ });
+    expect(Number.isNaN(Date.parse(body.invite.createdAt))).toBe(false);
+    const rows = await db().query.mailboxInvite.findMany();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: body.invite.id,
+      mailboxId: MAILBOX_ID,
+      email: "new@elsewhere.test",
+      invitedByUserId: OWNER_ID,
+    });
+  });
+
+  it("re-posting updates the stored invite's perms and keeps its id", async () => {
+    const first = (await (
+      await invite(asOwner(), { email: "new@elsewhere.test", read: true })
+    ).json()) as { invite: { id: string; createdAt: string } };
+    const res = await invite(asOwner(), { email: "new@elsewhere.test", read: true, write: true });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { invite: { id: string; perms: number; createdAt: string } };
+    expect(body.invite).toMatchObject({
+      id: first.invite.id,
+      createdAt: first.invite.createdAt,
+      perms: Perm.READ | Perm.WRITE,
+    });
+    const rows = await db().query.mailboxInvite.findMany();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.perms).toBe(Perm.READ | Perm.WRITE);
+  });
+
+  it("materializes into a membership with the invited perms once the account exists", async () => {
+    await invite(asOwner(), { email: "late@example.com", read: true, write: true });
+    await db().insert(user).values({ id: "user-late", name: "Late", email: "late@example.com" });
+    await materializeInvites(db(), "user-late");
+    const row = await db().query.mailboxMember.findFirst({
+      where: and(eq(mailboxMember.mailboxId, MAILBOX_ID), eq(mailboxMember.userId, "user-late")),
+    });
+    expect(row?.perms).toBe(Perm.READ | Perm.WRITE);
+    expect(await db().query.mailboxInvite.findMany()).toHaveLength(0);
+    const list = await request(asOwner(), "GET", `/${MAILBOX_ID}/members`);
+    const body = (await list.json()) as { members: { userId: string }[] };
+    expect(body.members.map((m) => m.userId)).toContain("user-late");
+  });
+
+  it("lists the pending invite and revokes it", async () => {
+    await invite(asOwner(), { email: "new@elsewhere.test", manage: true });
+    const list = (await (await request(asOwner(), "GET", `/${MAILBOX_ID}/invites`)).json()) as {
+      invites: { id: string; email: string; perms: number }[];
+    };
+    expect(list.invites).toEqual([
+      expect.objectContaining({ email: "new@elsewhere.test", perms: Perm.MANAGE }),
+    ]);
+    const del = await request(asOwner(), "DELETE", `/${MAILBOX_ID}/invites/${list.invites[0]?.id}`);
+    expect(del.status).toBe(204);
+    expect(await db().query.mailboxInvite.findMany()).toHaveLength(0);
   });
 });

@@ -21,7 +21,7 @@ export function avatarRoutes() {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const domain = normalizeDomain(c.req.param("domain"));
-      if (!domain) throw new HTTPException(400, { message: "bad domain" });
+      if (!domain) throw new HTTPException(400, { message: "That isn't a valid domain." });
 
       // A remembered answer costs one indexed D1 read, so it isn't rate
       // limited; only a domain we've never looked up makes the Worker do DNS
@@ -35,7 +35,7 @@ export function avatarRoutes() {
       // a mailbox full of ordinary senders asks once a day, not once a render.
       if (!logo) {
         return new Response(null, {
-          status: 404,
+          status: 204,
           headers: { "cache-control": "private, max-age=86400" },
         });
       }
@@ -59,7 +59,8 @@ export function avatarRoutes() {
     .get("/:userId/:id", requireUser, async (c) => {
       const userId = c.req.param("userId");
       const id = c.req.param("id");
-      if (!isSafe(userId) || !isSafe(id)) throw new HTTPException(400, { message: "bad key" });
+      if (!isSafe(userId) || !isSafe(id))
+        throw new HTTPException(400, { message: "That isn't a valid picture address." });
 
       const obj = await c.env.BLOBS.get(`avatar/${userId}/${id}`);
       if (!obj) throw new HTTPException(404, { message: "Not found." });
@@ -77,11 +78,15 @@ export function avatarRoutes() {
     .post("/", requireUser, async (c) => {
       const user = c.get("user")!;
       const contentType = c.req.header("content-type") ?? "";
-      if (!ALLOWED.has(contentType)) throw new HTTPException(415, { message: "unsupported type" });
+      if (!ALLOWED.has(contentType))
+        throw new HTTPException(415, { message: "Use a PNG, JPEG, WebP or GIF picture." });
 
       const body = await c.req.raw.arrayBuffer();
-      if (!body.byteLength) throw new HTTPException(400, { message: "empty" });
-      if (body.byteLength > MAX_BYTES) throw new HTTPException(413, { message: "too large" });
+      if (!body.byteLength) throw new HTTPException(400, { message: "The picture is empty." });
+      if (body.byteLength > MAX_BYTES)
+        throw new HTTPException(413, {
+          message: `A picture can be at most ${MAX_BYTES / (1024 * 1024)} MB.`,
+        });
 
       // One avatar per user — drop any prior blobs before writing the new one.
       const prefix = `avatar/${user.id}/`;

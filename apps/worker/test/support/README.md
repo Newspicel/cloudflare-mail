@@ -47,6 +47,12 @@ two mailboxes (`MAILBOX_ID`, `OTHER_MAILBOX_ID`) both owned by `owner`.
 `support/hub.ts`: `captureHub(userIds, fn)` returns exactly the hub events each user's
 stream received while `fn` ran — use it to assert realtime fan-out (who hears what).
 
+`support/imap.ts`: `ImapClient` scripts an IMAP conversation over an in-memory socket;
+`issueAppPassword(userId)` gives a user the password it logs in with.
+
+`support/mcp.ts`: `seedMcpClient()` + `grantMcpConsent(userId)` + `mintMcpToken(userId)` give
+a real OAuth bearer for `/api/mcp`; `callTool(token, name, args)` makes one tool call.
+
 ## Conventions
 
 - One test file per route module, in `test/api/<name>.test.ts`.
@@ -54,3 +60,8 @@ stream received while `fn` ran — use it to assert realtime fan-out (who hears 
   (member without the perm), and 404 (missing entity / cross-mailbox).
 - Keep extra per-suite seed helpers **inside the test file** — don't edit `support/seed.ts`
   from multiple suites in parallel.
+- A new mutating route or MCP tool gets a row in `permission-matrix.test.ts` (the bits it
+  needs); a thread/message action reachable from more than one transport gets a row in
+  `parity.test.ts`.
+- A new endpoint or hub event the iOS app decodes gets a fixture in `contract.test.ts`;
+  `pnpm fixtures` writes it to `apps/ios/CFMailTests/Fixtures`.

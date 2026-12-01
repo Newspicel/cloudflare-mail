@@ -1,0 +1,56 @@
+[
+  {
+    "mailboxId": "mailbox-team",
+    "messageId": "msg-invite",
+    "notify": true,
+    "threadId": "thread-invite",
+    "type": "new_message"
+  },
+  {
+    "mailboxId": "mailbox-team",
+    "messageId": "msg-sent",
+    "threadId": "thread-invite",
+    "type": "message_sent"
+  },
+  {
+    "mailboxId": "mailbox-team",
+    "threadId": "thread-invite",
+    "type": "thread_updated"
+  },
+  {
+    "mailboxId": "mailbox-team",
+    "read": true,
+    "threadId": "thread-invite",
+    "type": "thread_read"
+  },
+  {
+    "mailboxId": "mailbox-team",
+    "type": "mailbox_read"
+  },
+  {
+    "mailboxId": "mailbox-temp",
+    "type": "mailbox_expired"
+  },
+  {
+    "mailboxId": "mailbox-team",
+    "type": "mailbox_changed"
+  },
+  {
+    "draftId": "draft-1",
+    "error": "The recipient's server refused the message.",
+    "mailboxId": "mailbox-team",
+    "type": "scheduled_send_failed"
+  },
+  {
+    "mailboxId": "mailbox-team",
+    "note": "Book the room",
+    "reminderId": "reminder-1",
+    "subject": "Quarterly planning",
+    "threadId": "thread-invite",
+    "type": "reminder_fired"
+  },
+  {
+    "ts": 1767225600000,
+    "type": "ping"
+  }
+]

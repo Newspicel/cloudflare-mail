@@ -108,7 +108,7 @@ describe("POST /send — delivery", () => {
     );
     expect(res.status).toBe(502);
     const body = (await res.json()) as { error: string };
-    expect(body.error).toContain("send failed");
+    expect(body.error).toContain("The message couldn't be sent");
     // No orphan Sent entry or thread survives the failure.
     expect(await db().query.message.findMany()).toHaveLength(0);
     expect(await db().query.thread.findMany()).toHaveLength(0);
@@ -249,17 +249,34 @@ describe("GET /:id/body — server-side sanitization", () => {
 });
 
 describe("message mutations — viewer role semantics", () => {
-  it("a READ member can mark seen/starred but cannot trash or delete", async () => {
+  it("a READ member can't mark seen, star, trash or delete", async () => {
     await grantMember(db(), Perm.READ);
     const { messageId } = await seedThread(db());
 
-    const seen = await request(asMember(), "PATCH", `/${messageId}`, { seen: true });
-    expect(seen.status).toBe(200);
-    const { flags } = (await seen.json()) as { flags: number };
-    expect(flags & Flag.SEEN).toBe(Flag.SEEN);
-
-    expect((await request(asMember(), "PATCH", `/${messageId}`, { trash: true })).status).toBe(403);
+    const refused = await Promise.all(
+      [{ seen: true }, { starred: true }, { trash: true }].map(async (patch) => {
+        const res = await request(asMember(), "PATCH", `/${messageId}`, patch);
+        return { status: res.status, body: await res.json() };
+      }),
+    );
+    for (const r of refused) {
+      expect(r).toEqual({
+        status: 403,
+        body: { error: "You don't have permission to do that.", code: "forbidden" },
+      });
+    }
     expect((await request(asMember(), "DELETE", `/${messageId}`)).status).toBe(403);
+    const row = await db().query.message.findFirst({ where: eq(message.id, messageId) });
+    expect(row!.flags & (Flag.SEEN | Flag.STARRED | Flag.TRASH)).toBe(0);
+  });
+
+  it("a WRITE member marks seen and stars", async () => {
+    await grantMember(db(), Perm.READ | Perm.WRITE);
+    const { messageId } = await seedThread(db());
+    const res = await request(asMember(), "PATCH", `/${messageId}`, { seen: true, starred: true });
+    expect(res.status).toBe(200);
+    const { flags } = (await res.json()) as { flags: number };
+    expect(flags & (Flag.SEEN | Flag.STARRED)).toBe(Flag.SEEN | Flag.STARRED);
   });
 
   it("403s a non-member on any message mutation", async () => {

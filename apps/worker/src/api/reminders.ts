@@ -40,7 +40,10 @@ export function remindersRoutes() {
           where: and(eq(message.id, body.messageId), eq(message.threadId, th.id)),
           columns: { id: true },
         });
-        if (!msg) throw new HTTPException(400, { message: "message is not in that thread" });
+        if (!msg)
+          throw new HTTPException(400, {
+            message: "That message isn't part of this conversation.",
+          });
       }
 
       // Snapshot the latest message's subject so the bell + push need no join.
@@ -66,7 +69,7 @@ export function remindersRoutes() {
           note: body.note ?? null,
         })
         .returning();
-      if (!row) throw new HTTPException(500, { message: "reminder insert failed" });
+      if (!row) throw new HTTPException(500, { message: "The reminder couldn't be saved." });
       return c.json({ reminder: serializeReminder(row) }, 201);
     })
 
@@ -111,6 +114,6 @@ async function requireOwnReminder(
     columns: { userId: true },
   });
   if (!row || row.userId !== userId) {
-    throw new HTTPException(404, { message: "reminder not found" });
+    throw new HTTPException(404, { message: "This reminder no longer exists." });
   }
 }

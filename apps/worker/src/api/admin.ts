@@ -6,14 +6,17 @@ import {
   mailboxSpamUsage,
   message,
   redirect,
+  systemConfig,
   user,
 } from "@cfmail/db/schema";
+import type { ApnsConfigDto } from "@cfmail/shared/responses";
 import {
   adminCreateMailbox,
   adminDeleteMailbox,
   createRedirect,
   createServiceMailbox,
   migrateMailbox,
+  setApnsConfig,
   updateMailboxSettings,
   updateRedirect,
   updateServiceMailbox,
@@ -21,10 +24,12 @@ import {
 import { aliasedTable, and, asc, count, desc, eq, inArray, max, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { APNS_CONFIG_KEY, type ApnsConfig, getApnsConfig, setConfig } from "../config.ts";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { wrapUnique } from "../errors.ts";
 import { randomToken } from "../lib/encoding.ts";
+import { APNS_TOKEN_KEY, importApnsKey } from "../mail/apns.ts";
 import { authorizeMailboxCreate } from "../mailbox-access.ts";
 import { markMailboxPurge } from "../mailbox-purge.ts";
 import { requireAdmin, requireUser } from "../middleware.ts";
@@ -82,11 +87,11 @@ export function adminRoutes() {
       const me = c.get("user")!;
       const body = c.req.valid("json");
       if (body.type === "temp") {
-        throw new HTTPException(400, { message: "temp mailboxes are created via /api/temp" });
+        throw new HTTPException(400, { message: "Temporary mailboxes are created separately." });
       }
       if (body.type === "service") {
         throw new HTTPException(400, {
-          message: "service mailboxes are created via /api/admin/service",
+          message: "Service mailboxes are created in their own section.",
         });
       }
 
@@ -94,7 +99,7 @@ export function adminRoutes() {
         where: eq(user.id, body.ownerUserId),
         columns: { id: true },
       });
-      if (!owner) throw new HTTPException(400, { message: "owner not found" });
+      if (!owner) throw new HTTPException(400, { message: "That owner doesn't exist." });
 
       // Admin bypasses the per-user grant; domain.allowedKinds is still enforced.
       await authorizeMailboxCreate(db, me, body.domainId, body.type);
@@ -110,7 +115,7 @@ export function adminRoutes() {
             type: body.type,
             ownerUserId: body.ownerUserId,
           }),
-        "address already in use",
+        "That address is already in use.",
       );
       return c.json({ id }, 201);
     })
@@ -126,7 +131,9 @@ export function adminRoutes() {
       });
       if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "temp")
-        throw new HTTPException(400, { message: "temp mailboxes cannot be migrated" });
+        throw new HTTPException(400, {
+          message: "Temporary mailboxes can't change owner or type.",
+        });
 
       const patch: { ownerUserId?: string; type?: "personal" | "group" } = {};
 
@@ -135,14 +142,14 @@ export function adminRoutes() {
           where: eq(user.id, body.ownerUserId),
           columns: { id: true },
         });
-        if (!owner) throw new HTTPException(400, { message: "owner not found" });
+        if (!owner) throw new HTTPException(400, { message: "That owner doesn't exist." });
         patch.ownerUserId = body.ownerUserId;
       }
 
       if (body.type !== undefined && body.type !== mb.type) {
         // Only the personal⇄group pair is interchangeable; service is key-driven.
         if (mb.type === "service")
-          throw new HTTPException(400, { message: "service mailboxes cannot change type" });
+          throw new HTTPException(400, { message: "Service mailboxes can't change type." });
         patch.type = body.type;
       }
 
@@ -219,7 +226,7 @@ export function adminRoutes() {
       });
       if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "temp")
-        throw new HTTPException(400, { message: "temp mailboxes are not editable" });
+        throw new HTTPException(400, { message: "Temporary mailboxes can't be edited." });
 
       const patch = buildPatch<typeof mailbox.$inferInsert>(body, {
         displayName: (v: string | null) => (v?.trim() ? v.trim() : null),
@@ -250,15 +257,16 @@ export function adminRoutes() {
       let target: { id: string; type: string } | undefined;
       if (body.redirectToMailboxId) {
         if (body.redirectToMailboxId === id) {
-          throw new HTTPException(400, { message: "cannot redirect a mailbox to itself" });
+          throw new HTTPException(400, { message: "A mailbox can't redirect to itself." });
         }
         target = await db.query.mailbox.findFirst({
           where: eq(mailbox.id, body.redirectToMailboxId),
           columns: { id: true, type: true },
         });
-        if (!target) throw new HTTPException(400, { message: "redirect target not found" });
+        if (!target)
+          throw new HTTPException(400, { message: "The redirect target doesn't exist." });
         if (target.type === "service") {
-          throw new HTTPException(400, { message: "service mailboxes cannot receive mail" });
+          throw new HTTPException(400, { message: "Service mailboxes can't receive mail." });
         }
       }
 
@@ -374,7 +382,7 @@ export function adminRoutes() {
             serviceKeyHash: keyHash,
             spamFilter: "off",
           }),
-        "address already in use",
+        "That address is already in use.",
       );
       return c.json({ id, key }, 201);
     })
@@ -470,9 +478,9 @@ export function adminRoutes() {
         where: eq(mailbox.id, body.targetMailboxId),
         columns: { id: true, type: true },
       });
-      if (!target) throw new HTTPException(400, { message: "redirect target not found" });
+      if (!target) throw new HTTPException(400, { message: "The redirect target doesn't exist." });
       if (target.type === "service") {
-        throw new HTTPException(400, { message: "service mailboxes cannot receive mail" });
+        throw new HTTPException(400, { message: "Service mailboxes can't receive mail." });
       }
 
       // A real mailbox at this address always wins in receive.ts — refuse to
@@ -486,7 +494,7 @@ export function adminRoutes() {
         ),
         columns: { id: true },
       });
-      if (clash) throw new HTTPException(409, { message: "a mailbox already owns this address" });
+      if (clash) throw new HTTPException(409, { message: "A mailbox already uses this address." });
 
       const id = crypto.randomUUID();
       await db
@@ -508,9 +516,9 @@ export function adminRoutes() {
         where: eq(mailbox.id, body.targetMailboxId),
         columns: { id: true, type: true },
       });
-      if (!target) throw new HTTPException(400, { message: "redirect target not found" });
+      if (!target) throw new HTTPException(400, { message: "The redirect target doesn't exist." });
       if (target.type === "service") {
-        throw new HTTPException(400, { message: "service mailboxes cannot receive mail" });
+        throw new HTTPException(400, { message: "Service mailboxes can't receive mail." });
       }
 
       const res = await db
@@ -527,7 +535,42 @@ export function adminRoutes() {
       const res = await db.delete(redirect).where(eq(redirect.id, id));
       if (res.meta.changes === 0) throw new HTTPException(404, { message: "Not found." });
       return c.body(null, 204);
+    })
+
+    // ─── APNs (iOS push) ──────────────────────────────────────────────────────
+    // The signing key is write-only: no route ever returns it.
+
+    .get("/apns", async (c) => c.json(apnsStatus(await getApnsConfig(dbFromCtx(c)))))
+
+    .put("/apns", validate("json", setApnsConfig), async (c) => {
+      const db = dbFromCtx(c);
+      const body = c.req.valid("json");
+      try {
+        await importApnsKey(body.keyP8);
+      } catch {
+        throw new HTTPException(400, { message: "That file isn't an APNs signing key (.p8)." });
+      }
+      // The stored provider token was signed with the old key.
+      await setConfig(db, APNS_CONFIG_KEY, JSON.stringify(body));
+      await db.delete(systemConfig).where(eq(systemConfig.key, APNS_TOKEN_KEY));
+      return c.json(apnsStatus(body));
+    })
+
+    .delete("/apns", async (c) => {
+      await dbFromCtx(c)
+        .delete(systemConfig)
+        .where(inArray(systemConfig.key, [APNS_CONFIG_KEY, APNS_TOKEN_KEY]));
+      return c.body(null, 204);
     });
 
   return r;
+}
+
+function apnsStatus(cfg: ApnsConfig | null): ApnsConfigDto {
+  return {
+    configured: cfg !== null,
+    keyId: cfg?.keyId ?? null,
+    teamId: cfg?.teamId ?? null,
+    bundleId: cfg?.bundleId ?? null,
+  };
 }

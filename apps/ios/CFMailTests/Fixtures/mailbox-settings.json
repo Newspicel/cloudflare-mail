@@ -1,0 +1,19 @@
+{
+  "aiFeatures": false,
+  "aiTokenCap": null,
+  "aiUsage": null,
+  "displayName": "Team",
+  "excludeFromAll": false,
+  "id": "mailbox-team",
+  "pgpAutoFetch": true,
+  "pgpConfigured": false,
+  "pgpFingerprint": null,
+  "pgpMode": "off",
+  "pgpPublicKey": null,
+  "replyTo": null,
+  "signature": null,
+  "spamAiTokenCap": null,
+  "spamFilter": "standard",
+  "spamUsage": null,
+  "type": "group"
+}

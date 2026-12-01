@@ -48,7 +48,7 @@ export function bootstrapRoutes() {
           .bind(accountId, userId, password),
       ]);
       if (!claim?.meta.changes) {
-        throw new HTTPException(409, { message: "already bootstrapped" });
+        throw new HTTPException(409, { message: "This server is already set up." });
       }
 
       // Sign the new admin in immediately so the SPA can redirect to /app.
@@ -77,7 +77,7 @@ export async function createUserWithPassword(
     columns: { id: true },
   });
   if (existing) {
-    throw new HTTPException(409, { message: "user exists" });
+    throw new HTTPException(409, { message: "An account with that email already exists." });
   }
   const userId = crypto.randomUUID();
   const password = await hashPassword(input.password);

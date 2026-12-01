@@ -8,19 +8,22 @@
 //     properly means X.509 chain validation against the BIMI CA set, which the
 //     Worker has no business attempting. The record's authority claim is stored
 //     and surfaced as *asserted*, never as verified.
-//   * It does not gate on DMARC. A logo is decoration, not a trust signal, and
-//     the reader already gets real provenance from the spam/auth banner. Nothing
-//     here should ever make a message look more trustworthy than it is.
+//   * It does not resolve trust. A logo is decoration, not a trust signal, and
+//     the reader already gets real provenance from the spam/auth banner. So a
+//     logo is only ever shown beside mail that passed DMARC (bimiSenders, and
+//     MessageDto.dmarcPass): it must not dress up mail that failed or skipped
+//     authentication.
 //
 // A lookup is a DNS query plus an HTTPS fetch, so results — including misses,
 // which are the overwhelming majority — are cached in D1 with a TTL.
 
 import type { DB } from "@cfmail/db";
-import { bimiLogo } from "@cfmail/db/schema";
-import { eq } from "drizzle-orm";
+import { bimiLogo, message } from "@cfmail/db/schema";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { safeRedirectFetch } from "../ssrf.ts";
 import { dohQuery } from "./dns.ts";
 import { registrableDomain } from "./dnsbl.ts";
+import { chunk } from "./thread-ops.ts";
 
 /** The BIMI draft caps a logo at 32 KB; refuse anything beyond that. */
 const MAX_SVG_BYTES = 32 * 1024;
@@ -282,4 +285,24 @@ export function normalizeDomain(input: string): string | null {
 export function domainOfAddress(address: string): string | null {
   const at = address.lastIndexOf("@");
   return at === -1 ? null : normalizeDomain(address.slice(at + 1));
+}
+
+/**
+ * Per thread, the lowercased From addresses whose every inbound message passed
+ * DMARC: the only senders a list row may show a brand logo for.
+ */
+export async function bimiSenders(db: DB, threadIds: string[]): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  const addr = sql<string>`lower(${message.fromAddr})`;
+  for (const part of chunk([...new Set(threadIds)])) {
+    // eslint-disable-next-line no-await-in-loop -- chunks bound D1 statement size
+    const rows = await db
+      .select({ threadId: message.threadId, addr })
+      .from(message)
+      .where(and(inArray(message.threadId, part), eq(message.direction, "in")))
+      .groupBy(message.threadId, addr)
+      .having(sql`min(coalesce(json_extract(${message.spamAuth}, '$.dmarc') = 'pass', 0)) = 1`);
+    for (const r of rows) out.set(r.threadId, [...(out.get(r.threadId) ?? []), r.addr]);
+  }
+  return out;
 }

@@ -1,0 +1,17 @@
+{
+  "user": {
+    "banExpires": null,
+    "banReason": null,
+    "banned": false,
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "email": "owner@example.com",
+    "emailVerified": true,
+    "id": "user-owner",
+    "image": null,
+    "name": "Owner",
+    "preferences": null,
+    "role": "admin",
+    "twoFactorEnabled": false,
+    "updatedAt": "2026-01-01T00:00:00.000Z"
+  }
+}

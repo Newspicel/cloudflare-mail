@@ -137,7 +137,7 @@ describe("verifyDqsKey", () => {
     stubDoh({ "2.0.0.127/zen": ["127.0.0.2"] });
     expect(await verifyDqsKey(KEY)).toEqual({
       ok: false,
-      error: "this key has no Content Data (DBL + ZRD) access",
+      error: "This key has no Content Data (DBL + ZRD) access.",
     });
   });
 });

@@ -7,7 +7,7 @@ import {
   message,
 } from "@cfmail/db/schema";
 import { Flag } from "@cfmail/shared/flags";
-import { Perm } from "@cfmail/shared/permissions";
+import { CHANGE_STATE, Perm } from "@cfmail/shared/permissions";
 import type { MessageBodyDto, SmartReplyDto, TrustSenderDto } from "@cfmail/shared/responses";
 import { createBlockRequest, sendMessage } from "@cfmail/shared/schemas";
 import { and, eq } from "drizzle-orm";
@@ -94,7 +94,7 @@ export function messagesRoutes() {
       const id = c.req.param("id");
       const patch = c.req.valid("json");
 
-      // The layer checks the finer bit: TRASH needs WRITE, seen/starred READ.
+      // The layer checks the finer bit: changing any flag needs WRITE.
       const { access } = await requireEntity(db, user.id, message, id, Perm.READ);
       const change = { add: 0, remove: 0 };
       for (const [on, bit] of [
@@ -119,8 +119,8 @@ export function messagesRoutes() {
       const user = c.get("user")!;
       const id = c.req.param("id");
 
-      // Deleting hides mail thread-wide and can't be undone — gate on WRITE.
-      const { access } = await requireEntity(db, user.id, message, id, Perm.WRITE);
+      // Deleting hides mail thread-wide and can't be undone — gate on READ and WRITE.
+      const { access } = await requireEntity(db, user.id, message, id, CHANGE_STATE);
       const { deletedThreadIds } = await deleteMessages(opsCtx(c), access, [id]);
       return c.json({ deleted: true, threadDeleted: deletedThreadIds.length > 0 });
     })
@@ -135,7 +135,7 @@ export function messagesRoutes() {
       // endpoint), so it needs WRITE — the same bar as sending from the mailbox.
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.WRITE);
       if (msg.direction !== "in")
-        throw new HTTPException(400, { message: "not an inbound message" });
+        throw new HTTPException(400, { message: "This only works on mail you received." });
       return c.json(await performUnsubscribe(c.env, db, user.id, msg));
     })
 
@@ -150,10 +150,11 @@ export function messagesRoutes() {
       const body = c.req.valid("json");
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.READ);
       if (msg.direction !== "in")
-        throw new HTTPException(400, { message: "not an inbound message" });
+        throw new HTTPException(400, { message: "This only works on mail you received." });
 
       const value = msg.fromAddr.trim().toLowerCase();
-      if (!value.includes("@")) throw new HTTPException(400, { message: "no sender address" });
+      if (!value.includes("@"))
+        throw new HTTPException(400, { message: "This message has no sender address." });
 
       // No-op if the sender is already blocked, or this reader already has a
       // pending request for them — keep the queue free of duplicates.
@@ -194,13 +195,14 @@ export function messagesRoutes() {
       const id = c.req.param("id");
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.READ);
       if (msg.direction !== "in")
-        throw new HTTPException(400, { message: "not an inbound message" });
+        throw new HTTPException(400, { message: "This only works on mail you received." });
 
       const mb = await db.query.mailbox.findFirst({
         where: (m) => eq(m.id, msg.mailboxId),
         columns: { aiFeatures: true, aiTokenCap: true },
       });
-      if (!mb?.aiFeatures) throw new HTTPException(403, { message: "AI features are off" });
+      if (!mb?.aiFeatures)
+        throw new HTTPException(403, { message: "AI features are turned off for this mailbox." });
 
       const suggestions = await generateSmartReply(
         c.env,
@@ -226,7 +228,8 @@ export function messagesRoutes() {
       // Decrypted plaintext for gateway-PGP mail; the ciphertext stays at
       // rawR2Key (served by /:id/raw).
       const served = await loadServedRaw(c.env, msg);
-      if (!served) throw new HTTPException(404, { message: "blob missing" });
+      if (!served)
+        throw new HTTPException(404, { message: "This message is no longer available." });
       const parsed = await parseMime(served);
 
       const atts = await db
@@ -285,7 +288,7 @@ export function messagesRoutes() {
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.MANAGE);
       const sender = msg.fromAddr.toLowerCase();
       if (msg.direction !== "in") {
-        throw new HTTPException(400, { message: "not an inbound message" });
+        throw new HTTPException(400, { message: "This only works on mail you received." });
       }
 
       // Read the stored raw once: used both to extract an embedded key and to
@@ -319,7 +322,8 @@ export function messagesRoutes() {
         info = await fetchWkdKey(sender);
         source = "wkd";
       }
-      if (!info) throw new HTTPException(404, { message: "no public key found for this sender" });
+      if (!info)
+        throw new HTTPException(404, { message: "No public key was found for this sender." });
 
       // Save (or replace, for a rotated key). Auto-discovered → unverified; the
       // owner can confirm the fingerprint in settings.
@@ -386,10 +390,11 @@ export function messagesRoutes() {
       await enforceRateLimit(db, "proxy-image", user.id, 300, 60_000);
       const encoded = c.req.query("u");
       const sig = c.req.query("s");
-      if (!encoded || !sig) throw new HTTPException(400, { message: "missing params" });
+      if (!encoded || !sig)
+        throw new HTTPException(400, { message: "This image link is incomplete." });
       const secret = await getOrCreateAuthSecret(db);
       const url = await verifyProxyUrl(secret, encoded, sig);
-      if (!url) throw new HTTPException(403, { message: "bad signature" });
+      if (!url) throw new HTTPException(403, { message: "This image link isn't valid." });
 
       // Manual redirect following: every hop is re-checked against the SSRF
       // guard, so an attacker host can't 302 us at an internal address.
@@ -407,22 +412,28 @@ export function messagesRoutes() {
           signal: abort.signal,
         });
       } catch {
-        if (abort.signal.aborted) throw new HTTPException(504, { message: "upstream timeout" });
-        throw new HTTPException(502, { message: "fetch failed" });
+        if (abort.signal.aborted)
+          throw new HTTPException(504, { message: "The image server took too long to answer." });
+        throw new HTTPException(502, { message: "The image couldn't be loaded." });
       } finally {
         clearTimeout(timer);
       }
-      if ("blocked" in result) throw new HTTPException(403, { message: result.reason });
+      if ("blocked" in result) {
+        throw new HTTPException(403, { message: "That image address isn't allowed." });
+      }
       const upstream = result;
-      if (!upstream.ok || !upstream.body) throw new HTTPException(502, { message: "fetch failed" });
+      if (!upstream.ok || !upstream.body)
+        throw new HTTPException(502, { message: "The image couldn't be loaded." });
       const contentType = upstream.headers.get("content-type") ?? "";
       if (!contentType.startsWith("image/"))
-        throw new HTTPException(415, { message: "not an image" });
+        throw new HTTPException(415, { message: "That link doesn't point to an image." });
       // A present-and-oversized declared length 413s early; an absent or garbage
       // header falls through to the streaming cap below.
       const declared = upstream.headers.get("content-length");
       if (declared !== null && Number(declared) > MAX_IMAGE_BYTES) {
-        throw new HTTPException(413, { message: "too large" });
+        throw new HTTPException(413, {
+          message: `The image is larger than ${MAX_IMAGE_BYTES / (1024 * 1024)} MB.`,
+        });
       }
 
       // Cap the stream too — a chunked response can omit content-length.
@@ -454,7 +465,7 @@ export function messagesRoutes() {
       const msg = await requireEntityAccess(db, user.id, message, id, Perm.READ);
       if (!msg.rawR2Key) throw new HTTPException(404, { message: "Not found." });
       const obj = await c.env.BLOBS.get(msg.rawR2Key);
-      if (!obj) throw new HTTPException(404, { message: "blob missing" });
+      if (!obj) throw new HTTPException(404, { message: "This message is no longer available." });
       const headers: Record<string, string> = { "content-type": "message/rfc822" };
       // `?download` forces a save (Export) with a subject-derived filename;
       // otherwise the bytes are served inline for in-app viewing.
@@ -480,7 +491,8 @@ export function messagesRoutes() {
       });
       if (!att) throw new HTTPException(404, { message: "Not found." });
       const obj = await c.env.BLOBS.get(att.r2Key);
-      if (!obj) throw new HTTPException(404, { message: "blob missing" });
+      if (!obj)
+        throw new HTTPException(404, { message: "That attachment is no longer available." });
 
       const headers: Record<string, string> = {
         "content-type": att.contentType,

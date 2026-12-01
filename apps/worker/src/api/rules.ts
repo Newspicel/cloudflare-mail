@@ -37,7 +37,7 @@ export function rulesRoutes() {
       const db = dbFromCtx(c);
       const user = c.get("user")!;
       const mailboxId = c.req.query("mailboxId");
-      if (!mailboxId) throw new HTTPException(400, { message: "mailboxId required" });
+      if (!mailboxId) throw new HTTPException(400, { message: "Choose a mailbox." });
       await requirePerm(db, user.id, mailboxId, Perm.READ);
       const rows = await db
         .select()
@@ -71,7 +71,7 @@ export function rulesRoutes() {
             priority,
             enabled: body.enabled ?? undefined,
           }),
-        "a rule with that name already exists",
+        "A rule with that name already exists.",
       );
       return c.json({ id }, 201);
     })
@@ -107,7 +107,7 @@ export function rulesRoutes() {
       if (Object.keys(patch).length === 0) return c.json({ ok: true });
       await wrapUnique(
         () => db.update(rule).set(patch).where(eq(rule.id, id)),
-        "a rule with that name already exists",
+        "A rule with that name already exists.",
       );
       return c.json({ ok: true });
     })
@@ -164,7 +164,7 @@ export function rulesRoutes() {
             priority,
             enabled: src.enabled,
           }),
-        "a rule with that name already exists",
+        "A rule with that name already exists.",
       );
       return c.json(
         { id: newId, strippedLabels, strippedFolder } satisfies RuleCloneResultDto,
@@ -200,7 +200,7 @@ async function assertTargets(
 ): Promise<void> {
   const mine = await ownFolders(db, userId, t.folderIds);
   if (t.folderIds.some((f) => !mine.has(f))) {
-    throw new HTTPException(400, { message: "moveFolder must target one of your folders" });
+    throw new HTTPException(400, { message: "Choose one of your own folders to move mail into." });
   }
   if (t.labelIds.length === 0) return;
   const found = await db
@@ -208,7 +208,7 @@ async function assertTargets(
     .from(label)
     .where(and(eq(label.mailboxId, mailboxId), inArray(label.id, t.labelIds)));
   if (found.length !== t.labelIds.length) {
-    throw new HTTPException(400, { message: "applyLabel must target a label of this mailbox" });
+    throw new HTTPException(400, { message: "Choose a label of this mailbox to apply." });
   }
 }
 

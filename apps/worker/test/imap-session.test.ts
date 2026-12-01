@@ -12,12 +12,16 @@ import { Flag } from "@cfmail/shared/flags";
 import { Perm } from "@cfmail/shared/permissions";
 import { eq, inArray } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { hashAppPassword } from "../src/app-passwords.ts";
 import { broadcastToUsers } from "../src/hub.ts";
-import { ImapSession } from "../src/imap/session.ts";
 import { backfillRfc822Size } from "../src/imap/store.ts";
 import { ingestRaw } from "../src/mail/ingest.ts";
 import { applyMigrationsOnce, db, e, resetDb } from "./support/app.ts";
+import {
+  IMAP_ADDRESS as ADDRESS,
+  ImapClient,
+  issueAppPassword,
+  IMAP_PASSWORD as PASSWORD,
+} from "./support/imap.ts";
 import {
   grantMember,
   MAILBOX_ID,
@@ -29,9 +33,6 @@ import {
 } from "./support/seed.ts";
 
 const enc = new TextEncoder();
-const dec = new TextDecoder();
-const ADDRESS = "team@example.com";
-const PASSWORD = "abcde-fghjk-mnpqr-stuvw";
 // A distinct secret per user: both rows are login candidates for the mailbox
 // address, so sharing one secret would authenticate whichever row is found first.
 const MEMBER_PASSWORD = "22222-33333-44444-55555";
@@ -75,110 +76,11 @@ async function ingest(
   });
 }
 
-// A scripted IMAP client over an in-memory socket pair.
-class Client {
-  private readonly toServer: WritableStreamDefaultWriter<Uint8Array>;
-  private readonly fromServer: ReadableStreamDefaultReader<Uint8Array>;
-  private buf = "";
-  private n = 0;
-  readonly done: Promise<void>;
-
-  constructor() {
-    const c2s = new TransformStream<Uint8Array, Uint8Array>();
-    const s2c = new TransformStream<Uint8Array, Uint8Array>();
-    this.toServer = c2s.writable.getWriter();
-    this.fromServer = s2c.readable.getReader();
-    const session = new ImapSession(
-      { readable: c2s.readable, writable: s2c.writable, close: () => {} },
-      e,
-      db(),
-      "127.0.0.1",
-    );
-    this.done = session.run();
-  }
-
-  async write(s: string): Promise<void> {
-    await this.toServer.write(enc.encode(s));
-  }
-
-  // Read until a line satisfies `until`; returns every line seen.
-  async readUntil(until: (line: string) => boolean, timeoutMs = 5000): Promise<string[]> {
-    const lines: string[] = [];
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      const nl = this.buf.indexOf("\r\n");
-      if (nl !== -1) {
-        const line = this.buf.slice(0, nl);
-        this.buf = this.buf.slice(nl + 2);
-        lines.push(line);
-        if (until(line)) return lines;
-        continue;
-      }
-      const left = deadline - Date.now();
-      if (left <= 0) throw new Error(`timeout; got:\n${lines.join("\n")}\n<buf>${this.buf}`);
-      const timer = new Promise<null>((r) => setTimeout(() => r(null), left));
-      const res = await Promise.race([this.fromServer.read(), timer]);
-      if (res === null) throw new Error(`timeout; got:\n${lines.join("\n")}`);
-      if (res.done) throw new Error(`closed; got:\n${lines.join("\n")}`);
-      this.buf += dec.decode(res.value, { stream: true });
-    }
-  }
-
-  greeting(): Promise<string[]> {
-    return this.readUntil((l) => l.startsWith("* OK"));
-  }
-
-  // Send a command and collect everything up to its tagged reply.
-  async cmd(line: string): Promise<{ tag: string; lines: string[]; status: string; last: string }> {
-    const tag = `A${++this.n}`;
-    await this.write(`${tag} ${line}\r\n`);
-    const lines = await this.readUntil((l) => l.startsWith(`${tag} `));
-    const last = lines[lines.length - 1]!;
-    return { tag, lines, status: last.split(" ")[1]!, last };
-  }
-
-  async ok(line: string): Promise<string[]> {
-    const r = await this.cmd(line);
-    expect(r.last, r.lines.join("\n")).toMatch(new RegExp(`^${r.tag} OK`));
-    return r.lines;
-  }
-
-  async login(user = ADDRESS, pass = PASSWORD): Promise<void> {
-    await this.greeting();
-    await this.ok(`LOGIN "${user}" "${pass}"`);
-  }
-
-  // Signal EOF and drop the response side: the server's read loop ends, so the
-  // session tears itself down. Sending LOGOUT here would block forever once the
-  // session has already exited (nothing drains the pipe).
-  async close(): Promise<void> {
-    await this.toServer.close().catch(() => undefined);
-    await this.fromServer.cancel().catch(() => undefined);
-    await this.done;
-  }
-}
-
-let clients: Client[] = [];
-function connect(): Client {
-  const c = new Client();
+let clients: ImapClient[] = [];
+function connect(): ImapClient {
+  const c = new ImapClient();
   clients.push(c);
   return c;
-}
-
-async function issuePassword(
-  userId: string,
-  password = PASSWORD,
-  mailboxId = MAILBOX_ID,
-): Promise<void> {
-  await db()
-    .insert(appPassword)
-    .values({
-      id: crypto.randomUUID(),
-      userId,
-      mailboxId,
-      name: "test",
-      hash: await hashAppPassword(password),
-    });
 }
 
 function literalBody(lines: string[], from: number): string {
@@ -195,7 +97,7 @@ beforeAll(applyMigrationsOnce);
 beforeEach(async () => {
   await resetDb();
   await seedBase(db());
-  await issuePassword(OWNER_ID);
+  await issueAppPassword(OWNER_ID);
 });
 afterEach(async () => {
   const cs = clients;
@@ -232,7 +134,7 @@ describe("authentication", () => {
   });
 
   it("refuses a password whose mailbox access was revoked", async () => {
-    await issuePassword(MEMBER_ID, MEMBER_PASSWORD);
+    await issueAppPassword(MEMBER_ID, MEMBER_PASSWORD);
     // Never granted membership → the password verifies but RBAC says no.
     const c = connect();
     await c.greeting();
@@ -275,7 +177,7 @@ describe("folders", () => {
 
   it("DELETE of a folder wakes every mailbox whose threads it held", async () => {
     const otherPassword = "33333-44444-55555-66666";
-    await issuePassword(OWNER_ID, otherPassword, OTHER_MAILBOX_ID);
+    await issueAppPassword(OWNER_ID, otherPassword, OTHER_MAILBOX_ID);
     const { threadId } = await seedThread(db(), OTHER_MAILBOX_ID);
     const a = connect();
     await a.login();
@@ -717,24 +619,76 @@ describe("imap contract details", () => {
 });
 
 describe("rbac", () => {
-  it("lets a read-only member read and flag but not trash or append", async () => {
+  it("selects read-only for a read-only member: no flags, no implicit \\Seen, no append", async () => {
     await grantMember(db(), Perm.READ);
-    await issuePassword(MEMBER_ID, MEMBER_PASSWORD);
-    await ingest({ subject: "shared" });
+    await issueAppPassword(MEMBER_ID, MEMBER_PASSWORD);
+    const { messageId } = await ingest({ subject: "shared" });
     const c = connect();
     await c.login(ADDRESS, MEMBER_PASSWORD);
-    await c.ok("SELECT INBOX");
-    await c.ok("STORE 1 +FLAGS (\\Seen)");
+    const sel = await c.ok("SELECT INBOX");
+    expect(sel).toContain("* OK [PERMANENTFLAGS ()] Read-only mailbox");
+    expect(sel[sel.length - 1]).toMatch(/OK \[READ-ONLY\] SELECT completed$/);
+    for (const flag of ["\\Seen", "\\Flagged", "\\Deleted"]) {
+      expect((await c.cmd(`STORE 1 +FLAGS (${flag})`)).last).toMatch(
+        /NO \[READ-ONLY\] Mailbox is read-only/,
+      );
+    }
+    const fetched = await c.ok("FETCH 1 (FLAGS BODY[])");
+    expect(fetched.some((l) => l.includes("\\Seen"))).toBe(false);
+    const row = await db().query.message.findFirst({ where: eq(message.id, messageId) });
+    expect(row!.flags & (Flag.SEEN | Flag.STARRED | Flag.DELETED)).toBe(0);
     expect((await c.cmd("UID MOVE 1 Trash")).last).toMatch(/NO \[NOPERM\]/);
-    await c.ok("STORE 1 +FLAGS (\\Deleted)");
-    expect((await c.cmd("EXPUNGE")).last).toMatch(/NO \[NOPERM\]/);
+    expect((await c.cmd("UID MOVE 1 Spam")).last).toMatch(/NO \[NOPERM\]/);
+    expect((await c.cmd("EXPUNGE")).last).toMatch(/NO \[READ-ONLY\]/);
     const raw = new TextDecoder().decode(eml({ subject: "nope" }));
     expect((await c.cmd(`APPEND INBOX {${enc.encode(raw).length}+}\r\n${raw}`)).last).toMatch(
       /NO \[NOPERM\]/,
     );
-    // Filing into their own folder is personal organization — allowed.
+  });
+
+  it("lets a read-only member file into their own folders and back: filing is personal", async () => {
+    await grantMember(db(), Perm.READ);
+    await issueAppPassword(MEMBER_ID, MEMBER_PASSWORD);
+    const { messageId, threadId } = await ingest({ subject: "shared" });
+    const c = connect();
+    await c.login(ADDRESS, MEMBER_PASSWORD);
     await c.ok('CREATE "Mine"');
+    await c.ok("SELECT INBOX");
     await c.ok("UID MOVE 1 Mine");
+    const filed = await db().query.threadFolder.findFirst({
+      where: eq(threadFolder.threadId, threadId),
+    });
+    expect(filed?.userId).toBe(MEMBER_ID);
+    await c.ok("SELECT Mine");
+    expect((await c.cmd("UID MOVE 1 Trash")).last).toMatch(/NO \[NOPERM\]/);
+    await c.ok("UID MOVE 1 INBOX");
+    expect(await db().query.threadFolder.findMany()).toHaveLength(0);
+    const row = await db().query.message.findFirst({ where: eq(message.id, messageId) });
+    expect(row!.flags).toBe(0);
+    expect((await db().query.thread.findFirst())!.trashed).toBe(false);
+  });
+
+  it("refuses MOVE in a mailbox opened with EXAMINE, even with WRITE", async () => {
+    await ingest({ subject: "shared" });
+    const c = connect();
+    await c.login();
+    await c.ok('CREATE "Mine"');
+    await c.ok("EXAMINE INBOX");
+    expect((await c.cmd("UID MOVE 1 Mine")).last).toMatch(/NO \[READ-ONLY\]/);
+    expect(await db().query.threadFolder.findMany()).toHaveLength(0);
+  });
+
+  it("selects read-write for a member with WRITE, who may set \\Seen", async () => {
+    await grantMember(db(), Perm.READ | Perm.WRITE);
+    await issueAppPassword(MEMBER_ID, MEMBER_PASSWORD);
+    const { messageId } = await ingest({ subject: "shared" });
+    const c = connect();
+    await c.login(ADDRESS, MEMBER_PASSWORD);
+    const sel = await c.ok("SELECT INBOX");
+    expect(sel[sel.length - 1]).toMatch(/OK \[READ-WRITE\] SELECT completed$/);
+    await c.ok("STORE 1 +FLAGS (\\Seen)");
+    const row = await db().query.message.findFirst({ where: eq(message.id, messageId) });
+    expect(row!.flags & Flag.SEEN).toBe(Flag.SEEN);
   });
 });
 
@@ -775,7 +729,7 @@ describe("access re-checks", () => {
 
   it("adopts a WRITE downgrade, then ends the session when the share is removed", async () => {
     await grantMember(db(), Perm.READ | Perm.WRITE);
-    await issuePassword(MEMBER_ID, MEMBER_PASSWORD);
+    await issueAppPassword(MEMBER_ID, MEMBER_PASSWORD);
     await ingest({ subject: "shared" });
     const c = connect();
     await c.login(ADDRESS, MEMBER_PASSWORD);
@@ -783,6 +737,8 @@ describe("access re-checks", () => {
     await db().update(mailboxMember).set({ perms: Perm.READ });
     await later(async () => {
       expect((await c.cmd("UID MOVE 1 Trash")).last).toMatch(/NO \[NOPERM\]/);
+      await c.ok("FETCH 1 BODY[]");
+      expect((await db().query.message.findMany())[0]!.flags & Flag.SEEN).toBe(0);
     });
     // Inside IDLE no command arrives; the wake-up re-checks instead.
     await c.write("A9 IDLE\r\n");

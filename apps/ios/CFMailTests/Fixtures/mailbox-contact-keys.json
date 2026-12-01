@@ -1,0 +1,13 @@
+{
+  "keys": [
+    {
+      "createdAt": "2025-01-03T00:00:00.000Z",
+      "email": "alice@elsewhere.test",
+      "expiresAt": null,
+      "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567",
+      "id": "contact-key-1",
+      "source": "import",
+      "verified": false
+    }
+  ]
+}

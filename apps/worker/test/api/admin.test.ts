@@ -1,8 +1,10 @@
-import { domain, mailbox, redirect } from "@cfmail/db/schema";
+import { domain, mailbox, redirect, systemConfig } from "@cfmail/db/schema";
 import { ALL_MAILBOX_KINDS } from "@cfmail/shared/permissions";
 import { eq } from "drizzle-orm";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { adminRoutes } from "../../src/api/admin.ts";
+import { APNS_CONFIG_KEY } from "../../src/config.ts";
+import { makeP8 } from "../support/apns.ts";
 import { applyMigrationsOnce, db, mountApp, request, resetDb } from "../support/app.ts";
 import {
   admin,
@@ -504,5 +506,80 @@ describe("admin redirects", () => {
     expect(res.status).toBe(204);
     const rd = await db().query.redirect.findFirst({ where: eq(redirect.id, id) });
     expect(rd).toBeUndefined();
+  });
+});
+
+describe("admin — APNs config", () => {
+  const ids = { keyId: "abc123defg", teamId: "team123456", bundleId: "dev.newspicel.cfmail" };
+  const unset = { configured: false, keyId: null, teamId: null, bundleId: null };
+  const set = {
+    configured: true,
+    keyId: "ABC123DEFG",
+    teamId: "TEAM123456",
+    bundleId: ids.bundleId,
+  };
+
+  afterEach(async () => {
+    await db().delete(systemConfig).where(eq(systemConfig.key, APNS_CONFIG_KEY));
+  });
+
+  it("stores the key and answers with ids only, never the key", async () => {
+    const { pem } = await makeP8();
+    expect(await (await request(asAdmin(), "GET", "/apns")).json()).toEqual(unset);
+
+    const put = await request(asAdmin(), "PUT", "/apns", { keyP8: pem, ...ids });
+    expect(put.status).toBe(200);
+    const putText = await put.text();
+    expect(JSON.parse(putText)).toEqual(set);
+    expect(putText).not.toContain("PRIVATE KEY");
+
+    const get = await request(asAdmin(), "GET", "/apns");
+    const getText = await get.text();
+    expect(JSON.parse(getText)).toEqual(set);
+    expect(getText).not.toContain("PRIVATE KEY");
+
+    const row = await db().query.systemConfig.findFirst({
+      where: eq(systemConfig.key, APNS_CONFIG_KEY),
+    });
+    expect(JSON.parse(row!.value)).toEqual({
+      keyP8: pem,
+      keyId: set.keyId,
+      teamId: set.teamId,
+      bundleId: set.bundleId,
+    });
+  });
+
+  it("rejects a key that isn't a P-256 signing key", async () => {
+    const { pem } = await makeP8("P-384");
+    const res = await request(asAdmin(), "PUT", "/apns", { keyP8: pem, ...ids });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error: "That file isn't an APNs signing key (.p8).",
+      code: "bad_request",
+    });
+    expect(
+      await db().query.systemConfig.findFirst({ where: eq(systemConfig.key, APNS_CONFIG_KEY) }),
+    ).toBeUndefined();
+  });
+
+  it("400s a body that isn't a PEM", async () => {
+    const res = await request(asAdmin(), "PUT", "/apns", { keyP8: "nope", ...ids });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe(
+      "Signing key (.p8): expected a .p8 key.",
+    );
+  });
+
+  it("removes the config", async () => {
+    const { pem } = await makeP8();
+    await request(asAdmin(), "PUT", "/apns", { keyP8: pem, ...ids });
+    const del = await request(asAdmin(), "DELETE", "/apns");
+    expect(del.status).toBe(204);
+    expect(await (await request(asAdmin(), "GET", "/apns")).json()).toEqual(unset);
+  });
+
+  it("is admin-only", async () => {
+    const res = await request(mountApp(adminRoutes, owner), "GET", "/apns");
+    expect(res.status).toBe(403);
   });
 });

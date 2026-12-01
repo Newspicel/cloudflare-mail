@@ -281,6 +281,28 @@ describe("thread counts", () => {
     expect(res.status).toBe(403);
   });
 
+  it("gives a send-only (WRITE) member their drafts count and no thread counts", async () => {
+    await grantMember(db(), Perm.WRITE);
+    await seedMsgThread(db(), { direction: "in", unreadCount: 1 });
+    await db()
+      .insert(draft)
+      .values({ id: "draft-send-only", mailboxId: MAILBOX_ID, userId: member.id });
+    const res = await request(asMember(), "GET", `/counts?mailboxId=${MAILBOX_ID}`);
+    expect(res.status).toBe(200);
+    const { counts } = (await res.json()) as {
+      counts: Record<string, { total: number; unread: number }>;
+    };
+    expect(counts.drafts).toEqual({ total: 1, unread: 0 });
+    expect(counts.inbox).toEqual({ total: 0, unread: 0 });
+    expect(counts.all).toEqual({ total: 0, unread: 0 });
+  });
+
+  it("forbids a member holding neither READ nor WRITE (403)", async () => {
+    await grantMember(db(), Perm.MANAGE);
+    const res = await request(asMember(), "GET", `/counts?mailboxId=${MAILBOX_ID}`);
+    expect(res.status).toBe(403);
+  });
+
   it("reports per-folder badge counts", async () => {
     await seedMsgThread(db(), { direction: "in", unreadCount: 1 });
     await seedMsgThread(db(), { direction: "out" });

@@ -1,4 +1,5 @@
 import { attachment, message } from "@cfmail/db/schema";
+import { ATTACHMENT_LIMITS } from "@cfmail/shared/limits";
 import { Perm } from "@cfmail/shared/permissions";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
@@ -18,9 +19,12 @@ export function attachmentsRoutes() {
       const filename = decodeFilename(c.req.header("x-filename"));
 
       const body = await c.req.raw.arrayBuffer();
-      if (!body.byteLength) throw new HTTPException(400, { message: "empty" });
-      if (body.byteLength > 25 * 1024 * 1024)
-        throw new HTTPException(413, { message: "too large" });
+      if (!body.byteLength) throw new HTTPException(400, { message: "The file is empty." });
+      if (body.byteLength > ATTACHMENT_LIMITS.maxFileBytes) {
+        throw new HTTPException(413, {
+          message: `A file can be at most ${ATTACHMENT_LIMITS.maxFileBytes / (1024 * 1024)} MB.`,
+        });
+      }
 
       const key = `draft/${user.id}/${crypto.randomUUID()}-${sanitize(filename)}`;
       await c.env.BLOBS.put(key, body, { httpMetadata: { contentType } });
@@ -41,7 +45,7 @@ export function attachmentsRoutes() {
       if (!obj) throw new HTTPException(404, { message: "Not found." });
       const type = obj.httpMetadata?.contentType ?? "";
       if (!/^image\/(png|jpeg|gif|webp|avif)$/i.test(type)) {
-        throw new HTTPException(415, { message: "unsupported" });
+        throw new HTTPException(415, { message: "Only images can be previewed." });
       }
       return new Response(obj.body, {
         headers: {
@@ -74,7 +78,8 @@ export function attachmentsRoutes() {
 
       await requirePerm(db, user.id, row.mailboxId, Perm.READ);
       const obj = await c.env.BLOBS.get(row.r2Key);
-      if (!obj) throw new HTTPException(404, { message: "blob missing" });
+      if (!obj)
+        throw new HTTPException(404, { message: "That attachment is no longer available." });
       return new Response(obj.body, { headers: attachmentHeaders(row.contentType, row.filename) });
     });
 

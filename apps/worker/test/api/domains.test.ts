@@ -151,7 +151,10 @@ describe("domains", () => {
   it("409s adding a domain that already exists, whatever its case", async () => {
     const res = await request(asAdmin(), "POST", "/", { name: "EXAMPLE.com" });
     expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ error: "domain already exists", code: "conflict" });
+    expect(await res.json()).toMatchObject({
+      error: "That domain has already been added.",
+      code: "conflict",
+    });
   });
 
   it("creates a domain with an explicit allowedKinds bitfield", async () => {

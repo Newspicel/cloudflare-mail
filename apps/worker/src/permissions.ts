@@ -1,6 +1,6 @@
 import type { DB } from "@cfmail/db";
 import { mailbox, mailboxMember } from "@cfmail/db/schema";
-import { ALL_PERMS, has, Perm, type PermBit } from "@cfmail/shared/permissions";
+import { ALL_PERMS, has, Perm } from "@cfmail/shared/permissions";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import type { SQLiteColumn, SQLiteTable } from "drizzle-orm/sqlite-core";
 import { AppError } from "./errors.ts";
@@ -125,7 +125,7 @@ export async function requirePerm(
   db: DB,
   userId: string,
   mailboxId: string,
-  bit: PermBit,
+  bit: number,
 ): Promise<MailboxAccess> {
   const access = await resolveAccess(db, userId, mailboxId);
   if (!access || !has(access.perms, bit)) {
@@ -147,7 +147,7 @@ export async function requireEntity<
   userId: string,
   table: T,
   id: string,
-  bit: PermBit,
+  bit: number,
 ): Promise<{ row: T["$inferSelect"]; access: MailboxAccess }> {
   const rows = await db.select().from(table).where(eq(table.id, id)).limit(1);
   const row = rows[0] as T["$inferSelect"] | undefined;
@@ -158,7 +158,7 @@ export async function requireEntity<
 
 export async function requireEntityAccess<
   T extends SQLiteTable & { id: SQLiteColumn; mailboxId: SQLiteColumn },
->(db: DB, userId: string, table: T, id: string, bit: PermBit): Promise<T["$inferSelect"]> {
+>(db: DB, userId: string, table: T, id: string, bit: number): Promise<T["$inferSelect"]> {
   return (await requireEntity(db, userId, table, id, bit)).row;
 }
 

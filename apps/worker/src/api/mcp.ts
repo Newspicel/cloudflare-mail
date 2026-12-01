@@ -20,11 +20,12 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { baseUrlFromRequest, mcpEnabled, mcpResource } from "../auth.ts";
 import { authFromCtx } from "../auth-ctx.ts";
-import { dbFromCtx } from "../db.ts";
-import type { AppBindings, Env } from "../env.ts";
+import type { AppBindings } from "../env.ts";
 import { AppError } from "../errors.ts";
+import type { OpsCtx } from "../mail/thread-ops.ts";
 import { type McpCaller, resolveTarget } from "../mcp/store.ts";
 import { describeTools, TOOLS_BY_NAME } from "../mcp/tools.ts";
+import { opsCtx } from "./util.ts";
 
 // The spec revision this server implements. A client that asks for a different
 // one is answered with ours; per spec it then either adapts or disconnects.
@@ -54,7 +55,7 @@ export function mcpRoutes() {
       .post("/", async (c) => {
         const base = baseUrlFromRequest(c.req.raw);
         if (!mcpEnabled(base)) throw new HTTPException(404, { message: "MCP needs HTTPS" });
-        const db = dbFromCtx(c);
+        const ops = opsCtx(c);
         const auth = await authFromCtx(c);
         const resource = mcpResource(base);
 
@@ -64,7 +65,7 @@ export function mcpRoutes() {
         const handle = requireMcpAuth(
           auth,
           async (req, claims) => {
-            const caller = await authorize(db, req, claims);
+            const caller = await authorize(ops.db, req, claims);
 
             let body: unknown;
             try {
@@ -79,12 +80,12 @@ export function mcpRoutes() {
               if (body.length === 0) {
                 return c.json(errorFor(null, Code.invalidRequest, "empty batch"), 400);
               }
-              const out = await Promise.all(body.map((m) => handleMessage(c.env, db, caller, m)));
+              const out = await Promise.all(body.map((m) => handleMessage(ops, caller, m)));
               const replies = out.filter((r) => r !== null);
               return replies.length === 0 ? c.body(null, 202) : c.json(replies);
             }
 
-            const reply = await handleMessage(c.env, db, caller, body);
+            const reply = await handleMessage(ops, caller, body);
             return reply === null ? c.body(null, 202) : c.json(reply);
           },
           { resource },
@@ -95,10 +96,10 @@ export function mcpRoutes() {
       // Stateless: there is no long-lived stream to attach to and no session to
       // delete. Both are optional in the spec, so say so rather than 404.
       .get("/", () => {
-        throw new HTTPException(405, { message: "this MCP server does not stream" });
+        throw new HTTPException(405, { message: "This MCP server doesn't stream." });
       })
       .delete("/", () => {
-        throw new HTTPException(405, { message: "this MCP server is stateless" });
+        throw new HTTPException(405, { message: "This MCP server is stateless." });
       })
   );
 }
@@ -107,7 +108,7 @@ export function mcpRoutes() {
 
 type RpcReply = Record<string, unknown> | null;
 
-async function handleMessage(env: Env, db: DB, caller: McpCaller, raw: unknown): Promise<RpcReply> {
+async function handleMessage(ops: OpsCtx, caller: McpCaller, raw: unknown): Promise<RpcReply> {
   const parsed = rpcRequest.safeParse(raw);
   if (!parsed.success) {
     const id = idOf(raw);
@@ -118,7 +119,7 @@ async function handleMessage(env: Env, db: DB, caller: McpCaller, raw: unknown):
   const isNotification = msg.id === undefined;
 
   try {
-    const result = await dispatch(env, db, caller, msg);
+    const result = await dispatch(ops, caller, msg);
     if (isNotification) return null;
     return { jsonrpc: "2.0", id: msg.id ?? null, result };
   } catch (err) {
@@ -129,7 +130,7 @@ async function handleMessage(env: Env, db: DB, caller: McpCaller, raw: unknown):
   }
 }
 
-async function dispatch(env: Env, db: DB, caller: McpCaller, msg: RpcRequest): Promise<unknown> {
+async function dispatch(ops: OpsCtx, caller: McpCaller, msg: RpcRequest): Promise<unknown> {
   switch (msg.method) {
     case "initialize":
       return {
@@ -151,7 +152,7 @@ async function dispatch(env: Env, db: DB, caller: McpCaller, msg: RpcRequest): P
       return { tools: describeTools() };
 
     case "tools/call":
-      return callTool(env, db, caller, msg.params);
+      return callTool(ops, caller, msg.params);
 
     default:
       throw new RpcError(Code.methodNotFound, `unknown method: ${msg.method}`);
@@ -163,7 +164,7 @@ const callParams = z.object({
   arguments: z.unknown().optional(),
 });
 
-async function callTool(env: Env, db: DB, caller: McpCaller, params: unknown): Promise<unknown> {
+async function callTool(ops: OpsCtx, caller: McpCaller, params: unknown): Promise<unknown> {
   const p = callParams.safeParse(params);
   if (!p.success) throw new RpcError(Code.invalidParams, "tools/call needs a tool name");
 
@@ -182,12 +183,12 @@ async function callTool(env: Env, db: DB, caller: McpCaller, params: unknown): P
     // mailboxes this user holds tool.perm on, re-read for this request, so a
     // membership revoked a second ago already fails here.
     const mailboxes = await resolveTarget(
-      db,
+      ops.db,
       caller.userId,
       tool.target(args.data as never),
       tool.perm,
     );
-    const data = await tool.run(env, db, mailboxes, args.data as never);
+    const data = await tool.run(ops, mailboxes, args.data as never);
     return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
   } catch (err) {
     // A failure inside a tool is the model's problem to work around, not a

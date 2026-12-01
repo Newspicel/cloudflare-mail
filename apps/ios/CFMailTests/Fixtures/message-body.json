@@ -1,0 +1,47 @@
+{
+  "attachments": [
+    {
+      "contentId": null,
+      "contentType": "text/calendar",
+      "filename": "file-0",
+      "id": "00000000-0000-4000-8000-000000000001",
+      "inline": false,
+      "sizeBytes": 308
+    },
+    {
+      "contentId": null,
+      "contentType": "application/pdf",
+      "filename": "agenda.pdf",
+      "id": "00000000-0000-4000-8000-000000000002",
+      "inline": false,
+      "sizeBytes": 15
+    }
+  ],
+  "calendar": {
+    "allDay": false,
+    "attendees": [
+      {
+        "email": "team@example.com",
+        "name": "Team",
+        "status": "NEEDS-ACTION"
+      }
+    ],
+    "description": null,
+    "end": "2025-06-24T14:00:00Z",
+    "floating": false,
+    "location": "Room 4",
+    "meetingUrl": null,
+    "method": "REQUEST",
+    "organizer": {
+      "email": "alice@elsewhere.test",
+      "name": "Alice Boss",
+      "status": null
+    },
+    "rrule": null,
+    "start": "2025-06-24T13:00:00Z",
+    "summary": "Quarterly planning"
+  },
+  "html": null,
+  "text": "Agenda attached. See you there.",
+  "trackersBlocked": 0
+}

@@ -8,6 +8,7 @@ import {
   mailboxMember,
   mailboxSpamUsage,
   message,
+  reminder,
   thread,
   user,
 } from "@cfmail/db/schema";
@@ -15,6 +16,7 @@ import { Flag } from "@cfmail/shared/flags";
 import { grant, Perm } from "@cfmail/shared/permissions";
 import type {
   ContactKeysDto,
+  MailboxInviteCreatedDto,
   MailboxInvitesDto,
   MailboxListDto,
   MailboxMembersDto,
@@ -24,6 +26,7 @@ import type {
 import {
   addContactKey,
   createMailbox,
+  createMailboxInvite,
   grantMember,
   importPgpKey,
   normalizeMessageId,
@@ -31,7 +34,7 @@ import {
   updateMailboxSettings,
   verifyContactKey,
 } from "@cfmail/shared/schemas";
-import { and, count, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, ne, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { getOrCreatePgpMasterKey } from "../config.ts";
@@ -48,7 +51,7 @@ import {
   readPublicKeyInfo,
   wrapSecret,
 } from "../mail/pgp.ts";
-import { activeFor, hasMessage, recountUnread, UNREAD_THREAD } from "../mail/thread-ops.ts";
+import { recountUnread, unreadByMailbox } from "../mail/thread-ops.ts";
 import { authorizeMailboxCreate } from "../mailbox-access.ts";
 import { markMailboxPurge } from "../mailbox-purge.ts";
 import { requireUser } from "../middleware.ts";
@@ -123,28 +126,11 @@ export function mailboxesRoutes() {
       // Unread badge per mailbox: active (non-trash/spam) threads with unread
       // inbound mail. `unreadCount > 0` already implies an unseen inbound message.
       // Threads the user filed into a custom folder are "moved away" and excluded.
-      const ids = all.map((m) => m.id);
-      const unreadRows = ids.length
-        ? await db
-            .select({ mailboxId: thread.mailboxId, c: count() })
-            .from(thread)
-            // Join the mailbox so an empty-pending one counts only mail delivered
-            // after the cutoff, as its thread list shows (threads.ts).
-            .innerJoin(mailbox, eq(thread.mailboxId, mailbox.id))
-            .where(
-              and(
-                inArray(thread.mailboxId, ids),
-                or(
-                  isNull(mailbox.pendingPurge),
-                  hasMessage(gt(message.createdAt, mailbox.pendingPurgeAt)),
-                ),
-                activeFor(u.id),
-                UNREAD_THREAD,
-              ),
-            )
-            .groupBy(thread.mailboxId)
-        : [];
-      const unreadMap = new Map(unreadRows.map((row) => [row.mailboxId, row.c]));
+      const unreadMap = await unreadByMailbox(
+        db,
+        u.id,
+        all.map((m) => m.id),
+      );
 
       return c.json({
         mailboxes: all.map((m) => ({
@@ -161,12 +147,14 @@ export function mailboxesRoutes() {
       const body = c.req.valid("json");
 
       if (body.type === "service") {
-        throw new HTTPException(400, { message: "service mailboxes are created from Admin" });
+        throw new HTTPException(400, {
+          message: "Service mailboxes are created from the Admin page.",
+        });
       }
       // Only /api/temp sets the expiry the cron reaps; a temp without one would
       // live forever, and an expiry on any other kind would bounce mail for good.
       if (body.type === "temp") {
-        throw new HTTPException(400, { message: "temp mailboxes are created via /api/temp" });
+        throw new HTTPException(400, { message: "Temporary mailboxes can't be created here." });
       }
       await authorizeMailboxCreate(db, u, body.domainId, body.type);
 
@@ -184,7 +172,7 @@ export function mailboxesRoutes() {
             signature: body.signature ?? null,
             replyTo: body.replyTo ?? null,
           }),
-        "address already in use",
+        "That address is already in use.",
       );
 
       return c.json({ id }, 201);
@@ -211,7 +199,7 @@ export function mailboxesRoutes() {
       });
       if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "temp") {
-        throw new HTTPException(400, { message: "temp mailboxes are not editable" });
+        throw new HTTPException(400, { message: "Temporary mailboxes can't be edited." });
       }
 
       // Spam filter level + AI budget are admin-only (see /api/admin/mailboxes/:id/settings);
@@ -236,7 +224,7 @@ export function mailboxesRoutes() {
       if (body.pgpMode !== undefined) {
         // Can't sign/encrypt without a keypair — make the owner add one first.
         if (body.pgpMode !== "off" && !mb.pgpPublicKey) {
-          throw new HTTPException(400, { message: "generate or import a PGP key first" });
+          throw new HTTPException(400, { message: "Generate or import a PGP key first." });
         }
         patch.pgpMode = body.pgpMode;
       }
@@ -282,9 +270,9 @@ export function mailboxesRoutes() {
       let km: Awaited<ReturnType<typeof importPrivateKey>>;
       try {
         km = await importPrivateKey(body.privateKey, body.passphrase);
-      } catch (err) {
+      } catch {
         throw new HTTPException(400, {
-          message: err instanceof Error ? err.message : "invalid private key",
+          message: "That private key couldn't be imported. Check the key and its passphrase.",
         });
       }
       await storeKeypair(db, id, km);
@@ -354,13 +342,13 @@ export function mailboxesRoutes() {
       let info: Awaited<ReturnType<typeof readPublicKeyInfo>>;
       try {
         info = await readPublicKeyInfo(body.publicKey);
-      } catch (err) {
-        throw new HTTPException(400, {
-          message: err instanceof Error ? err.message : "invalid public key",
-        });
+      } catch {
+        throw new HTTPException(400, { message: "That public key couldn't be read." });
       }
       const email = (body.email ?? info.emails[0])?.toLowerCase();
-      if (!email) throw new HTTPException(400, { message: "no email in key; provide one" });
+      if (!email) {
+        throw new HTTPException(400, { message: "The key has no email address. Enter one." });
+      }
       // An owner pasting a key is an explicit trust decision — mark it verified.
       const expiresAt = info.expiresAt ? new Date(info.expiresAt) : null;
       await db
@@ -431,12 +419,16 @@ export function mailboxesRoutes() {
       });
       if (!mb) throw new HTTPException(404, { message: "Not found." });
       if (mb.type === "service") {
-        throw new HTTPException(400, { message: "cannot import into a service mailbox" });
+        throw new HTTPException(400, { message: "Mail can't be imported into a service mailbox." });
       }
 
       const raw = await c.req.raw.arrayBuffer();
-      if (!raw.byteLength) throw new HTTPException(400, { message: "empty" });
-      if (raw.byteLength > MAX_EMAIL_BYTES) throw new HTTPException(413, { message: "too large" });
+      if (!raw.byteLength) throw new HTTPException(400, { message: "The message is empty." });
+      if (raw.byteLength > MAX_EMAIL_BYTES) {
+        throw new HTTPException(413, {
+          message: `This message is larger than the ${MAX_EMAIL_BYTES / 1024 / 1024} MB import limit.`,
+        });
+      }
 
       const parsed = await parseMime(raw);
 
@@ -537,6 +529,10 @@ export function mailboxesRoutes() {
       const u = c.get("user")!;
       const id = c.req.param("id");
       await requirePerm(db, u.id, id, Perm.MANAGE);
+      const mb = await db.query.mailbox.findFirst({
+        where: eq(mailbox.id, id),
+        columns: { ownerUserId: true },
+      });
       const rows = await db
         .select({
           userId: mailboxMember.userId,
@@ -547,7 +543,10 @@ export function mailboxesRoutes() {
         .from(mailboxMember)
         .innerJoin(user, eq(user.id, mailboxMember.userId))
         .where(eq(mailboxMember.mailboxId, id));
-      return c.json({ members: rows } satisfies MailboxMembersDto);
+      return c.json({
+        ownerUserId: mb?.ownerUserId ?? null,
+        members: rows,
+      } satisfies MailboxMembersDto);
     })
 
     .post("/:id/members", validate("json", grantMember), async (c) => {
@@ -558,22 +557,30 @@ export function mailboxesRoutes() {
       await requirePerm(db, u.id, id, Perm.MANAGE);
       const mb = await db.query.mailbox.findFirst({
         where: eq(mailbox.id, id),
-        columns: { type: true },
+        columns: { type: true, ownerUserId: true },
       });
       if (mb?.type !== "group") {
-        throw new HTTPException(400, { message: "only group mailboxes can be shared" });
+        throw new HTTPException(400, { message: "Only group mailboxes can be shared." });
       }
 
       let perms = 0;
       if (body.read) perms = grant(perms, Perm.READ);
       if (body.write) perms = grant(perms, Perm.WRITE);
       if (body.manage) perms = grant(perms, Perm.MANAGE);
+      if (!perms) {
+        throw new HTTPException(400, {
+          message: "Pick at least one permission. To take all access away, remove the member.",
+        });
+      }
 
       const found = await db.query.user.findFirst({
         where: eq(user.id, body.userId),
         columns: { id: true },
       });
-      if (!found) throw new HTTPException(404, { message: "user not found" });
+      if (!found) throw new HTTPException(404, { message: "That user doesn't exist." });
+      if (found.id === mb.ownerUserId) {
+        throw new HTTPException(400, { message: "The owner already has full access." });
+      }
 
       await db
         .insert(mailboxMember)
@@ -583,6 +590,82 @@ export function mailboxesRoutes() {
           set: { perms },
         });
       return c.json({ ok: true, userId: found.id });
+    })
+
+    // An existing account is granted at once; anyone else gets an invite that
+    // materializes when their account signs in. Never creates an account or sends
+    // mail, and never touches an existing membership: that is the member routes' job.
+    .post("/:id/invites", validate("json", createMailboxInvite), async (c) => {
+      const db = dbFromCtx(c);
+      const u = c.get("user")!;
+      const id = c.req.param("id");
+      const body = c.req.valid("json");
+      await requirePerm(db, u.id, id, Perm.MANAGE);
+      const mb = await db.query.mailbox.findFirst({
+        where: eq(mailbox.id, id),
+        columns: { type: true, ownerUserId: true },
+      });
+      if (mb?.type !== "group") {
+        throw new HTTPException(400, { message: "Only group mailboxes can be shared." });
+      }
+
+      let perms = 0;
+      if (body.read) perms = grant(perms, Perm.READ);
+      if (body.write) perms = grant(perms, Perm.WRITE);
+      if (body.manage) perms = grant(perms, Perm.MANAGE);
+      if (!perms) throw new HTTPException(400, { message: "Pick at least one permission." });
+
+      const found = await db.query.user.findFirst({
+        where: sql`lower(${user.email}) = ${body.email}`,
+        columns: { id: true, email: true, name: true },
+      });
+      if (found?.id === mb.ownerUserId) {
+        throw new HTTPException(400, { message: "The owner already has full access." });
+      }
+      if (found?.id === u.id) {
+        throw new HTTPException(400, { message: "You can't invite yourself." });
+      }
+
+      if (found) {
+        await wrapUnique(
+          () =>
+            db.batch([
+              db.insert(mailboxMember).values({ mailboxId: id, userId: found.id, perms }),
+              db
+                .delete(mailboxInvite)
+                .where(and(eq(mailboxInvite.mailboxId, id), eq(mailboxInvite.email, body.email))),
+            ]),
+          "That person is already a member of this mailbox. Change their permissions in the member list.",
+        );
+        return c.json({
+          status: "member",
+          member: { userId: found.id, perms, email: found.email, name: found.name },
+        } satisfies MailboxInviteCreatedDto);
+      }
+
+      const [inv] = await db
+        .insert(mailboxInvite)
+        .values({
+          id: crypto.randomUUID(),
+          mailboxId: id,
+          email: body.email,
+          perms,
+          invitedByUserId: u.id,
+        })
+        .onConflictDoUpdate({
+          target: [mailboxInvite.mailboxId, mailboxInvite.email],
+          set: { perms, invitedByUserId: u.id },
+        })
+        .returning({
+          id: mailboxInvite.id,
+          email: mailboxInvite.email,
+          perms: mailboxInvite.perms,
+          createdAt: mailboxInvite.createdAt,
+        });
+      return c.json({
+        status: "invited",
+        invite: { ...inv!, createdAt: inv!.createdAt.toISOString() },
+      } satisfies MailboxInviteCreatedDto);
     })
 
     .get("/:id/invites", async (c) => {
@@ -622,9 +705,22 @@ export function mailboxesRoutes() {
       const id = c.req.param("id");
       const uid = c.req.param("userId");
       await requirePerm(db, u.id, id, Perm.MANAGE);
-      await db
-        .delete(mailboxMember)
-        .where(and(eq(mailboxMember.mailboxId, id), eq(mailboxMember.userId, uid)));
+      const membership = and(eq(mailboxMember.mailboxId, id), eq(mailboxMember.userId, uid));
+      // Reminders go only with a membership this removes, never the owner's or
+      // a non-member's.
+      await db.batch([
+        db
+          .delete(reminder)
+          .where(
+            and(
+              eq(reminder.mailboxId, id),
+              eq(reminder.userId, uid),
+              eq(reminder.status, "pending"),
+              exists(db.select({ one: sql`1` }).from(mailboxMember).where(membership)),
+            ),
+          ),
+        db.delete(mailboxMember).where(membership),
+      ]);
       return c.body(null, 204);
     });
 
@@ -704,12 +800,14 @@ async function loadPgpTarget(db: DB, id: string) {
     columns: { id: true, localPart: true, domainId: true, displayName: true, type: true },
   });
   if (!mb) throw new HTTPException(404, { message: "Not found." });
-  if (mb.type === "temp") throw new HTTPException(400, { message: "temp mailboxes can't use PGP" });
+  if (mb.type === "temp") {
+    throw new HTTPException(400, { message: "Temporary mailboxes can't use PGP." });
+  }
   const dom = await db.query.domain.findFirst({
     where: eq(domain.id, mb.domainId),
     columns: { name: true },
   });
-  if (!dom) throw new HTTPException(500, { message: "domain missing" });
+  if (!dom) throw new HTTPException(500, { message: "This mailbox's domain no longer exists." });
   return { ...mb, domainName: dom.name };
 }
 

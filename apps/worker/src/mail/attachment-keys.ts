@@ -11,7 +11,7 @@ export function assertOwnedAttachmentKeys(
   const prefix = `draft/${userId}/`;
   for (const att of attachments ?? []) {
     if (!att.r2Key.startsWith(prefix)) {
-      throw new AppError("bad_request", "invalid attachment key");
+      throw new AppError("bad_request", "An attachment isn't one you uploaded. Attach it again.");
     }
   }
 }
