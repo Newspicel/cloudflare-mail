@@ -20,6 +20,7 @@ struct CategoryTabs: View {
                 .padding(.vertical, 8)
             }
             .scrollIndicators(.hidden)
+            .onAppear { proxy.scrollTo(selection, anchor: .center) }
             .onChange(of: selection) { _, value in
                 withAnimation(.snappy) { proxy.scrollTo(value, anchor: .center) }
             }

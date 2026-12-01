@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var showingSignOut = false
     @State private var showingPasswordChange = false
     @State private var displayName = ""
+    @FocusState private var editingName: Bool
     @State private var contacts = SystemContacts.shared
 
     var body: some View {
@@ -22,28 +23,35 @@ struct SettingsView: View {
                             Avatar(address: AddressObject(name: user.name, address: user.email), size: 44, allowsBrandLogo: false)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(user.name).font(.headline)
-                                Text(user.email).font(.caption).foregroundStyle(.secondary)
-                                HStack(spacing: 5) {
-                                    if user.role == .admin {
-                                        Text("Admin")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6).padding(.vertical, 1)
-                                            .background(.orange.opacity(0.18), in: .capsule)
-                                    }
-                                    if user.twoFactorEnabled == true {
-                                        Label("2FA on", systemImage: "lock.shield")
-                                            .font(.caption2)
-                                            .foregroundStyle(.green)
+                                Text(user.email).font(.subheadline).foregroundStyle(.secondary)
+                                if user.role == .admin || user.twoFactorEnabled == true {
+                                    HStack(spacing: 8) {
+                                        if user.role == .admin {
+                                            Text("Admin")
+                                                .font(.caption.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .background(.orange.opacity(0.18), in: .capsule)
+                                        }
+                                        if user.twoFactorEnabled == true {
+                                            Text("\(Image(systemName: "lock.shield.fill")) 2FA on")
+                                                .font(.caption)
+                                                .foregroundStyle(.green)
+                                        }
                                     }
                                 }
                             }
+                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                         }
                         .padding(.vertical, 4)
                     }
                     LabeledContent("Display name") {
                         TextField("Name", text: $displayName)
                             .multilineTextAlignment(.trailing)
-                            .onSubmit { Task { await app.updateDisplayName(displayName) } }
+                            .submitLabel(.done)
+                            .focused($editingName)
+                    }
+                    .onChange(of: editingName) { _, editing in
+                        if !editing { saveDisplayName() }
                     }
                     Button("Change password…") { showingPasswordChange = true }
                 }
@@ -55,14 +63,16 @@ struct SettingsView: View {
                                 .environment(app)
                                 .environment(mail)
                         } label: {
-                            HStack {
-                                Image(systemName: mailbox.type.symbol).foregroundStyle(Color.accentColor)
+                            Label {
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(mailbox.title).lineLimit(1)
-                                    Text(mailbox.type.title + (mailbox.isOwner ? " · owner" : " · member"))
-                                        .font(.caption2)
+                                    Text(mailbox.address).lineLimit(1)
+                                    Text(Self.detail(mailbox))
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
+                            } icon: {
+                                Image(systemName: mailbox.type.symbol)
                             }
                         }
                     }
@@ -119,7 +129,7 @@ struct SettingsView: View {
                     LabeledContent("Server", value: app.server?.baseURL.host() ?? "—")
                     LabeledContent("Realtime") {
                         switch mail.connection {
-                        case .live: Label("Connected", systemImage: "bolt.fill").foregroundStyle(.green)
+                        case .live: Text("\(Image(systemName: "bolt.fill")) Connected").foregroundStyle(.green)
                         case .connecting: Text("Reconnecting").foregroundStyle(.orange)
                         case .offline: Text("Offline").foregroundStyle(.secondary)
                         }
@@ -160,6 +170,23 @@ struct SettingsView: View {
             }
         }
         .bannerHost()
+    }
+
+    /// The address is the title, so every row says which one it is; a display
+    /// name rides along with the kind and the reader's role.
+    private static func detail(_ mailbox: MailboxSummary) -> String {
+        [mailbox.displayName?.nilIfBlank, mailbox.type.title, mailbox.isOwner ? "owner" : "member"]
+            .compactMap(\.self)
+            .joined(separator: " · ")
+    }
+
+    /// Saved when the field lets go of the keyboard, however that happens.
+    private func saveDisplayName() {
+        guard let name = displayName.nilIfBlank, name != app.user?.name else {
+            displayName = app.user?.name ?? ""
+            return
+        }
+        Task { await app.updateDisplayName(name) }
     }
 
     private static var version: String {

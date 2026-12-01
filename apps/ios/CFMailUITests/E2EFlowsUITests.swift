@@ -6,21 +6,7 @@ import XCTest
 /// MailFlowUITests (TEST_RUNNER_CFMAIL_TEST_SERVER / _EMAIL / _PASSWORD); without
 /// them every test skips. Inbound mail is injected through wrangler dev's
 /// local email handler, so the tests that need it skip on a deployed server.
-final class E2EFlowsUITests: XCTestCase {
-    private var app: XCUIApplication!
-    private var api: TestAPI!
-    private var token = String(UUID().uuidString.prefix(8))
-
-    override func setUpWithError() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let server = env["CFMAIL_TEST_SERVER"], let email = env["CFMAIL_TEST_EMAIL"],
-              let password = env["CFMAIL_TEST_PASSWORD"], env["CFMAIL_TEST_TOTP_SECRET"] == nil
-        else { throw XCTSkip("set CFMAIL_TEST_SERVER, _EMAIL and _PASSWORD for an account without 2FA") }
-        continueAfterFailure = false
-        api = try TestAPI(server: server, email: email, password: password)
-        app = XCUIApplication()
-    }
-
+final class E2EFlowsUITests: LiveServerUITestCase {
     // ─── Sign-in and cold start ─────────────────────────────────────────────
 
     func testColdStartRestoresSessionAndShowsRealSubject() throws {
@@ -393,134 +379,6 @@ final class E2EFlowsUITests: XCTestCase {
         }
     }
 
-    // ─── Helpers ────────────────────────────────────────────────────────────
-
-    private func launchSignedIn() {
-        app.launch()
-        let serverField = app.textFields["server.address"]
-        if serverField.waitForExistence(timeout: 8) {
-            serverField.tap()
-            serverField.typeText(api.server)
-            app.buttons["server.continue"].tap()
-        }
-        let emailField = app.textFields["signin.email"]
-        if emailField.waitForExistence(timeout: 8) {
-            emailField.tap()
-            emailField.typeText(api.email)
-            let pw = app.secureTextFields["signin.password"]
-            pw.tap()
-            pw.typeText(api.password)
-            app.buttons["signin.submit"].tap()
-        }
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        for label in ["Allow", "Don't Allow"] where springboard.buttons[label].waitForExistence(timeout: 2) {
-            springboard.buttons[label].tap()
-            break
-        }
-        XCTAssertTrue(app.descendants(matching: .any)["mail.list"].waitForExistence(timeout: 30), "never reached the list")
-    }
-
-    private func threadRow(_ subject: String) -> XCUIElement {
-        app.descendants(matching: .any).matching(identifier: subject).firstMatch
-    }
-
-    private func open(_ subject: String) {
-        let row = threadRow(subject)
-        XCTAssertTrue(row.waitForExistence(timeout: 30), "\(subject) not in the list")
-        row.tap()
-    }
-
-    private func unreadSubtitle() -> String {
-        let text = app.navigationBars.staticTexts.matching(NSPredicate(format: "label CONTAINS 'unread' OR label CONTAINS 'Every mailbox'")).firstMatch
-        return text.exists ? text.label : ""
-    }
-
-    private func openSidebar() {
-        let back = app.navigationBars.buttons["Mailboxes"].firstMatch
-        if back.waitForExistence(timeout: 5) { back.tap() }
-        XCTAssertTrue(app.navigationBars["Mailboxes"].waitForExistence(timeout: 10), "sidebar didn't open")
-    }
-
-    private func openMailboxSettings() {
-        tap(app.buttons["Settings"].firstMatch)
-        let row = app.buttons.matching(NSPredicate(format: "label ENDSWITH 'Personal · owner'")).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 10), "mailbox row missing in Settings")
-        row.tap()
-    }
-
-    private func goBack() {
-        let bars = app.navigationBars
-        guard bars.count > 0 else { return }
-        let back = bars.buttons["BackButton"].firstMatch
-        if back.exists { back.tap(); return }
-        bars.element(boundBy: bars.count - 1).buttons.element(boundBy: 0).tap()
-    }
-
-    private func typeRecipient(_ address: String) {
-        let to = app.textFields.firstMatch
-        tap(to)
-        to.typeText(address + "\n")
-    }
-
-    private func clear(_ element: XCUIElement) {
-        tap(element)
-        let current = (element.value as? String) ?? ""
-        if !current.isEmpty {
-            element.press(forDuration: 1.0)
-            let selectAll = app.menuItems["Select All"]
-            if selectAll.waitForExistence(timeout: 2) {
-                selectAll.tap()
-                element.typeText(XCUIKeyboardKey.delete.rawValue)
-            } else {
-                element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count + 2))
-            }
-        }
-    }
-
-    private func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(element.waitForExistence(timeout: 10), "missing: \(element)", file: file, line: line)
-        element.tap()
-    }
-
-    private func scrollTo(_ element: XCUIElement) {
-        var tries = 0
-        while !(element.exists && element.isHittable) && tries < 8 {
-            app.collectionViews.firstMatch.swipeUp()
-            tries += 1
-        }
-    }
-
-    private func waitGone(_ element: XCUIElement, _ timeout: TimeInterval) -> Bool {
-        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
-        return XCTWaiter().wait(for: [gone], timeout: timeout) == .completed
-    }
-
-    private func waitFor(_ timeout: TimeInterval = 15, _ condition: @escaping () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if condition() { return true }
-            Thread.sleep(forTimeInterval: 1)
-        }
-        return false
-    }
-
-    private func assertNoErrorBanner(_ what: String, file: StaticString = #filePath, line: UInt = #line) {
-        let error = app.staticTexts.matching(NSPredicate(
-            format: "label CONTAINS[c] 'couldn' OR label CONTAINS[c] 'failed' OR label CONTAINS[c] 'error' OR label CONTAINS[c] 'not be read' OR label CONTAINS[c] 'missing'"
-        )).firstMatch
-        if error.exists {
-            attach("error-\(what)")
-            XCTFail("error shown while \(what): \(error.label)", file: file, line: line)
-        }
-    }
-
-    private func attach(_ name: String) {
-        let shot = XCTAttachment(screenshot: app.screenshot())
-        shot.name = name
-        shot.lifetime = .keepAlways
-        add(shot)
-    }
-
     private static func ics(summary: String, allDay: Bool) -> String {
         let day = Calendar(identifier: .gregorian).date(byAdding: .day, value: 3, to: .now)!
         let f = DateFormatter()
@@ -636,10 +494,11 @@ final class TestAPI: @unchecked Sendable {
     @discardableResult
     func inject(subject: String, body: String? = nil, contentType: String = "text/plain; charset=utf-8",
                 multipartCalendar ics: String? = nil, from: String = "sender@example.com",
-                fromName: String = "Test Sender", inReplyTo: String? = nil) throws -> String {
+                fromName: String = "Test Sender", inReplyTo: String? = nil, to: String? = nil) throws -> String {
+        let to = to ?? email
         let id = "<\(UUID().uuidString)@example.com>"
         var headers = [
-            "From: \(fromName) <\(from)>", "To: \(email)", "Subject: \(subject)",
+            "From: \(fromName) <\(from)>", "To: \(to)", "Subject: \(subject)",
             "Message-ID: \(id)", "Date: \(Self.rfc822(.now))", "MIME-Version: 1.0",
         ]
         if let inReplyTo { headers += ["In-Reply-To: \(inReplyTo)", "References: \(inReplyTo)"] }
@@ -657,7 +516,7 @@ final class TestAPI: @unchecked Sendable {
             content = (body ?? "Body of \(subject)") + "\r\n"
         }
         let raw = (headers.joined(separator: "\r\n") + "\r\n\r\n" + content).data(using: .utf8)!
-        let q = "from=\(from)&to=\(email)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!
+        let q = "from=\(from)&to=\(to)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!
         do {
             try request("POST", "/cdn-cgi/handler/email?\(q)", raw: raw)
         } catch let error as NSError where error.code == 404 {
@@ -703,9 +562,9 @@ final class TestAPI: @unchecked Sendable {
         try request("POST", "/api/auth/update-user", json: ["preferences": raw])
     }
 
-    private func thread(subject: String, view: String = "all") throws -> [String: Any]? {
+    private func thread(subject: String, view: String = "all", in mailbox: String? = nil) throws -> [String: Any]? {
         for v in [view, "trash"] {
-            let res = try json("GET", "/api/threads?mailboxId=\(mailboxId)&view=\(v)&limit=100")
+            let res = try json("GET", "/api/threads?mailboxId=\(mailbox ?? mailboxId)&view=\(v)&limit=100")
             if let t = ((res["threads"] as? [[String: Any]]) ?? []).first(where: { ($0["subject"] as? String) == subject }) {
                 return t
             }
@@ -714,6 +573,66 @@ final class TestAPI: @unchecked Sendable {
     }
 
     func threadExists(subject: String) throws -> Bool { try thread(subject: subject) != nil }
+
+    func threadId(subject: String, in mailbox: String? = nil) throws -> String {
+        guard let id = try thread(subject: subject, in: mailbox)?["id"] as? String else {
+            throw NSError(domain: "TestAPI", code: 0, userInfo: [NSLocalizedDescriptionKey: "no thread \(subject)"])
+        }
+        return id
+    }
+
+    /// Another mailbox the account can write to, for the views that span several.
+    func otherMailbox() throws -> (id: String, address: String) {
+        let list = (try json("GET", "/api/mailboxes")["mailboxes"] as? [[String: Any]]) ?? []
+        guard let other = list.first(where: {
+            $0["id"] as? String != mailboxId && (($0["perms"] as? Int ?? 0) & 2) != 0
+                && ["personal", "group"].contains($0["type"] as? String ?? "")
+        }), let id = other["id"] as? String, let address = other["address"] as? String
+        else { throw XCTSkip("the account has no second mailbox") }
+        return (id, address)
+    }
+
+    func trash(threadId: String) throws {
+        try request("PATCH", "/api/threads/\(threadId)", json: ["trashed": true])
+    }
+
+    /// Returns the new folder's id.
+    func file(threadId: String, intoNewFolder name: String) throws -> String {
+        let folder = try json("POST", "/api/folders", json: ["name": name])
+        guard let id = folder["id"] as? String else { throw XCTSkip("folder create returned no id") }
+        try request("POST", "/api/folders/\(id)/threads", json: ["threadIds": [threadId]])
+        return id
+    }
+
+    /// Runs SQL against wrangler dev's local D1, for state no route sets.
+    func sql(_ statement: String) throws {
+        let databases: [String: Any]
+        do {
+            databases = try json("GET", "/cdn-cgi/local/explorer/api/d1/database")
+        } catch {
+            throw XCTSkip("no local D1 explorer (needs wrangler dev)")
+        }
+        guard let uuid = ((databases["result"] as? [[String: Any]])?.first)?["uuid"] as? String
+        else { throw XCTSkip("no local D1 database") }
+        try request("POST", "/cdn-cgi/local/explorer/api/d1/database/\(uuid)/raw", json: ["sql": statement])
+    }
+
+    /// Makes a mailbox one that classifies mail, the way AI features would,
+    /// with its budget spent so delivery never calls the real model; the
+    /// other mailbox is made one that doesn't.
+    func classify(_ mailbox: String, besides other: String) throws {
+        try sql("UPDATE mailbox SET ai_features = 1, ai_token_cap = 1 WHERE id = '\(mailbox)'")
+        try sql("UPDATE mailbox SET ai_features = 0 WHERE id = '\(other)'")
+        try sql("""
+            INSERT INTO mailbox_ai_usage (mailbox_id, period, calls, tokens_in, tokens_out)
+            VALUES ('\(mailbox)', strftime('%Y-%m', 'now'), 0, 10, 0)
+            ON CONFLICT (mailbox_id) DO UPDATE SET period = excluded.period, tokens_in = 10
+            """)
+    }
+
+    func setCategory(_ category: String, subject: String) throws {
+        try sql("UPDATE thread SET ai_category = '\(category)' WHERE mailbox_id = '\(mailboxId)' AND subject = '\(subject)'")
+    }
 
     func threadTrashed(subject: String) throws -> Bool {
         let t = try thread(subject: subject)

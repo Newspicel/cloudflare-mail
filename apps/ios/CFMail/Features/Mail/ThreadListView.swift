@@ -125,7 +125,7 @@ struct ThreadListView: View {
                 Task { await mail.loadList(reset: true) }
             }
             .listRowSeparator(.hidden)
-        } else if mail.visibleThreads.isEmpty {
+        } else if mail.visibleThreads.isEmpty, !canLoadHidden {
             emptyForView
                 .listRowSeparator(.hidden)
         } else {
@@ -164,9 +164,18 @@ struct ThreadListView: View {
                 .contextMenu { contextMenu(for: thread) }
                 .task { await mail.loadMoreIfNeeded(currentItem: thread.id) }
             }
-            if mail.isLoadingMore { LoadingFooter() }
+            if mail.isLoadingMore {
+                LoadingFooter()
+            } else if canLoadHidden {
+                Button("Load More") { Task { await mail.loadMoreNow() } }
+                    .frame(maxWidth: .infinity)
+                    .listRowSeparator(.hidden)
+            }
         }
     }
+
+    /// A tab filters the loaded pages only, so the server may hold more of it.
+    private var canLoadHidden: Bool { mail.isFiltered && mail.nextCursor != nil }
 
     /// Mail's trailing set: Trash nearest the edge (and on a full swipe),
     /// then Flag, then a place to file it. Trash and Spam get their own.

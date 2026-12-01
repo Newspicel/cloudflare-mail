@@ -16,19 +16,20 @@ import XCTest
 /// (so it skips on a deployed server), signs in, reads the list, opens the
 /// conversation and raises the composer — the paths that break first when the
 /// API contract moves.
+@MainActor
 final class MailFlowUITests: XCTestCase {
-    private var app: XCUIApplication!
-    private var api: TestAPI!
+    private lazy var app = XCUIApplication()
+    nonisolated(unsafe) private var api: TestAPI!
     private let token = String(UUID().uuidString.prefix(8))
 
-    private var subject: String { "Deploy check \(token)" }
-    private var sender: String { "Grace Hopper \(token)" }
-    private var replyBody: String { "Shipped \(token). Rollout took 40 seconds." }
+    private nonisolated var subject: String { "Deploy check \(token)" }
+    private nonisolated var sender: String { "Grace Hopper \(token)" }
+    private nonisolated var replyBody: String { "Shipped \(token). Rollout took 40 seconds." }
 
     /// Base32 TOTP secret for an account with two-factor on. Set it to cover
     /// the second-factor step; leave it unset and the test expects a
     /// single-step sign-in.
-    private var totpSecret: String? {
+    private nonisolated var totpSecret: String? {
         ProcessInfo.processInfo.environment["CFMAIL_TEST_TOTP_SECRET"]?
             .trimmingCharacters(in: .whitespaces).nilIfEmpty
     }
@@ -45,8 +46,6 @@ final class MailFlowUITests: XCTestCase {
             contentType: "text/html; charset=utf-8", fromName: sender
         )
         try api.inject(subject: "Re: \(subject)", body: replyBody, fromName: sender, inReplyTo: first)
-        app = XCUIApplication()
-        app.launch()
     }
 
     /// The app asks for notification permission the first time the mail UI
@@ -63,6 +62,7 @@ final class MailFlowUITests: XCTestCase {
     }
 
     func testSignInReadAndCompose() throws {
+        app.launch()
         signInIfNeeded()
 
         // ─── The list ───────────────────────────────────────────────────────
@@ -123,6 +123,7 @@ final class MailFlowUITests: XCTestCase {
     }
 
     func testSidebarAndSettings() throws {
+        app.launch()
         signInIfNeeded()
         dismissSystemAlerts()
         XCTAssertTrue(threadRow(subject).waitForExistence(timeout: 40), "thread list never appeared")

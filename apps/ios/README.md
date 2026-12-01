@@ -170,6 +170,13 @@ and so the first one to fail if the client ever stops sending `Origin`.
 Plain HTTP works for `localhost` and LAN addresses (`NSAllowsLocalNetworking`);
 anything public needs HTTPS.
 
+`MailListUITests` walks the thread list through category tabs, scope switches,
+the background and a dropped event stream (cut by an in-process TCP relay the
+test points the app at). It needs `wrangler dev`: mail is injected through the
+local email handler, and the account's own mailbox is made to classify through
+the local D1 (AI features on, budget spent, so delivery never calls the model).
+The account also needs a second mailbox it can write to.
+
 ## Layout
 
 ```
