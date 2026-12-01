@@ -1,6 +1,19 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { htmlToText } from "./rich-editor.tsx";
+import { bodyPreview, htmlToText } from "./rich-editor.tsx";
+
+describe("bodyPreview", () => {
+  it("shows a rich-text draft as one line of its text, never its markup", () => {
+    const html =
+      '<div>Hi <b>Anna</b>,</div><div><img src=x onerror="alert(1)">See &amp; sign</div>';
+    expect(bodyPreview(html, "html")).toBe("Hi Anna, See & sign");
+  });
+
+  it("keeps a plain or Markdown body as typed, on one line", () => {
+    expect(bodyPreview("  a <b>tag</b>\n\nnext ", "text")).toBe("a <b>tag</b> next");
+    expect(bodyPreview("**bold**\nline", "markdown")).toBe("**bold** line");
+  });
+});
 
 describe("htmlToText", () => {
   it("keeps the bare first line of contentEditable output on its own line", () => {

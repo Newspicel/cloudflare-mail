@@ -4,9 +4,9 @@ import { type CSSProperties, useRef } from "react";
 import { rpc, unwrap } from "@/lib/api.ts";
 import {
   type FolderRow,
-  isReadOnly,
   type MessageLabel,
   mailboxesQuery,
+  readOnlyMailboxIds,
   type ThreadRow,
   threadLabelsQuery,
 } from "@/lib/queries.ts";
@@ -59,9 +59,7 @@ export function FolderThreadList({
   const { data: labelsData } = useQuery(threadLabelsQuery(visibleIds));
   const labelsByThread: Record<string, MessageLabel[]> | undefined = labelsData?.labels;
   const { data: mailboxesData } = useQuery(mailboxesQuery);
-  const readOnlyIds = new Set(
-    (mailboxesData?.mailboxes ?? []).filter((m) => isReadOnly(m)).map((m) => m.id),
-  );
+  const readOnlyIds = readOnlyMailboxIds(mailboxesData?.mailboxes);
   return (
     <TooltipProvider delay={400}>
       <div className="flex h-full flex-col bg-card">

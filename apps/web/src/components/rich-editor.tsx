@@ -446,6 +446,11 @@ const TEXT_SKIP = new Set(["HEAD", "SCRIPT", "STYLE", "TEMPLATE", "TITLE"]);
 // starts and ends a line (contentEditable leaves the first line bare and wraps
 // each following one in <div>), <br> always breaks, list items get a bullet.
 // Parsed inertly, so nothing in the HTML loads or runs.
+// One line of a draft body for a list row: HTML as its text, whitespace collapsed.
+export function bodyPreview(body: string, format: string): string {
+  return (format === "html" ? htmlToText(body) : body).replace(/\s+/g, " ").trim();
+}
+
 export function htmlToText(html: string): string {
   const doc = new DOMParser().parseFromString(html, "text/html");
   let out = "";

@@ -1,4 +1,4 @@
-import type { HubEvent } from "@cfmail/shared/events";
+import { type HubEvent, STREAM_RECONNECT } from "@cfmail/shared/events";
 import type { QueryClient } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
@@ -9,6 +9,7 @@ import {
   bumpThreadToTop,
   createThreadChangeCoalescer,
   patchThreadsInLists,
+  type ThreadChangeCoalescer,
 } from "./invalidate.ts";
 import { dismissMailboxNotifications, dismissThreadNotification } from "./push.ts";
 import { type MailboxSummary, mailboxesQuery } from "./queries.ts";
@@ -76,6 +77,123 @@ const EVENT_TYPES = [
   "ping",
 ] as const;
 
+/**
+ * What one hub event does to the cache: optimistic bumps where the event says
+ * enough, a coalesced refetch of everything it can have touched, and the toast
+ * or notification dismissal that goes with it.
+ */
+export function handleHubEvent(
+  qc: QueryClient,
+  evt: HubEvent,
+  coalescer: ThreadChangeCoalescer,
+  navigate?: Navigate,
+): void {
+  switch (evt.type) {
+    case "new_message": {
+      // Spam, and mail a rule already read or sent to Spam, arrives quiet: no
+      // optimistic bump or toast, only the refetch (Spam's count still moves).
+      const quiet = evt.notify === false;
+      if (!quiet) {
+        bumpThreadToTop(qc, evt.mailboxId, evt.threadId, new Date().toISOString(), true);
+        bumpMailboxUnread(qc, evt.mailboxId, 1);
+      }
+      // New mail changes unread badges and can be auto-filed by rules.
+      coalescer.push({
+        mailboxId: evt.mailboxId,
+        threadId: evt.threadId,
+        counts: true,
+        folders: true,
+      });
+      if (!quiet) notifyNewMessage(qc, evt.mailboxId, evt.threadId, navigate);
+      break;
+    }
+    case "message_sent": {
+      const nowIso = new Date().toISOString();
+      bumpThreadToTop(qc, evt.mailboxId, evt.threadId, nowIso, false);
+      // A sent message bumps msgCount/lastMsgAt (also visible in folder
+      // lists) but never touches unread badges.
+      coalescer.push({ mailboxId: evt.mailboxId, threadId: evt.threadId, folders: true });
+      // A scheduled send the cron just dispatched deletes its draft — drop it
+      // from the Drafts list too (harmless for ordinary sends, which already
+      // clear their own draft client-side).
+      qc.invalidateQueries({ queryKey: keys.drafts(evt.mailboxId) });
+      qc.invalidateQueries({ queryKey: keys.drafts("all") });
+      break;
+    }
+    case "thread_updated": {
+      // Metadata, trash/spam, star, label or filing changed (any device or
+      // peer): unread badges and folder views can shift with it.
+      coalescer.push({
+        mailboxId: evt.mailboxId,
+        threadId: evt.threadId,
+        counts: true,
+        folders: true,
+      });
+      break;
+    }
+    case "thread_read": {
+      // A peer device changed the thread's read state. Mirror its unread
+      // badge locally and reconcile counts; on read, dismiss its push.
+      patchThreadsInLists(qc, evt.mailboxId, [evt.threadId], {
+        unreadCount: evt.read ? 0 : 1,
+      });
+      coalescer.push({
+        mailboxId: evt.mailboxId,
+        threadId: evt.threadId,
+        counts: true,
+        folders: true,
+      });
+      if (evt.read) dismissThreadNotification(evt.threadId);
+      break;
+    }
+    case "mailbox_read": {
+      // A whole view was marked read on another device. The affected set
+      // isn't enumerated, so refetch lists/counts (open thread included —
+      // its cards show read state) and clear the mailbox's notifications.
+      coalescer.push({ mailboxId: evt.mailboxId, counts: true, folders: true });
+      qc.invalidateQueries({ queryKey: ["thread"] });
+      dismissMailboxNotifications(evt.mailboxId);
+      break;
+    }
+    case "mailbox_expired": {
+      qc.invalidateQueries({ queryKey: keys.mailboxes() });
+      break;
+    }
+    case "mailbox_changed": {
+      // An IMAP client changed flags/placement somewhere in the mailbox —
+      // no per-thread detail, so refresh lists, counts, and folders.
+      coalescer.push({ mailboxId: evt.mailboxId, counts: true, folders: true });
+      qc.invalidateQueries({ queryKey: ["thread"] });
+      break;
+    }
+    case "scheduled_send_failed": {
+      // The send was reverted to a draft — refresh the drafts list and warn.
+      qc.invalidateQueries({ queryKey: keys.drafts(evt.mailboxId) });
+      qc.invalidateQueries({ queryKey: keys.drafts("all") });
+      qc.invalidateQueries({ queryKey: keys.folderCounts(evt.mailboxId) });
+      toast.error(`Scheduled send failed: ${evt.error}`);
+      break;
+    }
+    case "reminder_fired": {
+      // A reminder's time arrived (on any device). Refresh the bell and
+      // surface a toast that jumps to the thread.
+      qc.invalidateQueries({ queryKey: keys.reminders() });
+      toast(evt.subject || "Reminder", {
+        description: evt.note || undefined,
+        action: navigate
+          ? {
+              label: "Open",
+              onClick: () => navigate({ mailboxId: evt.mailboxId, threadId: evt.threadId }),
+            }
+          : undefined,
+      });
+      break;
+    }
+    case "ping":
+      break;
+  }
+}
+
 export function connectStream(qc: QueryClient, navigate?: Navigate): () => void {
   const coalescer = createThreadChangeCoalescer(qc);
   let es: EventSource | null = null;
@@ -111,115 +229,18 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
       return;
     }
     lastEventAt = Date.now();
-    switch (evt.type) {
-      case "new_message": {
-        // Spam, and mail a rule already read or sent to Spam, arrives quiet: no
-        // optimistic bump or toast, only the refetch (Spam's count still moves).
-        const quiet = evt.notify === false;
-        if (!quiet) {
-          bumpThreadToTop(qc, evt.mailboxId, evt.threadId, new Date().toISOString(), true);
-          bumpMailboxUnread(qc, evt.mailboxId, 1);
-        }
-        // New mail changes unread badges and can be auto-filed by rules.
-        coalescer.push({
-          mailboxId: evt.mailboxId,
-          threadId: evt.threadId,
-          counts: true,
-          folders: true,
-        });
-        if (!quiet) notifyNewMessage(qc, evt.mailboxId, evt.threadId, navigate);
-        break;
-      }
-      case "message_sent": {
-        const nowIso = new Date().toISOString();
-        bumpThreadToTop(qc, evt.mailboxId, evt.threadId, nowIso, false);
-        // A sent message bumps msgCount/lastMsgAt (also visible in folder
-        // lists) but never touches unread badges.
-        coalescer.push({ mailboxId: evt.mailboxId, threadId: evt.threadId, folders: true });
-        // A scheduled send the cron just dispatched deletes its draft — drop it
-        // from the Drafts list too (harmless for ordinary sends, which already
-        // clear their own draft client-side).
-        qc.invalidateQueries({ queryKey: keys.drafts(evt.mailboxId) });
-        qc.invalidateQueries({ queryKey: keys.drafts("all") });
-        break;
-      }
-      case "thread_updated": {
-        // Metadata, trash/spam, star, label or filing changed (any device or
-        // peer): unread badges and folder views can shift with it.
-        coalescer.push({
-          mailboxId: evt.mailboxId,
-          threadId: evt.threadId,
-          counts: true,
-          folders: true,
-        });
-        break;
-      }
-      case "thread_read": {
-        // A peer device changed the thread's read state. Mirror its unread
-        // badge locally and reconcile counts; on read, dismiss its push.
-        patchThreadsInLists(qc, evt.mailboxId, [evt.threadId], {
-          unreadCount: evt.read ? 0 : 1,
-        });
-        coalescer.push({
-          mailboxId: evt.mailboxId,
-          threadId: evt.threadId,
-          counts: true,
-          folders: true,
-        });
-        if (evt.read) dismissThreadNotification(evt.threadId);
-        break;
-      }
-      case "mailbox_read": {
-        // A whole view was marked read on another device. The affected set
-        // isn't enumerated, so refetch lists/counts (open thread included —
-        // its cards show read state) and clear the mailbox's notifications.
-        coalescer.push({ mailboxId: evt.mailboxId, counts: true, folders: true });
-        qc.invalidateQueries({ queryKey: ["thread"] });
-        dismissMailboxNotifications(evt.mailboxId);
-        break;
-      }
-      case "mailbox_expired": {
-        qc.invalidateQueries({ queryKey: keys.mailboxes() });
-        break;
-      }
-      case "mailbox_changed": {
-        // An IMAP client changed flags/placement somewhere in the mailbox —
-        // no per-thread detail, so refresh lists, counts, and folders.
-        coalescer.push({ mailboxId: evt.mailboxId, counts: true, folders: true });
-        qc.invalidateQueries({ queryKey: ["thread"] });
-        break;
-      }
-      case "scheduled_send_failed": {
-        // The send was reverted to a draft — refresh the drafts list and warn.
-        qc.invalidateQueries({ queryKey: keys.drafts(evt.mailboxId) });
-        qc.invalidateQueries({ queryKey: keys.drafts("all") });
-        qc.invalidateQueries({ queryKey: keys.folderCounts(evt.mailboxId) });
-        toast.error(`Scheduled send failed: ${evt.error}`);
-        break;
-      }
-      case "reminder_fired": {
-        // A reminder's time arrived (on any device). Refresh the bell and
-        // surface a toast that jumps to the thread.
-        qc.invalidateQueries({ queryKey: keys.reminders() });
-        toast(evt.subject || "Reminder", {
-          description: evt.note || undefined,
-          action: navigate
-            ? {
-                label: "Open",
-                onClick: () => navigate({ mailboxId: evt.mailboxId, threadId: evt.threadId }),
-              }
-            : undefined,
-        });
-        break;
-      }
-      case "ping":
-        break;
-    }
+    handleHubEvent(qc, evt, coalescer, navigate);
   };
 
   function open(): void {
     if (closed) return;
-    es = new EventSource("/api/stream", { withCredentials: true });
+    const source = new EventSource("/api/stream", { withCredentials: true });
+    es = source;
+    // The server ended this stream on purpose: reopen now, with no error to report.
+    source.addEventListener(STREAM_RECONNECT, () => {
+      source.close();
+      open();
+    });
     es.addEventListener("open", () => {
       setStreamStatus("connected");
       lastEventAt = Date.now();
@@ -235,9 +256,10 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
 
   // EventSource retries CONNECTING failures itself but gives up for good once
   // CLOSED; regaining the network or returning to the tab is the moment to
-  // force a fresh connection either way. After a sleep the socket can also be
-  // dead while still reading OPEN — the hub pings every 25s, so silence past
-  // STALE_AFTER_MS means reopen.
+  // force a fresh connection either way. The socket can also be dead while
+  // still reading OPEN (a sleep, a dropped proxy) — the hub pings every 25s, so
+  // silence past STALE_AFTER_MS means reopen; the watchdog catches that in a
+  // tab that stays visible.
   const onWake = () => {
     if (closed || document.visibilityState === "hidden") return;
     if (es && (es.readyState !== EventSource.OPEN || Date.now() - lastEventAt > STALE_AFTER_MS)) {
@@ -247,6 +269,7 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
   };
   window.addEventListener("online", onWake);
   document.addEventListener("visibilitychange", onWake);
+  const watchdog = setInterval(onWake, STALE_AFTER_MS / 2);
 
   open();
 
@@ -254,6 +277,7 @@ export function connectStream(qc: QueryClient, navigate?: Navigate): () => void 
     closed = true;
     window.removeEventListener("online", onWake);
     document.removeEventListener("visibilitychange", onWake);
+    clearInterval(watchdog);
     es?.close();
     if (resyncTimer) clearTimeout(resyncTimer);
     coalescer.dispose();

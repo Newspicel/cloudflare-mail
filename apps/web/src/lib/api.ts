@@ -56,6 +56,11 @@ type OkBody<R> =
       : never
     : never;
 
+/** The success body of an RPC endpoint: `RpcData<typeof rpc.domains.$get>`. */
+export type RpcData<F extends (...args: never[]) => Promise<unknown>> = OkBody<
+  Awaited<ReturnType<F>>
+>;
+
 // Await an RPC call, keeping the old `api()` error contract: non-2xx throws an
 // ApiError carrying status + parsed payload; 204 resolves to undefined.
 export async function unwrap<R extends ClientResponse<unknown, number, ResponseFormat>>(

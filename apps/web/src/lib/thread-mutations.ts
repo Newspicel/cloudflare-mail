@@ -1,4 +1,9 @@
-import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  type UseMutationOptions,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { toast } from "sonner";
 import { invalidateThreadChange, restoreSnapshot, snapshotMailboxThreads } from "./invalidate.ts";
 import { keys } from "./query-keys.ts";
@@ -32,17 +37,23 @@ interface Config<V, R> {
 
 // The cancel → snapshot → mutate → restore-on-error → toast → settle dance,
 // in one place so every thread mutation gets the same optimistic UX.
-export function useThreadListMutation<V, R = unknown>({
-  mailboxId,
-  mutationFn,
-  optimistic,
-  alsoMailboxIds,
-  threadId,
-  onApply,
-  errorMessage = "Failed",
-}: Config<V, R>) {
-  const qc = useQueryClient();
-  return useMutation({
+export function useThreadListMutation<V, R = unknown>(config: Config<V, R>) {
+  return useMutation(threadListMutationOptions(useQueryClient(), config));
+}
+
+export function threadListMutationOptions<V, R>(
+  qc: QueryClient,
+  {
+    mailboxId,
+    mutationFn,
+    optimistic,
+    alsoMailboxIds,
+    threadId,
+    onApply,
+    errorMessage = "Failed",
+  }: Config<V, R>,
+) {
+  return {
     mutationFn,
     onMutate: async (vars: V) => {
       if (!optimistic) {
@@ -64,5 +75,10 @@ export function useThreadListMutation<V, R = unknown>({
     // state, so mailbox badges and folder membership are always in scope.
     onSettled: () =>
       invalidateThreadChange(qc, { mailboxId, threadId, counts: true, folders: true }),
-  });
+  } satisfies UseMutationOptions<
+    R,
+    unknown,
+    V,
+    { snapshot?: ReturnType<typeof snapshotMailboxThreads> }
+  >;
 }

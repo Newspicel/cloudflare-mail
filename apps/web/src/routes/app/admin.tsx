@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
+import { ApnsSection } from "@/components/admin/apns-section.tsx";
 import { BlockingSection } from "@/components/admin/blocking-section.tsx";
 import { DomainsSection } from "@/components/admin/domains-section.tsx";
-import { MailboxesSection } from "@/components/admin/mailboxes-section.tsx";
+import { MailboxesSection } from "@/components/admin/mailboxes/mailboxes-section.tsx";
 import { ServiceSection } from "@/components/admin/service-section.tsx";
 import { UsersSection } from "@/components/admin/users-section.tsx";
 import { Tabs, TabsIndicator, TabsList, TabsTab } from "@/components/ui/tabs.tsx";
@@ -13,7 +14,7 @@ export const Route = createFileRoute("/app/admin")({
   component: AdminPage,
 });
 
-type Tab = "domains" | "users" | "mailboxes" | "service" | "blocking";
+type Tab = "domains" | "users" | "mailboxes" | "service" | "blocking" | "push";
 
 function AdminPage() {
   const { data: meData, isLoading } = useQuery(meQuery);
@@ -44,6 +45,7 @@ function AdminPage() {
               <TabsTab value="mailboxes">Mailboxes</TabsTab>
               <TabsTab value="service">Service</TabsTab>
               <TabsTab value="blocking">Blocking</TabsTab>
+              <TabsTab value="push">Push</TabsTab>
               <TabsIndicator />
             </TabsList>
           </Tabs>
@@ -53,6 +55,7 @@ function AdminPage() {
         {isAdmin && tab === "users" && <UsersSection />}
         {isAdmin && tab === "service" && <ServiceSection />}
         {isAdmin && tab === "blocking" && <BlockingSection />}
+        {isAdmin && tab === "push" && <ApnsSection />}
         {(tab === "mailboxes" || !isAdmin) && <MailboxesSection />}
       </div>
     </div>

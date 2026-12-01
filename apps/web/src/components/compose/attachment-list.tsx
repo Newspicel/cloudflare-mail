@@ -6,15 +6,17 @@ import { Item, ItemActions, ItemContent, ItemMedia, ItemTitle } from "@/componen
 import { formatBytes, type UploadedAttachment } from "./compose-utils.ts";
 
 // The non-inline attachments listed under the body (inline images live in the
-// HTML itself), then a forwarded original's files, which go out with it as is.
+// HTML itself), then the forwarded original's files still going out with it.
 export function AttachmentList({
   attachments,
   forwarded,
   onRemove,
+  onRemoveForwarded,
 }: {
   attachments: UploadedAttachment[];
   forwarded: AttachmentDto[];
   onRemove: (r2Key: string) => void;
+  onRemoveForwarded: (id: string) => void;
 }) {
   if (!attachments.some((a) => !a.inline) && forwarded.length === 0) return null;
   return (
@@ -34,6 +36,14 @@ export function AttachmentList({
               </Badge>
               <Badge className="shrink-0 font-normal">Forwarded</Badge>
             </ItemContent>
+            <ItemActions>
+              <IconButton
+                label={`Remove ${a.filename}`}
+                icon={X}
+                size="icon-sm"
+                onClick={() => onRemoveForwarded(a.id)}
+              />
+            </ItemActions>
           </Item>
         </li>
       ))}

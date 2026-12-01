@@ -13,19 +13,10 @@ import { optimisticOn } from "@/components/settings-ui.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { useConfirm, useConfirmHelpers } from "@/components/ui/confirm.tsx";
 import { Input } from "@/components/ui/input.tsx";
-import { rpc, unwrap } from "@/lib/api.ts";
+import { type RpcData, rpc, unwrap } from "@/lib/api.ts";
 import { meQuery } from "@/lib/queries.ts";
 
-// The wire format carries `role` as a plain string.
-type AdminUserRow = Omit<AdminUser, "role"> & { role: string };
-
-interface UserInviteRow {
-  id: string;
-  email: string;
-  role: "admin" | "user";
-  expiresAt: string;
-  usedAt: string | null;
-}
+type UserInviteRow = RpcData<typeof rpc.users.invites.$get>["invites"][number];
 
 export function UsersSection() {
   const qc = useQueryClient();
@@ -178,7 +169,7 @@ export function UsersSection() {
   );
 }
 
-function UserRow({ user }: { user: AdminUserRow }) {
+function UserRow({ user }: { user: AdminUser }) {
   const qc = useQueryClient();
   const confirm = useConfirm();
   const { data: meData } = useQuery(meQuery);

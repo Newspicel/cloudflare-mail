@@ -140,29 +140,72 @@ function LabelsMenuShell({ size = "icon", tooltip, ...rest }: ShellProps) {
   );
 }
 
+export function NewLabelForm({
+  mailboxId,
+  onCreated,
+  onCancel,
+}: {
+  mailboxId: string;
+  onCreated: (labelId: string) => void;
+  onCancel: () => void;
+}) {
+  const qc = useQueryClient();
+  const [name, setName] = useState("");
+  const [color, setColor] = useState(DEFAULT_COLOR);
+
+  // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- onSuccess refreshes label caches via invalidateLabels()
+  const create = useMutation({
+    mutationFn: () => unwrap(rpc.labels.$post({ json: { mailboxId, name: name.trim(), color } })),
+    onSuccess: (res) => {
+      invalidateLabels(qc, mailboxId);
+      onCreated(res.id);
+    },
+    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
+  });
+  const ready = name.trim().length > 0 && !create.isPending;
+
+  return (
+    <div className="mb-2 space-y-2 rounded-md border bg-card p-2">
+      <Input
+        ref={(el) => el?.focus()}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          if (ready) create.mutate();
+        }}
+        placeholder="Label name"
+        aria-label="Label name"
+        maxLength={64}
+      />
+      <ColorField color={color} onChange={setColor} />
+      <div className="flex gap-2">
+        <Button
+          variant="primary"
+          size="sm"
+          className="flex-1"
+          onClick={() => create.mutate()}
+          disabled={!ready}
+        >
+          {create.isPending ? "Creating…" : "Create"}
+        </Button>
+        <Button variant="outline" size="sm" onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function LabelsPopover({ mailboxId, applied, partial, busy, onToggle }: ShellProps) {
   const qc = useQueryClient();
   const confirm = useConfirm();
   const { data: labelsData } = useQuery(labelsQuery(mailboxId));
 
   const [creating, setCreating] = useState(false);
-  const [name, setName] = useState("");
-  const [color, setColor] = useState(DEFAULT_COLOR);
 
   const invalidate = () => invalidateLabels(qc, mailboxId);
-
-  // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- onSuccess refreshes label caches via invalidate()
-  const create = useMutation({
-    mutationFn: () => unwrap(rpc.labels.$post({ json: { mailboxId, name: name.trim(), color } })),
-    onSuccess: (res) => {
-      setCreating(false);
-      setName("");
-      setColor(DEFAULT_COLOR);
-      invalidate();
-      onToggle(res.id, true);
-    },
-    onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Failed"),
-  });
 
   // eslint-disable-next-line react-doctor/query-mutation-missing-invalidation -- onSuccess refreshes label caches via invalidate()
   const remove = useMutation({
@@ -198,30 +241,14 @@ function LabelsPopover({ mailboxId, applied, partial, busy, onToggle }: ShellPro
       </div>
 
       {creating && (
-        <div className="mb-2 space-y-2 rounded-md border bg-card p-2">
-          <Input
-            ref={(el) => el?.focus()}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Label name"
-            maxLength={64}
-          />
-          <ColorField color={color} onChange={setColor} />
-          <div className="flex gap-2">
-            <Button
-              variant="primary"
-              size="sm"
-              className="flex-1"
-              onClick={() => create.mutate()}
-              disabled={!name.trim() || create.isPending}
-            >
-              {create.isPending ? "Creating…" : "Create"}
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setCreating(false)}>
-              Cancel
-            </Button>
-          </div>
-        </div>
+        <NewLabelForm
+          mailboxId={mailboxId}
+          onCreated={(labelId) => {
+            setCreating(false);
+            onToggle(labelId, true);
+          }}
+          onCancel={() => setCreating(false)}
+        />
       )}
 
       <ul className="max-h-64 overflow-y-auto">

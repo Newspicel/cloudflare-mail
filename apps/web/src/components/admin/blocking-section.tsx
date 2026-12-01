@@ -7,30 +7,10 @@ import { TokenField } from "@/components/token-field.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { useConfirm, useConfirmHelpers } from "@/components/ui/confirm.tsx";
 import { Input } from "@/components/ui/input.tsx";
-import { rpc, unwrap } from "@/lib/api.ts";
+import { type RpcData, rpc, unwrap } from "@/lib/api.ts";
 
-interface BlockEntry {
-  id: string;
-  type: "email" | "domain";
-  value: string;
-  reason: string | null;
-  createdAt: string;
-  createdByName: string | null;
-}
-
-interface BlockReq {
-  id: string;
-  type: "email" | "domain";
-  value: string;
-  fromName: string | null;
-  subject: string | null;
-  note: string | null;
-  status: "pending" | "approved" | "denied";
-  createdAt: string;
-  reviewedAt: string | null;
-  requestedByName: string | null;
-  requestedByEmail: string | null;
-}
+type BlockEntry = RpcData<typeof rpc.admin.block.entries.$get>["entries"][number];
+type BlockReq = RpcData<typeof rpc.admin.block.requests.$get>["requests"][number];
 
 type RequestAction = "approve" | "deny" | "dismiss";
 

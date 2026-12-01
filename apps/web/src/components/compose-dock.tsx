@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { normalizeMessageId } from "@cfmail/shared";
+import { ATTACHMENT_LIMITS } from "@cfmail/shared/limits";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -22,13 +22,24 @@ import { contactsQuery, mailboxesQuery, meQuery, messageBodyQuery } from "@/lib/
 import { keys } from "@/lib/query-keys.ts";
 import { fillTemplate, type TemplateContext } from "@/lib/templates.ts";
 import { formatDateTime, resolveDateTimeFmt } from "@/lib/time.ts";
-import {
-  AddressField,
-  collectRecipients,
-  hasRecipients,
-  type RecipientsValue,
-} from "./address-field.tsx";
+import { AddressField } from "./address-field.tsx";
 import { AttachmentList } from "./compose/attachment-list.tsx";
+import {
+  canSend,
+  forwardedFiles as carriedFiles,
+  committedAddresses,
+  composeTitle,
+  initialFields,
+  isBlank,
+  outboundAttachments,
+  quoteRefFor,
+  recipientsOk,
+  scheduleProblem,
+  selfAddresses,
+  sendableMailboxes,
+  sendWarnings,
+  threadingFor,
+} from "./compose/compose-model.ts";
 import {
   type ComposeState,
   closeCompose,
@@ -39,23 +50,19 @@ import {
 } from "./compose/compose-store.ts";
 import {
   type BodyFormat,
-  MAX_ATTACHMENTS,
-  mentionsAttachment,
-  parseAddressList,
-  plusBase,
-  prefixSubject,
-  replyRecipients,
+  collectRecipients,
+  type RecipientsValue,
   resolveInlineImages,
 } from "./compose/compose-utils.ts";
 import { FollowUpPopover, TemplatesPopover } from "./compose/footer-popovers.tsx";
 import { FromField } from "./compose/from-field.tsx";
 import { ImageChoiceDialog } from "./compose/image-choice-dialog.tsx";
 import { loadMarkdownLibs, useMarkdownLibs } from "./compose/markdown-libs.ts";
+import { QuotedOriginal } from "./compose/quoted-original.tsx";
 import { SchedulePopover } from "./compose/schedule-popover.tsx";
 import { useAttachments } from "./compose/use-attachments.ts";
 import { type DraftSnapshot, useDraftPersistence } from "./compose/use-draft-persistence.ts";
 import { useFromAddress } from "./compose/use-from-address.ts";
-import { EmailFrame } from "./email-frame.tsx";
 import {
   FormatToolbar,
   htmlToText,
@@ -88,9 +95,6 @@ export function ComposeDock() {
   return <ComposeForm key={composeKey(s)} state={s} />;
 }
 
-// Seeded recipients (mailto, `/compose?to=`) may carry display names.
-const seedList = (list: string[] | undefined) => (list ?? []).flatMap(parseAddressList);
-
 // Inline value text for a Field's control (From/Subject), aligned to the label
 // baseline and growing only on wrap. Shared by the <Field> rows below.
 const FIELD_INPUT =
@@ -113,35 +117,29 @@ export function ComposeForm({
   const { data: meData } = useQuery(meQuery);
   const templates = prefs.templates ?? [];
   const contacts = contactsData?.contacts ?? [];
-  const sendable = (mailboxes?.mailboxes ?? []).filter((m) => (m.perms & 2) === 2);
+  const sendable = sendableMailboxes(mailboxes?.mailboxes ?? []);
   const d = s.draft;
   const rep = s.replyToMessage;
   const fwd = s.forwardMessage;
+  // A forward's original attachments the user removed; a reopened draft keeps them out.
+  const [omitted, setOmitted] = useState<string[]>(() => d?.quoteOmitAttachmentIds ?? []);
   // The original message to quote, as a stable {messageId, kind} ref. Works for
   // a live reply/forward and for a reopened draft that persisted its quote.
-  // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds `flush`'s deps (autosave), which exhaustive-deps requires
-  const quoteRef = useMemo<{
-    messageId: string;
-    kind: "reply" | "forward";
-  } | null>(() => {
-    if (rep) return { messageId: rep.id, kind: "reply" };
-    if (fwd) return { messageId: fwd.id, kind: "forward" };
-    if (d?.quoteMessageId && d.quoteKind) return { messageId: d.quoteMessageId, kind: d.quoteKind };
-    return null;
-  }, [rep, fwd, d]);
-
-  // Base addresses that are "us" (plus-tags stripped), kept out of reply
-  // recipients: the reply mailbox's own address plus the envelope recipient
-  // the mail was delivered to.
-  const selfAddrs = (() => {
-    const set = new Set<string>();
-    const mbAddr = (mailboxes?.mailboxes ?? []).find((m) => m.id === rep?.mailboxId)?.address;
-    for (const a of [mbAddr, rep?.deliveredTo]) {
-      const base = a && plusBase(a);
-      if (base) set.add(base);
-    }
-    return set;
-  })();
+  // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds the autosave snapshot, which exhaustive-deps requires
+  const quoteRef = useMemo(
+    () => quoteRefFor({ replyToMessage: rep, forwardMessage: fwd, draft: d }, omitted),
+    [rep, fwd, d, omitted],
+  );
+  const [init] = useState(() =>
+    initialFields(
+      s,
+      selfAddresses(
+        (mailboxes?.mailboxes ?? []).find((m) => m.id === rep?.mailboxId)?.address,
+        rep?.deliveredTo,
+      ),
+      prefs.composeDefaultMode,
+    ),
+  );
 
   const from = useFromAddress({
     draft: d,
@@ -153,49 +151,17 @@ export function ComposeForm({
   const { mailboxId, fromAddress, currentFrom } = from;
   // PGP policy of the selected sending mailbox — drives the compose indicator.
   const pgpMode = sendable.find((m) => m.id === mailboxId)?.pgpMode ?? "off";
-  const [to, setTo] = useState<RecipientsValue>(() => {
-    if (d) return { items: d.toAddrs ?? [], input: "" };
-    if (rep) return { items: replyRecipients(rep, Boolean(s.replyAll), selfAddrs).to, input: "" };
-    return { items: seedList(s.initialTo), input: "" };
-  });
-  const [cc, setCc] = useState<RecipientsValue>(() => {
-    if (d) return { items: d.ccAddrs ?? [], input: "" };
-    if (rep && s.replyAll) return { items: replyRecipients(rep, true, selfAddrs).cc, input: "" };
-    return { items: seedList(s.initialCc), input: "" };
-  });
-  const [bcc, setBcc] = useState<RecipientsValue>(() => ({
-    items: d?.bccAddrs ?? seedList(s.initialBcc),
-    input: "",
-  }));
-  const [showCc, setShowCc] = useState(
-    Boolean(
-      (d?.ccAddrs?.length ?? 0) ||
-        (d?.bccAddrs?.length ?? 0) ||
-        cc.items.length ||
-        bcc.items.length,
-    ),
-  );
-  const [showQuote, setShowQuote] = useState(false);
-  const [subject, setSubject] = useState(
-    d
-      ? d.subject
-      : rep
-        ? prefixSubject(rep.subject, "Re")
-        : fwd
-          ? prefixSubject(fwd.subject, "Fwd")
-          : (s.initialSubject ?? ""),
-  );
+  const [to, setTo] = useState<RecipientsValue>(init.to);
+  const [cc, setCc] = useState<RecipientsValue>(init.cc);
+  const [bcc, setBcc] = useState<RecipientsValue>(init.bcc);
+  const [showCc, setShowCc] = useState(init.showCc);
+  const [subject, setSubject] = useState(init.subject);
   // Body editor format. Default is a plain-text email; it only becomes an HTML
   // mail once rich formatting is actually used (or markdown is rendered).
-  // A seeded body (AI smart-reply) opens in plain text so it lands in the text
-  // buffer regardless of the user's default editor.
-  const initialFormat: BodyFormat =
-    d?.format ??
-    (d?.markdown ? "markdown" : s.initialBody ? "text" : (prefs.composeDefaultMode ?? "text"));
-  const [mode, setMode] = useState<BodyFormat>(initialFormat);
+  const [mode, setMode] = useState<BodyFormat>(init.mode);
   // `text` holds the plain/markdown source; `html` holds the rich-mode body.
-  const [text, setText] = useState(d && initialFormat !== "html" ? d.body : (s.initialBody ?? ""));
-  const [html, setHtml] = useState(d && initialFormat === "html" ? d.body : "");
+  const [text, setText] = useState(init.text);
+  const [html, setHtml] = useState(init.html);
   const editorRef = useRef<RichEditorHandle>(null);
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
   // A format command queued while still in plain text — applied once the editor
@@ -206,6 +172,7 @@ export function ComposeForm({
   // plain-text draft to rich when needed.
   const attach = useAttachments({
     initial: d?.attachments ?? [],
+    liveCids: () => (mode === "html" ? resolveInlineImages(html).usedCids : new Set<string>()),
     embedInlineHtml: (imgHtml) => {
       const editor = editorRef.current;
       if (mode === "html" && editor) {
@@ -221,31 +188,13 @@ export function ComposeForm({
   });
   const { attachments, uploading } = attach;
 
-  // The original body, fetched for the quoted-message preview. The server
-  // re-quotes from the raw `.eml` at send time (mail/quote.ts); this is only so
-  // the composer can show what's being included.
+  // The original being quoted: its body for the preview, its files for a forward.
   const { data: origBodyData } = useQuery({
     ...messageBodyQuery(quoteRef?.messageId ?? ""),
     enabled: Boolean(quoteRef),
   });
   // A forward carries the original's files (attached server-side at send).
-  const forwardedFiles =
-    quoteRef?.kind === "forward" ? (origBodyData?.attachments ?? []).filter((a) => !a.inline) : [];
-  // sanitize-email pulls in DOMPurify; loaded on demand (only a reply/forward
-  // has a quoted body to sanitize) so it stays out of the first-paint chunk.
-  const [quoted, setQuoted] = useState<{ raw: string; html: string } | null>(null);
-  const quotedHtml = origBodyData?.html && quoted?.raw === origBodyData.html ? quoted.html : null;
-  useEffect(() => {
-    const raw = origBodyData?.html;
-    if (!raw) return;
-    let cancelled = false;
-    void import("@/lib/sanitize-email.ts").then(({ sanitizeEmailHtml }) => {
-      if (!cancelled) setQuoted({ raw, html: sanitizeEmailHtml(raw) });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [origBodyData?.html]);
+  const forwardedFiles = carriedFiles(quoteRef, origBodyData?.attachments, omitted);
   const [preview, setPreview] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -254,20 +203,11 @@ export function ComposeForm({
   const [followUpDays, setFollowUpDays] = useState(3);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Threading context: a reopened draft carries it; a fresh reply derives it
-  // from the message being answered.
-  const inReplyTo = d?.inReplyTo ?? normalizeMessageId(rep?.messageIdHdr) ?? undefined;
-  // Stable identity: it feeds the autosave `flush`, whose change would flush
-  // on every render and bypass the debounce.
+  // Stable identity: `references` feeds the autosave `flush`, whose change
+  // would flush on every render and bypass the debounce.
   // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- see above
-  const references = useMemo(
-    () =>
-      d?.references ??
-      (rep
-        ? [...(rep.references ?? []), normalizeMessageId(rep.messageIdHdr)].filter(
-            (x): x is string => Boolean(x),
-          )
-        : undefined),
+  const { inReplyTo, references } = useMemo(
+    () => threadingFor({ draft: d, replyToMessage: rep }),
     [d, rep],
   );
 
@@ -291,17 +231,18 @@ export function ComposeForm({
       body,
       format: mode,
       attachments,
+      quote: quoteRef,
     };
-    const bodyText = mode === "html" ? htmlToText(html) : text;
-    const isEmpty =
-      !toList.length &&
-      !ccList.length &&
-      !bccList.length &&
-      !subject &&
-      !bodyText.trim() &&
-      attachments.length === 0;
+    const isEmpty = isBlank({
+      to,
+      cc,
+      bcc,
+      subject,
+      bodyText: mode === "html" ? htmlToText(html) : text,
+      attachments: attachments.length,
+    });
     return { snap, isEmpty };
-  }, [mailboxId, fromAddress, to, cc, bcc, subject, text, html, mode, attachments]);
+  }, [mailboxId, fromAddress, to, cc, bcc, subject, text, html, mode, attachments, quoteRef]);
 
   const { saveState, invalidateDrafts, deleteDraft, ensureDraftSaved, suppressCloseFlush } =
     useDraftPersistence({
@@ -310,7 +251,6 @@ export function ComposeForm({
       mailboxId,
       inReplyTo,
       references,
-      quoteRef,
       currentSnapshot,
     });
 
@@ -350,12 +290,7 @@ export function ComposeForm({
     const body = await buildBody();
     const ccList = collectRecipients(cc);
     const bccList = collectRecipients(bcc);
-    // Drop inline images whose <img> was removed from the body; they're dead
-    // weight that would arrive as orphaned, never-rendered attachments.
     const usedCids = mode === "html" ? resolveInlineImages(html).usedCids : new Set<string>();
-    const outAttachments = attachments.filter(
-      (a) => !a.inline || (a.contentId ? usedCids.has(a.contentId) : false),
-    );
     return {
       mailboxId,
       fromAddress: fromAddress ?? undefined,
@@ -368,14 +303,7 @@ export function ComposeForm({
       inReplyTo,
       references,
       quote: quoteRef ?? undefined,
-      attachments: outAttachments.length
-        ? outAttachments.map((a) => ({
-            r2Key: a.r2Key,
-            filename: a.filename,
-            contentType: a.contentType,
-            ...(a.inline ? { inline: true, contentId: a.contentId } : {}),
-          }))
-        : undefined,
+      attachments: outboundAttachments(attachments, usedCids),
       followUpDays: followUp ? followUpDays : undefined,
     };
   };
@@ -430,10 +358,7 @@ export function ComposeForm({
   // reach this server, so a reply would bounce. Only committed chips are checked
   // (not the in-progress input), and the query is keyed by the address set so
   // identical sets are served from cache rather than refetched on every keystroke.
-  const recipientAddrs = (() => {
-    const all = [...to.items, ...cc.items, ...bcc.items].map((a) => a.address.trim().toLowerCase());
-    return [...new Set(all)].filter((a) => a.includes("@"));
-  })();
+  const recipientAddrs = committedAddresses(to, cc, bcc);
   const { data: blockedData } = useQuery({
     queryKey: ["blocklist-check", recipientAddrs],
     queryFn: () => unwrap(rpc.blocklist.check.$post({ json: { addresses: recipientAddrs } })),
@@ -441,6 +366,16 @@ export function ComposeForm({
     staleTime: 30_000,
   });
   const blockedRecipients = recipientAddrs.length ? (blockedData?.blocked ?? []) : [];
+
+  const addressesOk = recipientsOk(to, cc, bcc);
+  const ready = canSend({
+    mailboxId,
+    to,
+    cc,
+    bcc,
+    uploading,
+    busy: send.isPending || schedule.isPending,
+  });
 
   // Close the dock, or close the OS window when running as a pop-out.
   function finish() {
@@ -478,42 +413,15 @@ export function ComposeForm({
     })();
   }
 
-  // Last checks before mail leaves: a missing subject, the classic "forgot the
-  // attachment", and a blocked recipient. Only the body the user actually
-  // composed is scanned — the quoted reply/forward original lives server-side
-  // and never reaches here, so it can't trip a false warning.
   async function passesSendGuards(): Promise<boolean> {
-    if (
-      !subject.trim() &&
-      !(await confirm({
-        title: "Send without a subject?",
-        description: "This message has no subject, so it's easy to miss in the recipient's inbox.",
-        confirmLabel: "Send anyway",
-      }))
-    )
-      return false;
-    const composed = mode === "html" ? htmlToText(html) : text;
-    if (
-      attachments.length === 0 &&
-      forwardedFiles.length === 0 &&
-      uploading === 0 &&
-      mentionsAttachment(composed) &&
-      !(await confirm({
-        title: "Send without an attachment?",
-        description: "It looks like you mentioned an attachment, but nothing is attached.",
-        confirmLabel: "Send anyway",
-      }))
-    )
-      return false;
-    if (
-      blockedRecipients.length > 0 &&
-      !(await confirm({
-        title: "Send to a blocked address?",
-        description: `You've blocked ${blockedRecipients.join(", ")}. They can't reach this server, so you won't receive any reply.`,
-        confirmLabel: "Send anyway",
-      }))
-    )
-      return false;
+    const warnings = sendWarnings({
+      subject,
+      composed: mode === "html" ? htmlToText(html) : text,
+      attached: attachments.length + forwardedFiles.length + uploading,
+      blocked: blockedRecipients,
+    });
+    for (const w of warnings)
+      if (!(await confirm({ ...w, confirmLabel: "Send anyway" }))) return false;
     return true;
   }
 
@@ -523,12 +431,9 @@ export function ComposeForm({
 
   // Schedule the send for `when`, applying the same pre-send guards.
   async function scheduleSend(when: Date) {
-    if (Number.isNaN(when.getTime())) {
-      toast.error("Pick a valid date and time");
-      return;
-    }
-    if (when.getTime() < Date.now() + 60_000) {
-      toast.error("Pick a time at least a minute from now");
+    const invalid = scheduleProblem(when, Date.now());
+    if (invalid) {
+      toast.error(invalid);
       return;
     }
     if (!(await passesSendGuards())) return;
@@ -542,7 +447,7 @@ export function ComposeForm({
     if (!prefs.sendShortcut) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
-      if (!send.isPending && uploading === 0 && mailboxId && hasRecipients(to)) void attemptSend();
+      if (ready) void attemptSend();
     }
   }
 
@@ -603,17 +508,7 @@ export function ComposeForm({
     }
   }
 
-  const titleText = rep
-    ? s.replyAll
-      ? "Reply all"
-      : "Reply"
-    : fwd
-      ? "Forward"
-      : quoteRef?.kind === "reply"
-        ? "Reply"
-        : quoteRef?.kind === "forward"
-          ? "Forward"
-          : "New message";
+  const titleText = composeTitle(s, quoteRef);
 
   const content = (
     <>
@@ -796,65 +691,28 @@ export function ComposeForm({
           onRemove={(r2Key) =>
             attach.setAttachments((prev) => prev.filter((x) => x.r2Key !== r2Key))
           }
+          onRemoveForwarded={(id) => setOmitted((prev) => [...prev, id])}
         />
         {quoteRef && (
-          <div className="mt-2 border-t pt-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setShowQuote((v) => !v)}
-              className="h-6 px-1.5 text-[11px]"
-            >
-              {showQuote ? "Hide" : "Show"} quoted message
-            </Button>
-            <p className="mt-0.5 px-1.5 text-[11px] text-muted-foreground/70">
-              The original message is included below your{" "}
-              {quoteRef.kind === "forward" ? "forward" : "reply"}.
-            </p>
-            {showQuote && (
-              <div className="mt-2 max-h-64 overflow-y-auto rounded-md border bg-muted/30">
-                {quotedHtml ? (
-                  // Same sandboxed isolation as the message view — the quoted
-                  // body is untrusted mail too.
-                  <EmailFrame html={quotedHtml} />
-                ) : (
-                  <pre className="whitespace-pre-wrap px-3 py-2 font-sans text-[12px] text-muted-foreground">
-                    {origBodyData?.text ?? rep?.snippet ?? fwd?.snippet ?? ""}
-                  </pre>
-                )}
-              </div>
-            )}
-          </div>
+          <QuotedOriginal
+            kind={quoteRef.kind}
+            html={origBodyData?.html}
+            text={origBodyData?.text ?? rep?.snippet ?? fwd?.snippet ?? ""}
+          />
         )}
       </div>
 
       <div className="flex items-center justify-between gap-3 border-t bg-muted/40 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-2">
         <div className="flex items-center gap-1">
           <ButtonGroup>
-            <Button
-              variant="primary"
-              onClick={() => void attemptSend()}
-              disabled={
-                send.isPending ||
-                schedule.isPending ||
-                uploading > 0 ||
-                !mailboxId ||
-                !hasRecipients(to)
-              }
-            >
+            <Button variant="primary" onClick={() => void attemptSend()} disabled={!ready}>
               {send.isPending ? <Spinner /> : <Send />}
               {send.isPending ? "Sending…" : "Send"}
             </Button>
             <SchedulePopover
               open={scheduleOpen}
               onOpenChange={setScheduleOpen}
-              disabled={
-                send.isPending ||
-                schedule.isPending ||
-                uploading > 0 ||
-                !mailboxId ||
-                !hasRecipients(to)
-              }
+              disabled={!ready}
               pending={schedule.isPending}
               onSchedule={(when) => void scheduleSend(when)}
             />
@@ -863,7 +721,7 @@ export function ComposeForm({
             label="Attach files"
             icon={Paperclip}
             onClick={() => fileInputRef.current?.click()}
-            disabled={attachments.length >= MAX_ATTACHMENTS}
+            disabled={attachments.length >= ATTACHMENT_LIMITS.maxCount}
           />
           <input
             ref={fileInputRef}
@@ -901,6 +759,8 @@ export function ComposeForm({
                 <Spinner className="size-3" />
                 Uploading {uploading}…
               </>
+            ) : !addressesOk ? (
+              <span className="text-destructive">Fix the highlighted address to send</span>
             ) : sendable.length === 0 ? (
               "No sendable mailboxes"
             ) : saveState === "error" ? (

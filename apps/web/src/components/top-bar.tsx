@@ -1,4 +1,4 @@
-import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
   ArrowRight,
@@ -14,11 +14,10 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
-import { authClient } from "@/lib/auth-client.ts";
 import { cn } from "@/lib/cn.ts";
 import { useDateTimeFmt } from "@/lib/prefs.ts";
-import { disablePush } from "@/lib/push.ts";
 import { meQuery, type SearchResult, searchHitView, searchQuery } from "@/lib/queries.ts";
+import { signOut } from "@/lib/sign-out.ts";
 import { useStreamStatus } from "@/lib/sse.ts";
 import { type Theme, useTheme } from "@/lib/theme.ts";
 import { type DateTimeFmt, formatStamp } from "@/lib/time.ts";
@@ -91,17 +90,6 @@ const THEME_OPTIONS: { value: Theme; label: string; icon: typeof Monitor }[] = [
   { value: "light", label: "Light", icon: Sun },
   { value: "dark", label: "Dark", icon: Moon },
 ];
-
-// Every sign-out goes through here: drop this user's cached mail, then replace
-// the entry so the mailbox isn't one Back away.
-// `keepPush` is for signing straight back in as the same person (a step-up),
-// where dropping this device's push subscription would silently mute it.
-export async function signOut(qc: QueryClient, opts?: { keepPush?: boolean }) {
-  if (!opts?.keepPush) await disablePush().catch(() => {});
-  await authClient.signOut();
-  qc.clear();
-  window.location.replace("/login");
-}
 
 function AccountMenu({
   email,

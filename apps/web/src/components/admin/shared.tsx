@@ -8,46 +8,18 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select.tsx";
+import type { RpcData, rpc } from "@/lib/api.ts";
 import { cn } from "@/lib/cn.ts";
 import type { MailboxSummary } from "@/lib/queries.ts";
 
-// Building blocks and shared row types for the Admin surface.
+// Building blocks and the wire rows shared across the Admin surface.
 
-export interface Domain {
-  id: string;
-  name: string;
-  allowedKinds: number;
-  spfOk: boolean;
-  dkimOk: boolean;
-  dmarcOk: boolean;
-  lastCheckedAt: string | null;
-}
-
-export interface AdminUser {
-  id: string;
-  email: string;
-  name: string;
-  role: "admin" | "user";
-  banned: boolean;
-  createdAt: string;
-}
-
-export interface DomainGrantRow {
-  domainId: string;
-  domainName: string;
-  allowedKinds: number;
-}
-
-export interface AdminMailbox {
-  id: string;
-  address: string;
-  displayName: string | null;
-  type: "personal" | "group" | "service" | "temp";
-  expiresAt: string | null;
-  ownerUserId: string;
-  ownerEmail: string;
-  ownerName: string;
-}
+export type Domain = RpcData<typeof rpc.domains.$get>["domains"][number];
+export type AdminUser = RpcData<typeof rpc.users.$get>["users"][number];
+export type DomainGrantRow = RpcData<
+  (typeof rpc.users)[":id"]["domain-grants"]["$get"]
+>["grants"][number];
+export type AdminMailbox = RpcData<typeof rpc.admin.mailboxes.$get>["mailboxes"][number];
 
 export function Section({
   title,
@@ -132,6 +104,10 @@ export const KIND_CHECKBOXES: { label: string; bit: number; type: MailboxSummary
   { label: "service", bit: MailboxKind.SERVICE, type: "service" },
   { label: "temp", bit: MailboxKind.TEMP, type: "temp" },
 ];
+
+// Temp mailboxes have their own flow (/api/temp); both create routes refuse them.
+export const CREATABLE_KINDS = KIND_CHECKBOXES.filter((k) => k.type !== "temp");
+export const CREATABLE_MASK = CREATABLE_KINDS.reduce((mask, k) => mask | k.bit, 0);
 
 export function KindCheckboxes({
   value,

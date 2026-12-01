@@ -17,7 +17,7 @@ import {
 import { counterpart, useOwnAddresses } from "@/lib/thread-label.ts";
 import { formatStamp } from "@/lib/time.ts";
 import { useSwipeRow } from "@/lib/use-swipe-row.ts";
-import { SenderAvatar } from "./sender-avatar.tsx";
+import { SenderAvatar, threadShowsLogo } from "./sender-avatar.tsx";
 import { Checkbox } from "./ui/checkbox.tsx";
 import { LabelChip } from "./ui.tsx";
 
@@ -178,6 +178,7 @@ export function ThreadRowView({
         <SenderAvatar
           name={firstParticipant?.name}
           address={firstParticipant?.address ?? ""}
+          logo={threadShowsLogo(thread.bimiSenders, firstParticipant?.address)}
           size={avatarSize}
           className={cn(
             "transition-opacity",

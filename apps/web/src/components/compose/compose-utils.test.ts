@@ -1,5 +1,8 @@
+import { ATTACHMENT_LIMITS } from "@cfmail/shared/limits";
 import { describe, expect, it } from "vitest";
 import {
+  attachmentRejection,
+  isValidAddress,
   parseAddressList,
   replyRecipients,
   safeFilename,
@@ -97,5 +100,41 @@ describe("safeFilename", () => {
     expect(out.endsWith(".pdf")).toBe(true);
     expect(() => encodeURIComponent(out)).not.toThrow();
     expect(out).toBe(`${"a".repeat(250)}.pdf`);
+  });
+});
+
+describe("isValidAddress", () => {
+  it("accepts what the send schema accepts", () => {
+    expect(isValidAddress("user@example.com")).toBe(true);
+    expect(isValidAddress(" First.Last+tag@Sub.Example.CO ")).toBe(true);
+    expect(isValidAddress("user@bücher.de")).toBe(true);
+  });
+
+  it("flags malformed addresses", () => {
+    expect(isValidAddress("bad@@address")).toBe(false);
+    expect(isValidAddress("a@b")).toBe(false);
+    expect(isValidAddress("no-at-sign.com")).toBe(false);
+    expect(isValidAddress("user@example.c")).toBe(false);
+  });
+});
+
+describe("attachmentRejection", () => {
+  const { maxFileBytes, maxTotalBytes } = ATTACHMENT_LIMITS;
+
+  it("lets a file through while it fits both limits", () => {
+    expect(attachmentRejection(1024, 0)).toBeNull();
+    expect(attachmentRejection(maxFileBytes, 0)).toBeNull();
+    expect(attachmentRejection(1024, maxTotalBytes - 1024)).toBeNull();
+  });
+
+  it("refuses empty and oversized files", () => {
+    expect(attachmentRejection(0, 0)).toMatch(/empty/);
+    expect(attachmentRejection(maxFileBytes + 1, 0)).toMatch(/at most 18 MB/);
+  });
+
+  it("refuses a file that would push the message over its total", () => {
+    expect(attachmentRejection(2 * 1024 * 1024, maxTotalBytes - 1024 * 1024)).toMatch(
+      /total at most 18 MB per message \(1\.0 MB left\)/,
+    );
   });
 });

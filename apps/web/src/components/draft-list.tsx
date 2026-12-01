@@ -11,6 +11,7 @@ import { formatStamp } from "@/lib/time.ts";
 import { useListVirtualizer } from "@/lib/use-list-virtualizer.ts";
 import { openCompose } from "./compose-dock.tsx";
 import { FOLDER_META, MailListHeader } from "./folder-tabs.tsx";
+import { bodyPreview } from "./rich-editor.tsx";
 import { Button } from "./ui/button.tsx";
 import { useConfirmHelpers } from "./ui/confirm.tsx";
 import { Tooltip, TooltipProvider } from "./ui/tooltip.tsx";
@@ -109,6 +110,7 @@ export function DraftList({
                 const d = drafts[vi.index]!;
                 const recipients =
                   d.toAddrs.map((a) => a.name ?? a.address).join(", ") || "(no recipient)";
+                const preview = bodyPreview(d.body, d.format);
                 return (
                   <li
                     key={d.id}
@@ -144,8 +146,10 @@ export function DraftList({
                           <span className="truncate">Send failed — {d.scheduledError}</span>
                         </div>
                       ) : (
-                        d.body.trim() && (
-                          <div className="truncate text-[12px] text-muted-foreground">{d.body}</div>
+                        preview && (
+                          <div className="truncate text-[12px] text-muted-foreground">
+                            {preview}
+                          </div>
                         )
                       )}
                     </button>

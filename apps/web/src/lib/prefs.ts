@@ -1,6 +1,7 @@
 import { parseUserPrefs, type UserPrefs } from "@cfmail/shared";
 import {
   type QueryClient,
+  type UseMutationOptions,
   useIsMutating,
   useMutation,
   useQuery,
@@ -38,8 +39,20 @@ export function useUserPrefs() {
   const prefs = parseUserPrefs(meData?.user?.preferences);
   const saving = useIsMutating({ mutationKey: PREFS_MUTATION }) > 0;
 
-  // Saves share one scope so they reach the server in click order (last click wins).
-  const mutation = useMutation({
+  const mutation = useMutation(prefsMutationOptions(qc));
+  /** Merge a partial change into the current prefs and persist. */
+  const setPrefs = (patch: Partial<UserPrefs>) => mutation.mutate(patch);
+
+  return { prefs, setPrefs, saving };
+}
+
+const savePrefs = (patch: Partial<UserPrefs>) => unwrap(rpc.me.preferences.$patch({ json: patch }));
+
+// Saves share one scope so they reach the server in click order (last click
+// wins). Each applies at once; the server's merged blob replaces it on success
+// (with saves still queued kept on top), and a failure undoes only its own keys.
+export function prefsMutationOptions(qc: QueryClient) {
+  return {
     mutationKey: PREFS_MUTATION,
     scope: { id: "user-prefs" },
     onMutate: (patch: Partial<UserPrefs>) => {
@@ -47,7 +60,7 @@ export function useUserPrefs() {
       writeCachedPrefs(qc, { ...before, ...patch });
       return { before };
     },
-    mutationFn: (patch: Partial<UserPrefs>) => unwrap(rpc.me.preferences.$patch({ json: patch })),
+    mutationFn: savePrefs,
     onSuccess: ({ preferences }) => {
       // The server's merged blob, with saves still queued behind this one kept on top.
       const pending = qc
@@ -65,11 +78,12 @@ export function useUserPrefs() {
       }
       toast.error(err instanceof Error ? err.message : "Failed to save preferences");
     },
-  });
-  /** Merge a partial change into the current prefs and persist. */
-  const setPrefs = (patch: Partial<UserPrefs>) => mutation.mutate(patch);
-
-  return { prefs, setPrefs, saving };
+  } satisfies UseMutationOptions<
+    Awaited<ReturnType<typeof savePrefs>>,
+    Error,
+    Partial<UserPrefs>,
+    { before: UserPrefs }
+  >;
 }
 
 /** The current user's resolved date/time formatting prefs (see lib/time.ts). */

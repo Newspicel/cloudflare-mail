@@ -74,12 +74,17 @@ export function invalidateThreadChange(qc: QueryClient, scope: ThreadChangeScope
   });
 }
 
+export interface ThreadChangeCoalescer {
+  push: (scope: ThreadChangeScope) => void;
+  dispose: () => void;
+}
+
 // Trailing-window batcher for SSE-driven invalidation: N events in a burst of
 // incoming mail merge into one refetch cycle instead of one per message.
 export function createThreadChangeCoalescer(
   qc: QueryClient,
   delayMs = 1500,
-): { push: (scope: ThreadChangeScope) => void; dispose: () => void } {
+): ThreadChangeCoalescer {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending = emptyPending();
   const flush = () => {
@@ -163,15 +168,25 @@ export function patchThreadsInLists(
 
 /**
  * "Mark all as read" over one view: every cached row of the plain list reads as
- * read, and the unread-only variant of the same view empties. Settle refetches
- * the truth (the server only touched threads the view actually showed).
+ * read, and leaves the unread-only variant of the same view, except rows of a
+ * `readOnly` mailbox (All mixes them in), which the server leaves unread. Settle
+ * refetches the truth (the server only touched threads the view actually showed).
  */
-export function markListRead(qc: QueryClient, mailboxId: string, view: MailView): void {
+export function markListRead(
+  qc: QueryClient,
+  mailboxId: string,
+  view: MailView,
+  readOnly: ReadonlySet<string> = new Set(),
+): void {
   qc.setQueryData(keys.threads(mailboxId, view), (old) =>
-    old ? mapThreadCache(old, (threads) => threads.map((t) => ({ ...t, unreadCount: 0 }))) : old,
+    old
+      ? mapThreadCache(old, (threads) =>
+          threads.map((t) => (readOnly.has(t.mailboxId) ? t : { ...t, unreadCount: 0 })),
+        )
+      : old,
   );
   qc.setQueryData(keys.threads(mailboxId, view, true), (old) =>
-    old ? mapThreadCache(old, () => []) : old,
+    old ? mapThreadCache(old, (threads) => threads.filter((t) => readOnly.has(t.mailboxId))) : old,
   );
 }
 

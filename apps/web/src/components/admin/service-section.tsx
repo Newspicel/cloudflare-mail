@@ -16,18 +16,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog.tsx";
 import { Input } from "@/components/ui/input.tsx";
-import { rpc, unwrap } from "@/lib/api.ts";
+import { type RpcData, rpc, unwrap } from "@/lib/api.ts";
 
-interface ServiceMailbox {
-  id: string;
-  address: string;
-  displayName: string | null;
-  mode: "duplex" | "send";
-  hasKey: boolean;
-  messageCount: number;
-  lastMessageAt: string | null;
-  createdAt: string;
-}
+type ServiceMailbox = RpcData<typeof rpc.admin.service.$get>["services"][number];
 
 export function ServiceSection() {
   const qc = useQueryClient();

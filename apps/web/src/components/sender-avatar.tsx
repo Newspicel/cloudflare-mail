@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { cn } from "@/lib/cn.ts";
 
-// A correspondent's mark. When their domain publishes a BIMI record the real
-// brand logo is served from `/api/avatar/domain/<domain>` (see
-// `worker/src/mail/bimi.ts`); otherwise this falls back to initials on a tint
-// derived from the address, so the same sender always looks the same.
+// A correspondent's mark. With `logo` set (the caller's mail passed DMARC) and a
+// BIMI record on the domain, the brand logo is served from
+// `/api/avatar/domain/<domain>` (see `worker/src/mail/bimi.ts`); a 204 or 404
+// there fails the <img> and falls back to initials on a tint derived from the
+// address, so the same sender always looks the same.
 //
 // The logo is decoration, never a trust signal: BIMI's `a=` mark certificate is
 // not verified, so nothing here says "this sender is genuine".
@@ -36,6 +37,17 @@ function initialsFor(name: string | undefined, address: string): string {
   return (first ?? "?").toUpperCase();
 }
 
+/**
+ * Whether a list row may show `address`'s brand logo: its mail in the thread all
+ * passed DMARC. A worker that doesn't send `bimiSenders` yet means no logo.
+ */
+export function threadShowsLogo(
+  bimiSenders: readonly string[] | undefined,
+  address: string | undefined,
+): boolean {
+  return !!address && (bimiSenders ?? []).includes(address.toLowerCase());
+}
+
 /** Organizational-ish domain of an address, minus common transport labels. */
 function domainOf(address: string): string | null {
   const at = address.lastIndexOf("@");
@@ -51,15 +63,17 @@ export function SenderAvatar({
   name,
   address,
   size = 36,
+  logo = false,
   className,
 }: {
   name?: string;
   address: string;
   size?: number;
+  logo?: boolean;
   className?: string;
 }) {
   const [logoFailed, setLogoFailed] = useState(false);
-  const domain = domainOf(address);
+  const domain = logo ? domainOf(address) : null;
   const showLogo = domain !== null && !logoFailed;
 
   return (

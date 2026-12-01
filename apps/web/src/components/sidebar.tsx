@@ -1,4 +1,3 @@
-import { has, Perm } from "@cfmail/shared/permissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -20,6 +19,7 @@ import { cn } from "@/lib/cn.ts";
 import {
   ALL_MAILBOXES,
   foldersQuery,
+  isReadOnly,
   type MailboxSummary,
   mailboxesQuery,
   meQuery,
@@ -195,7 +195,7 @@ function SidebarBody({ onClose }: { onClose?: () => void }) {
               </h3>
               <ul className="flex flex-col gap-0.5">
                 {items.map((m) => {
-                  const readOnly = m.role === "member" && !has(m.perms, Perm.WRITE);
+                  const readOnly = isReadOnly(m);
                   const canDelete = m.type === "temp" && m.role === "owner";
                   return (
                     <li key={m.id} className="group/row relative">

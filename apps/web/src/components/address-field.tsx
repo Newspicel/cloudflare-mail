@@ -1,30 +1,18 @@
 import { X } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useId, useRef, useState } from "react";
 import { cn } from "@/lib/cn.ts";
 import type { Contact } from "@/lib/queries.ts";
-import { parseAddressList, type Recipient, splitAddressInput } from "./compose/compose-utils.ts";
+import {
+  isValidAddress,
+  parseAddressList,
+  type Recipient,
+  type RecipientsValue,
+  recipientsValid,
+  splitAddressInput,
+} from "./compose/compose-utils.ts";
 import { Field, fieldLabelClass } from "./ui/field.tsx";
 
-export type { Recipient } from "./compose/compose-utils.ts";
-
 const MAX_SUGGESTIONS = 8;
-const EMAIL_RE = /^[^\s@<>"(),;:]+@[^\s@<>"(),;:]+\.[^\s@<>"(),;:]+$/;
-
-export interface RecipientsValue {
-  items: Recipient[];
-  input: string;
-}
-
-export function collectRecipients(v: RecipientsValue): Recipient[] {
-  const out: Recipient[] = v.items.map((i) => ({ address: i.address, name: i.name }));
-  for (const r of parseAddressList(v.input))
-    if (!out.some((i) => i.address.toLowerCase() === r.address)) out.push(r);
-  return out;
-}
-
-export function hasRecipients(v: RecipientsValue): boolean {
-  return v.items.length > 0 || v.input.trim().length > 0;
-}
 
 export function AddressField({
   label,
@@ -46,11 +34,13 @@ export function AddressField({
   // The arrow-key cursor belongs to the fragment it was moved on; typing resets it.
   const [cursor, setCursor] = useState({ f: "", i: 0 });
   const inputRef = useRef<HTMLInputElement>(null);
+  const invalidHintId = useId();
 
   const f = input.trim().toLowerCase();
   const setHighlight = (i: number) => setCursor({ f, i });
 
   const used = new Set(items.map((i) => i.address.toLowerCase()));
+  const typedInvalid = !recipientsValid({ items: [], input });
 
   const matches: Contact[] = [];
   if (focused) {
@@ -102,12 +92,19 @@ export function AddressField({
       >
         <span className={fieldLabelClass}>{label}</span>
         <div className="flex flex-1 flex-wrap items-center gap-1">
+          {items.some((it) => !isValidAddress(it.address)) && (
+            <span id={invalidHintId} className="sr-only">
+              Not a valid email address.
+            </span>
+          )}
           {items.map((it, idx) => {
-            const valid = EMAIL_RE.test(it.address);
+            const valid = isValidAddress(it.address);
             return (
               <span
                 key={it.address}
                 title={it.name ? `${it.name} <${it.address}>` : it.address}
+                aria-invalid={!valid || undefined}
+                aria-describedby={valid ? undefined : invalidHintId}
                 className={cn(
                   "group inline-flex max-w-full items-center gap-1 rounded-full py-0.5 pr-1 pl-2.5 text-[12px] leading-5 transition-colors",
                   valid ? "bg-accent text-accent-foreground" : "bg-destructive/10 text-destructive",
@@ -130,6 +127,7 @@ export function AddressField({
             ref={inputRef}
             value={input}
             aria-label={label}
+            aria-invalid={typedInvalid || undefined}
             onChange={(e) => handleInput(e.target.value)}
             onFocus={() => setFocused(true)}
             onBlur={() => {
@@ -167,7 +165,7 @@ export function AddressField({
             placeholder={items.length === 0 ? placeholder : ""}
             autoComplete="off"
             spellCheck={false}
-            className="min-w-[10ch] flex-1 bg-transparent py-0.5 text-[13px] leading-5 outline-none placeholder:text-muted-foreground"
+            className="min-w-[10ch] flex-1 bg-transparent py-0.5 text-[13px] leading-5 outline-none placeholder:text-muted-foreground aria-invalid:text-destructive"
           />
         </div>
         {trailing}

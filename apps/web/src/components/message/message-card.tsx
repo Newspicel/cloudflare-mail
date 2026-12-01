@@ -225,7 +225,12 @@ export function CollapsedMessage({
         onClick={onExpand}
         className="flex w-full items-center gap-3 px-4 py-2 text-left transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline-none"
       >
-        <SenderAvatar name={msg.fromName ?? undefined} address={msg.fromAddr} size={24} />
+        <SenderAvatar
+          name={msg.fromName ?? undefined}
+          address={msg.fromAddr}
+          logo={msg.dmarcPass}
+          size={24}
+        />
         <span
           className={cn(
             "flex w-44 shrink-0 items-center gap-1.5 text-[13px]",
@@ -310,7 +315,7 @@ export function MessageCard({
   onRestore?: () => void;
   onDelete?: () => void;
   busy?: boolean;
-  onToggleStar: () => void;
+  onToggleStar?: () => void;
 }) {
   // The body isn't in the thread payload (listing only carries the snippet);
   // fetch the full parsed body lazily when the card mounts.
@@ -352,7 +357,12 @@ export function MessageCard({
           onCollapse && "cursor-pointer",
         )}
       >
-        <SenderAvatar name={msg.fromName ?? undefined} address={msg.fromAddr} size={32} />
+        <SenderAvatar
+          name={msg.fromName ?? undefined}
+          address={msg.fromAddr}
+          logo={msg.dmarcPass}
+          size={32}
+        />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 font-semibold text-[13px]">
             <SenderLock msg={msg} />
@@ -403,18 +413,24 @@ export function MessageCard({
             >
               {formatDateTime(when, fmt)}
             </time>
-            <Tooltip label={starred ? "Unstar" : "Star"}>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={onToggleStar}
-                className={cn(starred && "text-amber-500 hover:text-amber-500")}
-                aria-label={starred ? "Unstar" : "Star"}
-                aria-pressed={starred}
-              >
-                <Star className={cn(starred && "fill-current")} />
-              </Button>
-            </Tooltip>
+            {onToggleStar ? (
+              <Tooltip label={starred ? "Unstar" : "Star"}>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={onToggleStar}
+                  className={cn(starred && "text-amber-500 hover:text-amber-500")}
+                  aria-label={starred ? "Unstar" : "Star"}
+                  aria-pressed={starred}
+                >
+                  <Star className={cn(starred && "fill-current")} />
+                </Button>
+              </Tooltip>
+            ) : (
+              starred && (
+                <Star className="size-4 fill-current text-amber-500" aria-label="Starred" />
+              )
+            )}
             <MessageMenu
               msg={msg}
               body={bodyData}

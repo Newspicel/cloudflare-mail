@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { copyName } from "./rules-settings.tsx";
+import { badForward, copyName } from "./rule-editor.tsx";
+
+describe("badForward", () => {
+  it("flags a typed address that can't be sent to, not an empty field", () => {
+    expect(badForward("bad@@address")).toBe(true);
+    expect(badForward("a@b")).toBe(true);
+    expect(badForward(" fwd@example.com ")).toBe(false);
+    expect(badForward("")).toBe(false);
+    expect(badForward(undefined)).toBe(false);
+  });
+});
 
 describe("copyName", () => {
   it("takes the first free copy suffix", () => {

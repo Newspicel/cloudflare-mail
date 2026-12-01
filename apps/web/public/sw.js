@@ -1,10 +1,11 @@
 /// <reference lib="webworker" />
-// Minimal app-shell service worker. No build step — caches static assets at
-// runtime (stale-while-revalidate) and serves the cached shell when offline.
-// API traffic (auth + SSE realtime) is never intercepted.
+// Minimal app-shell service worker. No build step — caches the build's static
+// assets at runtime (stale-while-revalidate) and serves the cached shell when
+// offline. Nothing else is intercepted: never /api, never other server routes.
 
-const CACHE = "cfmail-v2";
+const CACHE = "cfmail-v3";
 const SHELL = "/index.html";
+const STATIC = /^\/(?:assets\/.+|[\w-]+\.(?:png|svg|ico)|manifest\.webmanifest)$/;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.add(SHELL)));
@@ -24,7 +25,6 @@ self.addEventListener("fetch", (event) => {
   const req = event.request;
   const url = new URL(req.url);
 
-  // Only handle same-origin GETs; let everything else (API, SSE, POST) pass through.
   if (req.method !== "GET" || url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
 
@@ -46,6 +46,8 @@ self.addEventListener("fetch", (event) => {
     );
     return;
   }
+
+  if (!STATIC.test(url.pathname)) return;
 
   // Static assets: stale-while-revalidate.
   event.respondWith(

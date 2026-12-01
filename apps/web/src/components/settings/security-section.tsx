@@ -3,12 +3,12 @@ import { KeyRound, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { GroupLabel, Section } from "@/components/settings-ui.tsx";
-import { signOut } from "@/components/top-bar.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { useConfirmHelpers } from "@/components/ui/confirm.tsx";
 import { Input } from "@/components/ui/input.tsx";
 import { authClient } from "@/lib/auth-client.ts";
+import { signOut } from "@/lib/sign-out.ts";
 
 // Better Auth refuses session listing and passkey registration once the session
 // is older than its freshAge (1 day); only a new sign-in clears it.
@@ -106,7 +106,7 @@ export function SecuritySection() {
   const { confirm, confirmDelete } = useConfirmHelpers();
   const { data: current } = authClient.useSession();
   const currentToken = current?.session?.token;
-  const signInAgain = () => signOut(qc, { keepPush: true });
+  const signInAgain = () => signOut(qc, { keepPush: true, next: "/app/settings" });
 
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");

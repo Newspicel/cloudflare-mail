@@ -4,6 +4,12 @@ import { rpc, unwrap } from "@/lib/api.ts";
 import { keys } from "@/lib/query-keys.ts";
 import type { BodyFormat, UploadedAttachment } from "./compose-utils.ts";
 
+export interface QuoteRef {
+  messageId: string;
+  kind: "reply" | "forward";
+  omitAttachmentIds?: string[];
+}
+
 export interface DraftSnapshot {
   // The sending mailbox; changing it moves the draft row.
   mailboxId: string;
@@ -18,6 +24,7 @@ export interface DraftSnapshot {
   body: string;
   format: BodyFormat;
   attachments: UploadedAttachment[];
+  quote: QuoteRef | null;
 }
 
 // A queued/in-flight autosave: the snapshot, whether it's blank (→ delete), and
@@ -41,7 +48,6 @@ interface Options {
   mailboxId: string;
   inReplyTo: string | undefined;
   references: string[] | undefined;
-  quoteRef: { messageId: string; kind: "reply" | "forward" } | null;
   // The current form state as a draft snapshot + whether it's effectively blank.
   currentSnapshot: () => { snap: DraftSnapshot; isEmpty: boolean };
 }
@@ -55,7 +61,6 @@ export function useDraftPersistence({
   mailboxId,
   inReplyTo,
   references,
-  quoteRef,
   currentSnapshot,
 }: Options) {
   const qc = useQueryClient();
@@ -114,8 +119,8 @@ export function useDraftPersistence({
   // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds the pagehide-flush effect's exhaustive-deps
   // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds `flush` and the unload effect
   const payloadFor = useCallback(
-    (snap: DraftSnapshot) => ({ ...snap, inReplyTo, references, quote: quoteRef }),
-    [inReplyTo, references, quoteRef],
+    (snap: DraftSnapshot) => ({ ...snap, inReplyTo, references }),
+    [inReplyTo, references],
   );
 
   // eslint-disable-next-line react-doctor/react-compiler-no-manual-memoization -- stable identity feeds the pagehide-flush effect's exhaustive-deps

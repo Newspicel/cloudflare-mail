@@ -155,7 +155,7 @@ export function AppShortcuts() {
       void withMessage(latest, (last) => openCompose({ forwardMessage: last }));
       return;
     }
-    if (e.key === "s") {
+    if (e.key === "s" && canWrite) {
       e.preventDefault();
       void withMessage(latest, (last, id) =>
         unwrap(
@@ -171,7 +171,7 @@ export function AppShortcuts() {
       );
       return;
     }
-    if (e.key === "u") {
+    if (e.key === "u" && canWrite) {
       e.preventDefault();
       void withMessage(latestInbound, (msg, id) =>
         unwrap(rpc.messages[":id"].$patch({ param: { id: msg.id }, json: { seen: false } })).then(

@@ -15,7 +15,7 @@ import type {
   ThreadDto,
 } from "@cfmail/shared";
 import { Flag, hasFlag } from "@cfmail/shared/flags";
-import { has, Perm } from "@cfmail/shared/permissions";
+import { canChangeState } from "@cfmail/shared/permissions";
 import { MAIL_VIEWS } from "@cfmail/shared/schemas";
 import { infiniteQueryOptions, type QueryClient, queryOptions } from "@tanstack/react-query";
 import { rpc, unwrap } from "./api.ts";
@@ -69,10 +69,59 @@ export const mailboxesQuery = queryOptions({
   queryFn: () => unwrap(rpc.mailboxes.$get()),
 });
 
-// A member without WRITE reads along: per-reader state (seen, star, reminders,
-// personal folders) stays theirs, but nothing that changes the shared mailbox.
+// A member without WRITE only looks: seen, star, labels, trash and spam are the
+// mailbox's, so they get none of them. Reminders and personal folders stay theirs.
 export function isReadOnly(mb: Pick<MailboxSummaryDto, "role" | "perms"> | undefined): boolean {
-  return mb?.role === "member" && !has(mb.perms, Perm.WRITE);
+  return mb?.role === "member" && !canChangeState(mb.perms);
+}
+
+export function readOnlyMailboxIds(
+  mailboxes: Pick<MailboxSummaryDto, "id" | "role" | "perms">[] | undefined,
+): Set<string> {
+  return new Set((mailboxes ?? []).filter(isReadOnly).map((m) => m.id));
+}
+
+/**
+ * "Mark all as read" needs WRITE on what it reaches: the mailbox itself, or on
+ * All some mailbox that counts toward All.
+ */
+export function canMarkAllRead(
+  mailboxId: string,
+  mailboxes: Pick<MailboxSummaryDto, "id" | "role" | "perms" | "excludeFromAll">[] | undefined,
+): boolean {
+  if (mailboxId !== ALL_MAILBOXES) return !isReadOnly(mailboxes?.find((m) => m.id === mailboxId));
+  return (mailboxes ?? []).some((m) => !m.excludeFromAll && !isReadOnly(m));
+}
+
+export type BulkAction =
+  | "read"
+  | "labels"
+  | "move"
+  | "spam"
+  | "notSpam"
+  | "trash"
+  | "restore"
+  | "purge";
+
+/**
+ * What the bulk bar offers for a selection. Read-only members only file
+ * (folders are personal), and nothing in Trash. Labels belong to one mailbox,
+ * so they need a selection within one.
+ */
+export function bulkActions(
+  view: MailView,
+  readOnly: boolean,
+  mailboxCount: number,
+): Set<BulkAction> {
+  if (readOnly) return new Set(view === "trash" ? [] : ["move"]);
+  if (view === "trash") return new Set(["restore", "purge"]);
+  return new Set<BulkAction>([
+    "read",
+    ...(mailboxCount === 1 ? (["labels"] as const) : []),
+    "move",
+    view === "spam" ? "notSpam" : "spam",
+    "trash",
+  ]);
 }
 
 export const contactsQuery = queryOptions({

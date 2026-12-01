@@ -183,7 +183,7 @@ export function MessageView({
   const autoMarkRead = prefs.autoMarkRead !== false;
   const knownRef = useRef(new Set<string>());
   useEffect(() => {
-    if (!autoMarkRead) return;
+    if (!autoMarkRead || readOnly) return;
     const known = knownRef.current;
     const unseen = messages.filter(
       (m) =>
@@ -199,7 +199,7 @@ export function MessageView({
         unwrap(rpc.messages[":id"].$patch({ param: { id: m.id }, json: { seen: true } })),
       ),
     ).then(invalidate);
-  }, [messages, autoMarkRead, invalidate]);
+  }, [messages, autoMarkRead, readOnly, invalidate]);
 
   function act(patch: { trashed?: boolean; spam?: boolean }, label: string, undo: typeof patch) {
     setState.mutate(patch, {
@@ -410,12 +410,14 @@ export function MessageView({
               });
             }}
           />
-          <IconButton
-            icon={MailMinus}
-            onClick={markUnread}
-            disabled={setMsg.isPending}
-            label="Mark unread (u)"
-          />
+          {!readOnly && (
+            <IconButton
+              icon={MailMinus}
+              onClick={markUnread}
+              disabled={setMsg.isPending}
+              label="Mark unread (u)"
+            />
+          )}
           {!readOnly &&
             (view === "trash" ? (
               <>
@@ -503,11 +505,14 @@ export function MessageView({
                   onCollapse={visibleMessages.length > 1 ? () => setOpen(m.id, false) : undefined}
                   busy={setMsg.isPending || delMsg.isPending}
                   {...messageActions(m)}
-                  onToggleStar={() =>
-                    setMsg.mutate({
-                      id: m.id,
-                      patch: { starred: !hasFlag(m.flags, Flag.STARRED) },
-                    })
+                  onToggleStar={
+                    readOnly
+                      ? undefined
+                      : () =>
+                          setMsg.mutate({
+                            id: m.id,
+                            patch: { starred: !hasFlag(m.flags, Flag.STARRED) },
+                          })
                   }
                 />
               );

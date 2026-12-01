@@ -1,7 +1,7 @@
 import { has, Perm } from "@cfmail/shared/permissions";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { MailboxImportSection, MailboxSettingsForm } from "@/components/mailbox-settings-form.tsx";
+import { MailboxSettingsForm } from "@/components/mailbox-settings-form.tsx";
 import { RulesSection } from "@/components/rules-settings.tsx";
 import { AppPasswordsSection } from "@/components/settings/app-passwords-section.tsx";
 import { AppearanceSection } from "@/components/settings/appearance-section.tsx";
@@ -9,6 +9,7 @@ import { ComposeSection } from "@/components/settings/compose-section.tsx";
 import { ConnectedAppsSection } from "@/components/settings/connected-apps-section.tsx";
 import { DateTimeSection } from "@/components/settings/datetime-section.tsx";
 import { FoldersSection } from "@/components/settings/folders-section.tsx";
+import { MailboxImportSection } from "@/components/settings/mailbox-import-section.tsx";
 import { NotificationsSection } from "@/components/settings/notifications-section.tsx";
 import { ProfileSection } from "@/components/settings/profile-section.tsx";
 import { ReadingSection } from "@/components/settings/reading-section.tsx";

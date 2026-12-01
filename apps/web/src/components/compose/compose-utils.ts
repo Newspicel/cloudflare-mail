@@ -1,7 +1,40 @@
+import { ATTACHMENT_LIMITS } from "@cfmail/shared/limits";
 import { type ReplySource, replyAddresses } from "@cfmail/shared/reply";
+import { emailAddress } from "@cfmail/shared/schemas";
 
-export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-export const MAX_ATTACHMENTS = 20;
+const MB = 1024 * 1024;
+
+// Why a file of `size` bytes can't join uploads already totalling `usedBytes`,
+// or null when it fits. The server enforces the same limits.
+export function attachmentRejection(size: number, usedBytes: number): string | null {
+  if (size === 0) return "the file is empty";
+  if (size > ATTACHMENT_LIMITS.maxFileBytes)
+    return `files can be at most ${ATTACHMENT_LIMITS.maxFileBytes / MB} MB`;
+  if (usedBytes + size > ATTACHMENT_LIMITS.maxTotalBytes)
+    return `attachments can total at most ${ATTACHMENT_LIMITS.maxTotalBytes / MB} MB per message (${formatBytes(Math.max(0, ATTACHMENT_LIMITS.maxTotalBytes - usedBytes))} left)`;
+  return null;
+}
+
+// Which incoming files fit the per-message count given `taken` slots (attached,
+// uploading, or waiting on the image dialog): images wait for the
+// attach-vs-inline choice, everything else uploads straight away.
+export function admitFiles<F extends { type: string }>(
+  files: F[],
+  taken: number,
+): { images: F[]; others: F[]; dropped: number } {
+  const accepted = files.slice(0, Math.max(0, ATTACHMENT_LIMITS.maxCount - taken));
+  const isImage = (f: F) => f.type.startsWith("image/");
+  return {
+    images: accepted.filter(isImage),
+    others: accepted.filter((f) => !isImage(f)),
+    dropped: files.length - accepted.length,
+  };
+}
+
+/** The address the server's send schema would accept. */
+export function isValidAddress(address: string): boolean {
+  return emailAddress.safeParse(address).success;
+}
 
 export type BodyFormat = "text" | "markdown" | "html";
 
@@ -221,6 +254,27 @@ function parseEntry(entry: string): Recipient[] {
 
 export function parseAddressList(raw: string): Recipient[] {
   return splitList(raw).flatMap(parseEntry);
+}
+
+/** A recipient field: committed chips plus what's still being typed. */
+export interface RecipientsValue {
+  items: Recipient[];
+  input: string;
+}
+
+export function collectRecipients(v: RecipientsValue): Recipient[] {
+  const out: Recipient[] = v.items.map((i) => ({ address: i.address, name: i.name }));
+  for (const r of parseAddressList(v.input))
+    if (!out.some((i) => i.address.toLowerCase() === r.address)) out.push(r);
+  return out;
+}
+
+export function recipientsValid(v: RecipientsValue): boolean {
+  return collectRecipients(v).every((r) => isValidAddress(r.address));
+}
+
+export function hasRecipients(v: RecipientsValue): boolean {
+  return v.items.length > 0 || v.input.trim().length > 0;
 }
 
 // Typed/pasted input in a recipient box: every finished entry becomes a chip
