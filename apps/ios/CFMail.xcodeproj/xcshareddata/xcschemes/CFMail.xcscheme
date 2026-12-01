@@ -18,6 +18,15 @@
          <TestableReference skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "AA0000000000000000000505"
+               BuildableName = "CFMailTests.xctest"
+               BlueprintName = "CFMailTests"
+               ReferencedContainer = "container:CFMail.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "AA0000000000000000000502"
                BuildableName = "CFMailUITests.xctest"
                BlueprintName = "CFMailUITests"

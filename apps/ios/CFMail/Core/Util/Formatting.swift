@@ -91,6 +91,22 @@ nonisolated enum Fmt {
         date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day().dateSeparator(.dash))
     }
 
+    /// The shared `emailAddress` check (packages/shared/src/schemas.ts
+    /// `EMAIL_RE`, case-insensitive, after trimming, at most 320 characters).
+    /// The server first turns a Unicode domain into punycode, so a non-ASCII
+    /// letter counts as a domain letter here.
+    static func isEmailAddress(_ raw: String) -> Bool {
+        let address = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return address.count <= 320 && address.range(of: emailPattern, options: .regularExpression) != nil
+    }
+
+    private static let emailPattern: String = {
+        let atext = #"[A-Za-z0-9_!#$%&'*+/=?^`{|}~-]+"#
+        let letter = #"[A-Za-z0-9[^\x00-\x7F]]"#
+        let tail = #"[-A-Za-z0-9[^\x00-\x7F]]"#
+        return "^\(atext)(?:\\.\(atext))*@(?:\(letter)\(tail)*\\.)+\(tail){2,63}$"
+    }()
+
     /// Collapse a plain-text body into a one-line preview.
     static func snippet(_ text: String, limit: Int = 200) -> String {
         let flat = text

@@ -1,4 +1,5 @@
 import XCTest
+@testable import CFMail
 
 /// Unit coverage for how a found code is labelled in the QuickType bar. Finding
 /// the code is the server's job (apps/worker/src/mail/otp.ts) and tested there.

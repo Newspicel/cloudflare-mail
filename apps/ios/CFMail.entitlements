@@ -2,14 +2,19 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- New-mail alerts come over APNs when the server has a key. Signing puts
+	     the profile's value here: a distribution profile says production. -->
+	<key>aps-environment</key>
+	<string>development</string>
 	<!-- Lets the app publish verification codes to the AutoFill identity store. -->
 	<key>com.apple.developer.authentication-services.autofill-credential-provider</key>
 	<true/>
-	<!-- Shared with the AutoFill extension; how a code reaches the QuickType bar
-	     without an app group. -->
 	<!-- The mailbox's important tier and reminders break through Focus. -->
 	<key>com.apple.developer.usernotifications.time-sensitive</key>
 	<true/>
+	<!-- Shared with the AutoFill and notification extensions: how a code reaches
+	     the QuickType bar, and how an alert's wording is fetched, without an
+	     app group. -->
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)dev.newspicel.cfmail.shared</string>

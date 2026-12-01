@@ -14,13 +14,17 @@ nonisolated struct ServerConfig: Codable, Sendable, Hashable {
         return try? JSONDecoder().decode(ServerConfig.self, from: data)
     }
 
+    /// Also into the shared Keychain group, where the notification extension
+    /// reads it: it can't see the app's UserDefaults.
     func save() {
         guard let data = try? JSONEncoder().encode(self) else { return }
         UserDefaults.standard.set(data, forKey: Self.key)
+        Keychain.set(data, for: SharedSession.serverKey, accessGroup: Keychain.sharedAccessGroup)
     }
 
     static func clear() {
         UserDefaults.standard.removeObject(forKey: key)
+        Keychain.remove(SharedSession.serverKey, accessGroup: Keychain.sharedAccessGroup)
     }
 
     /// Accepts "mail.example.com", "https://mail.example.com/", "http://localhost:8787".
@@ -50,19 +54,10 @@ nonisolated struct ServerConfig: Codable, Sendable, Hashable {
 /// so the app's whole credential is whatever the cookie jar holds for the
 /// instance's host. `URLSession` keeps that in memory happily but only persists
 /// it on its own terms, so the jar is snapshotted into the Keychain after any
-/// request that could have changed it, and restored on launch.
+/// request that could have changed it, and restored on launch. The snapshot
+/// sits in the shared group, where the notification extension reads it.
 nonisolated enum CookieJar {
-    private static let key = "cfmail.cookies"
-
-    private struct Stored: Codable, Sendable {
-        var name: String
-        var value: String
-        var domain: String
-        var path: String
-        var expires: Date?
-        var isSecure: Bool
-        var isHTTPOnly: Bool
-    }
+    private static let key = SharedSession.cookiesKey
 
     /// Fingerprint of what was last written, so the common case (an unchanged
     /// cookie) costs a string compare instead of a Keychain write on every
@@ -85,20 +80,27 @@ nonisolated enum CookieJar {
         guard changed else { return }
 
         let stored = cookies.map {
-            Stored(
+            SharedSession.Cookie(
                 name: $0.name, value: $0.value, domain: $0.domain, path: $0.path,
                 expires: $0.expiresDate, isSecure: $0.isSecure, isHTTPOnly: $0.isHTTPOnly
             )
         }
         guard let data = try? JSONEncoder().encode(stored) else { return }
-        Keychain.set(data, for: key)
+        Keychain.set(data, for: key, accessGroup: Keychain.sharedAccessGroup)
     }
 
     static func restore() {
-        guard let data = Keychain.get(key),
-              let stored = try? JSONDecoder().decode([Stored].self, from: data)
-        else { return }
+        let stored = SharedSession.cookies()
         let jar = HTTPCookieStorage.shared
+        guard !stored.isEmpty else {
+            // The snapshot is the record of a session: sign-out removes it at
+            // once, while the system writes its own jar to disk when it gets
+            // round to it, and a kill in between must not sign anyone back in.
+            if !Keychain.isLocked(key, accessGroup: Keychain.sharedAccessGroup) {
+                for cookie in jar.cookies ?? [] { jar.deleteCookie(cookie) }
+            }
+            return
+        }
         let live = jar.cookies ?? []
         for s in stored {
             // A cookie whose expiry has passed is dead weight; let it lapse.
@@ -126,7 +128,7 @@ nonisolated enum CookieJar {
         if let url, let cookies = jar.cookies(for: url) {
             for cookie in cookies { jar.deleteCookie(cookie) }
         }
-        Keychain.remove(key)
+        Keychain.remove(key, accessGroup: Keychain.sharedAccessGroup)
         lastWritten.withLock { $0 = nil }
     }
 

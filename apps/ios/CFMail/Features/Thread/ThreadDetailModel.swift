@@ -41,7 +41,9 @@ final class ThreadDetailModel {
     }
 
     var mailbox: MailboxSummary? { mail.mailbox(id: mailboxId) }
-    var canWrite: Bool { mailbox?.canWrite ?? false }
+    /// The shared `canChangeState`: without it nothing here marks, stars or
+    /// trashes, and opening the conversation leaves it unread.
+    var canChangeState: Bool { mailbox?.canChangeState ?? false }
     var hasAI: Bool { mailbox?.aiFeatures ?? false }
     var subject: String { thread?.subject ?? messages.last?.displaySubject ?? "Conversation" }
 
@@ -68,7 +70,7 @@ final class ThreadDetailModel {
                 expanded.insert(newest.id)
                 await loadBody(for: newest)
             }
-            if markRead, detail.thread.isUnread {
+            if markRead, detail.thread.isUnread, await mail.knownMailbox(id: mailboxId)?.canChangeState == true {
                 await setThreadRead()
             }
         } catch is CancellationError {
@@ -130,7 +132,7 @@ final class ThreadDetailModel {
 
     private func setThreadRead() async {
         do {
-            try await mail.writeRead(threadId: threadId, mailboxId: mailboxId, read: true, messages: messages)
+            try await mail.writeRead(threadId: threadId, read: true)
             mail.noteThreadRead(threadId, mailboxId: mailboxId)
             applyLocally { $0.flags |= Flag.seen }
         } catch {
@@ -139,8 +141,9 @@ final class ThreadDetailModel {
     }
 
     func markUnread() async {
+        guard canChangeState else { return }
         do {
-            try await mail.writeRead(threadId: threadId, mailboxId: mailboxId, read: false, messages: messages)
+            try await mail.writeRead(threadId: threadId, read: false)
             applyLocally { $0.flags &= ~Flag.seen }
             await mail.loadList(reset: true)
             await mail.refreshCatalogue()
@@ -163,7 +166,7 @@ final class ThreadDetailModel {
     }
 
     private func setStarred(_ starred: Bool, on targets: [Message]) async {
-        guard !targets.isEmpty else { return }
+        guard canChangeState, !targets.isEmpty else { return }
         for message in targets {
             update(message.id) { $0.flags = starred ? $0.flags | Flag.starred : $0.flags & ~Flag.starred }
         }

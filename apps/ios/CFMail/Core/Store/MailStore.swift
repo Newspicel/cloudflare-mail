@@ -171,9 +171,7 @@ final class MailStore {
         mailboxes.filter { $0.canWrite && $0.type != .service }
     }
 
-    var totalUnread: Int {
-        mailboxes.filter { !$0.excludeFromAll }.reduce(0) { $0 + $1.unread }
-    }
+    var totalUnread: Int { mailboxes.unreadTotal }
 
     var pendingReminderCount: Int {
         reminders.filter { $0.status == .fired }.count
@@ -199,6 +197,19 @@ final class MailStore {
     }
 
     func mailbox(id: String) -> MailboxSummary? { mailboxes.first { $0.id == id } }
+
+    /// Read state, stars, labels, trash and spam are shared with the
+    /// mailbox's other members, so changing them needs READ and WRITE (shared
+    /// `canChangeState`). A read-only member is never offered them.
+    func canChangeState(_ mailboxId: String) -> Bool { mailbox(id: mailboxId)?.canChangeState == true }
+
+    /// The mailbox, once the catalogue has it: a cold launch from a
+    /// notification can open a thread before the first load lands.
+    func knownMailbox(id: String) async -> MailboxSummary? {
+        if let found = mailbox(id: id) { return found }
+        await refreshCatalogue()
+        return mailbox(id: id)
+    }
 
     /// The conversations either side of one in the list as shown, for the
     /// reader's previous/next arrows. Either is nil at the ends, or when the
@@ -259,7 +270,7 @@ final class MailStore {
         await refreshCatalogue()
         // The last place the reader was, when it still exists, unless a Focus
         // says otherwise. One load for the whole start-up.
-        let saved = Self.loadScope().flatMap { isValid($0) ? $0 : nil }
+        let saved = loadScope().flatMap { isValid($0) ? $0 : nil }
         if let target = focusTarget() ?? saved { _ = open(query(target, .inbox)) }
         await loadSelection()
         startStream()
@@ -294,7 +305,7 @@ final class MailStore {
         moreTask?.cancel()
         if query.scope != list.query.scope {
             counts = FolderCountsResponse(counts: [:])
-            Self.saveScope(query.scope)
+            saveScope(query.scope)
         }
         list = ThreadList(query: query, id: nextSerial())
         return true
@@ -607,10 +618,11 @@ final class MailStore {
     // ─── Thread actions ─────────────────────────────────────────────────────
 
     func setRead(_ thread: MailThread, read: Bool) async {
+        guard canChangeState(thread.mailboxId) else { return }
         applyLocally(threadId: thread.id) { $0.unreadCount = read ? 0 : max($0.unreadCount, 1) }
         if read { Notifications.shared.dismiss(threadId: thread.id) }
         do {
-            try await writeRead(threadId: thread.id, mailboxId: thread.mailboxId, read: read)
+            try await writeRead(threadId: thread.id, read: read)
             adjustUnread(
                 mailboxId: thread.mailboxId, by: read ? -1 : 1,
                 onlyIf: thread.isUnread == read && !thread.trashed && !thread.spam
@@ -622,19 +634,9 @@ final class MailStore {
         }
     }
 
-    /// Read state is the reader's own: the thread PATCH needs WRITE, a
-    /// message's `seen` only READ, so a read-only member goes message by
-    /// message, as the web app does. `messages` spares the fetch when the
-    /// caller already holds the conversation.
-    func writeRead(threadId: String, mailboxId: String, read: Bool, messages: [Message]? = nil) async throws {
-        if mailbox(id: mailboxId)?.canWrite == true {
-            _ = try await client.patchThread(threadId, read: read)
-            return
-        }
-        let loaded = if let messages { messages } else { try await client.thread(threadId).messages }
-        for message in loaded where message.isInbound && message.isSeen != read && !message.isTrashed {
-            _ = try await client.patchMessage(message.id, seen: read)
-        }
+    /// Callers check `canChangeState` first: the server refuses a read-only member.
+    func writeRead(threadId: String, read: Bool) async throws {
+        _ = try await client.patchThread(threadId, read: read)
     }
 
     /// Trash also lists live conversations that hold a message trashed on its
@@ -721,11 +723,14 @@ final class MailStore {
     }
 
     func markAllRead(mailboxId: String, view: MailView = .inbox) async {
+        guard mailboxId == APIClient.allMailboxes || canChangeState(mailboxId) else { return }
         do {
             try await client.markAllRead(mailboxId: mailboxId, view: view)
             // The refresh only re-reads page 1; rows below it are this list too.
             if scope.mailboxId == mailboxId, self.view == view {
-                for index in list.threads.indices { list.threads[index].unreadCount = 0 }
+                for index in list.threads.indices where canChangeState(list.threads[index].mailboxId) {
+                    list.threads[index].unreadCount = 0
+                }
             }
             await Notifications.shared.dismissAll(mailboxId: mailboxId)
             await refreshEverything()
@@ -739,6 +744,7 @@ final class MailStore {
     /// message is. Unstarring clears every one of them; starring marks the
     /// newest. The list rows don't carry message ids, hence the fetch.
     func toggleStar(_ thread: MailThread) async {
+        guard canChangeState(thread.mailboxId) else { return }
         do {
             let live = try await client.thread(thread.id).messages.filter { !$0.isTrashed }
             let marked = live.filter(\.isStarred)
@@ -821,14 +827,14 @@ final class MailStore {
     func clearSelection() { list.selection.removeAll() }
 
     func bulkRead(_ read: Bool) async {
-        let targets = selectedThreads
+        let targets = selectedThreads.filter { canChangeState($0.mailboxId) }
         clearSelection()
         for thread in targets {
             applyLocally(threadId: thread.id) { $0.unreadCount = read ? 0 : max($0.unreadCount, 1) }
             if read { Notifications.shared.dismiss(threadId: thread.id) }
         }
         do {
-            for thread in targets { try await writeRead(threadId: thread.id, mailboxId: thread.mailboxId, read: read) }
+            for thread in targets { try await writeRead(threadId: thread.id, read: read) }
             await refreshCatalogue()
             await loadCounts()
         } catch {
@@ -864,7 +870,7 @@ final class MailStore {
     }
 
     func bulkStar() async {
-        let targets = selectedThreads
+        let targets = selectedThreads.filter { canChangeState($0.mailboxId) }
         clearSelection()
         do {
             for thread in targets {
@@ -1020,7 +1026,7 @@ final class MailStore {
                     self.connection = .connecting
                 case .unauthorized:
                     self.connection = .offline
-                    await self.app.signOut()
+                    self.app.signOut()
                     return
                 case .event(let event):
                     await self.handle(event)
@@ -1057,6 +1063,7 @@ final class MailStore {
             scheduleRefresh(after: .zero)
         }
         wasBackgrounded = false
+        Task { await PushRegistration.shared.checkServer(client) }
         // Codes expire while the app is away; drop the stale ones so the
         // QuickType bar never offers something that no longer works.
         Task { await CodeVault.prune() }
@@ -1148,11 +1155,7 @@ final class MailStore {
             await captureVerificationCode(in: newest)
 
             guard wantsAlert else { return }
-            let level = switch newest.aiPriority ?? .normal {
-            case .high: config.high
-            case .normal: config.normal
-            case .low: config.low
-            }
+            let level = config.level(for: newest.aiPriority)
             Notifications.shared.newMail(
                 threadId: threadId,
                 mailboxId: mailboxId,
@@ -1192,15 +1195,17 @@ final class MailStore {
 
     // ─── Scope persistence ──────────────────────────────────────────────────
 
-    private static let scopeKey = "cfmail.scope"
+    /// Per account: someone else signing in on this device starts from their
+    /// own last place, not from a mailbox the two happen to share.
+    private var scopeKey: String? { app.user.map { "cfmail.scope.\($0.id)" } }
 
-    private static func saveScope(_ scope: MailScope) {
-        guard let data = try? JSONEncoder().encode(scope) else { return }
+    private func saveScope(_ scope: MailScope) {
+        guard let scopeKey, let data = try? JSONEncoder().encode(scope) else { return }
         UserDefaults.standard.set(data, forKey: scopeKey)
     }
 
-    private static func loadScope() -> MailScope? {
-        guard let data = UserDefaults.standard.data(forKey: scopeKey) else { return nil }
+    private func loadScope() -> MailScope? {
+        guard let scopeKey, let data = UserDefaults.standard.data(forKey: scopeKey) else { return nil }
         return try? JSONDecoder().decode(MailScope.self, from: data)
     }
 }

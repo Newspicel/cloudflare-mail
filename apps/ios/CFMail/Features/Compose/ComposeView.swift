@@ -41,9 +41,11 @@ struct ComposeView: View {
             let created = ComposeModel(context: context, client: mail.client, app: app, mail: mail)
             model = created
             await created.unscheduleIfNeeded()
+            async let forwarded: Void = created.loadForwardedAttachments()
             await mail.loadContactsIfNeeded()
             await created.loadSignature()
             await created.checkRecipients()
+            await forwarded
         }
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -231,6 +233,7 @@ struct ComposeView: View {
                 }
 
                 if !model.attachments.isEmpty { attachmentsBlock(model) }
+                if !model.carriedAttachments.isEmpty { forwardedBlock(model) }
 
                 if let quote = model.quote {
                     quoteNotice(quote)
@@ -324,6 +327,37 @@ struct ComposeView: View {
         .padding(16)
     }
 
+    /// The forwarded message's own files: they go along unless taken off here.
+    private func forwardedBlock(_ model: ComposeModel) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Forwarded with the message", systemImage: "arrowshape.turn.up.right")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            ForEach(model.carriedAttachments) { attachment in
+                HStack(spacing: 9) {
+                    Image(systemName: "doc")
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(attachment.filename).font(.subheadline).lineLimit(1)
+                        Text(Fmt.bytes(attachment.sizeBytes)).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        withAnimation(.snappy) { model.removeForwarded(attachment) }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove \(attachment.filename)")
+                }
+                .padding(9)
+                .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 10))
+            }
+        }
+        .padding(16)
+    }
+
     private func quoteNotice(_ quote: MessageQuoteRef) -> some View {
         Label(
             quote.kind == .reply
@@ -345,9 +379,11 @@ struct ComposeView: View {
             PhotosPicker(selection: $photoItems, matching: .images) {
                 Image(systemName: "photo")
             }
+            .disabled(!model.canAttachMore)
             Button { showingFileImporter = true } label: {
                 Image(systemName: "paperclip")
             }
+            .disabled(!model.canAttachMore)
             Menu {
                 Picker("Format", selection: $model.format) {
                     ForEach([EditorFormat.text, .markdown]) { Text($0.title).tag($0) }

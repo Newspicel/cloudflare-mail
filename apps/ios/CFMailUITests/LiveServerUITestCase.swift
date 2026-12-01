@@ -21,19 +21,33 @@ class LiveServerUITestCase: XCTestCase {
     // ─── Helpers ────────────────────────────────────────────────────────────
 
     func launchSignedIn() {
+        launchSettled()
+        signIn(server: api.server)
+    }
+
+    /// Launches signed in as `account`, signing whoever is in out first.
+    func launch(as account: TestAPI) {
+        launchSettled()
+        if app.descendants(matching: .any)["mail.list"].exists { signOutInApp() }
+        signIn(server: account.server, as: account)
+    }
+
+    /// Launches and waits for the list or a form; a server a previous test
+    /// pointed the app at that is gone now is forgotten.
+    private func launchSettled() {
         app.launch()
         let list = app.descendants(matching: .any)["mail.list"]
         let server = app.textFields["server.address"]
         let email = app.textFields["signin.email"]
         let unreachable = app.buttons["unreachable.retry"]
         _ = waitFor(30) { list.exists || server.exists || email.exists || unreachable.exists }
-        // A server a previous test pointed the app at that is gone now.
         if unreachable.exists { tap(app.buttons["Change server"]) }
-        signIn(server: api.server)
     }
 
     /// Whatever of the server and sign-in screens is showing, through to the list.
-    func signIn(server address: String) {
+    func signIn(server address: String, as account: TestAPI? = nil) {
+        let account = account ?? api!
+        let list = app.descendants(matching: .any)["mail.list"]
         let server = app.textFields["server.address"]
         if server.waitForExistence(timeout: 2) {
             server.tap()
@@ -43,18 +57,67 @@ class LiveServerUITestCase: XCTestCase {
         let email = app.textFields["signin.email"]
         if email.waitForExistence(timeout: 8) {
             email.tap()
-            email.typeText(api.email)
+            email.typeText(account.email)
             let pw = app.secureTextFields["signin.password"]
             pw.tap()
-            pw.typeText(api.password)
+            pw.typeText(account.password)
             app.buttons["signin.submit"].tap()
+            // Sign-in is rate limited per address, which the test's own API
+            // client counts against too: wait out the window.
+            let limited = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'too many requests'")).firstMatch
+            for _ in 0..<4 where !list.waitForExistence(timeout: 10) && limited.exists {
+                sleep(20)
+                app.buttons["signin.submit"].tap()
+            }
+            dismissSavePassword()
         }
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         for label in ["Allow", "Don't Allow"] where springboard.buttons[label].waitForExistence(timeout: 2) {
             springboard.buttons[label].tap()
             break
         }
-        XCTAssertTrue(app.descendants(matching: .any)["mail.list"].waitForExistence(timeout: 30), "never reached the list")
+        XCTAssertTrue(list.waitForExistence(timeout: 30), "never reached the list")
+    }
+
+    func signOutInApp(within timeout: TimeInterval = 10) {
+        openSidebar()
+        tap(app.buttons["Settings"].firstMatch)
+        let signOut = app.buttons["Sign out"].firstMatch
+        _ = signOut.waitForExistence(timeout: 10)
+        scrollTo(signOut)
+        let row = signOut.frame
+        tap(signOut)
+        let confirm = app.buttons.matching(identifier: "Sign out")
+        var dialog: XCUIElement?
+        _ = waitFor(5) {
+            dialog = confirm.allElementsBoundByIndex.first { $0.exists && $0.frame != row }
+            return dialog != nil
+        }
+        XCTAssertNotNil(dialog, "no sign-out confirmation")
+        dialog?.tap()
+        XCTAssertTrue(app.textFields["signin.email"].waitForExistence(timeout: timeout), "sign-out didn't reach the sign-in form")
+    }
+
+    /// Whatever state a test left the app in, the next one starts signed out,
+    /// so it signs in as its own account.
+    func leaveSignedOut() {
+        app.terminate()
+        app.launch()
+        let list = app.descendants(matching: .any)["mail.list"]
+        _ = waitFor(30) { list.exists || self.app.textFields["signin.email"].exists || self.app.textFields["server.address"].exists }
+        if list.exists { signOutInApp() }
+    }
+
+    /// A simulator without the password saved offers to save it after a sign-in.
+    /// It comes up a moment after the list does.
+    func dismissSavePassword() {
+        _ = app.descendants(matching: .any)["mail.list"].waitForExistence(timeout: 30)
+        let sheet = app.sheets["Save Password?"]
+        guard sheet.waitForExistence(timeout: 5) else { return }
+        for _ in 0..<3 where sheet.exists {
+            sheet.buttons["Not Now"].tap()
+            _ = waitGone(sheet, 3)
+        }
     }
 
     func threadRow(_ subject: String) -> XCUIElement {

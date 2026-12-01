@@ -98,7 +98,7 @@ struct ContactsView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                Avatar(address: address, size: 36)
+                Avatar(address: address, size: 36, allowsBrandLogo: false)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(displayName(contact))
                         .font(.subheadline)

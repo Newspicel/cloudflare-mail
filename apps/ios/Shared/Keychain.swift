@@ -62,6 +62,12 @@ nonisolated enum Keychain {
         return out as? Data
     }
 
+    /// Before the first unlock nothing can be read, which isn't the same as
+    /// nothing being there.
+    static func isLocked(_ key: String, accessGroup: String? = nil) -> Bool {
+        SecItemCopyMatching(baseQuery(key, accessGroup: accessGroup) as CFDictionary, nil) == errSecInteractionNotAllowed
+    }
+
     static func remove(_ key: String, accessGroup: String? = nil) {
         SecItemDelete(baseQuery(key, accessGroup: accessGroup) as CFDictionary)
     }

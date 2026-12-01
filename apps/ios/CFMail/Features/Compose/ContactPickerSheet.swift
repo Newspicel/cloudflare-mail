@@ -42,7 +42,7 @@ struct ContactPickerSheet: View {
                         dismiss()
                     } label: {
                         HStack(spacing: 12) {
-                            Avatar(address: contact.asAddress, size: 36)
+                            Avatar(address: contact.asAddress, size: 36, allowsBrandLogo: false)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(displayName(contact))
                                     .font(.body)

@@ -267,7 +267,7 @@ struct ThreadDetailView: View {
             }
         }
 
-        if mail.mailbox(id: mailboxId)?.canWrite == true {
+        if mail.canChangeState(mailboxId) {
             ToolbarItem(placement: .bottomBar) {
                 Button("Move to Trash", systemImage: "trash") {
                     guard let thread = model?.thread else { return }
@@ -275,17 +275,18 @@ struct ThreadDetailView: View {
                 }
                 .disabled(model?.thread == nil || leaving == threadId)
             }
-            ToolbarItem(placement: .bottomBar) {
-                Button("Move", systemImage: "folder") {
-                    folderPicker = FolderPickerRequest(threadIds: [threadId])
-                }
+        }
+        // Folders are the reader's own, so filing needs only READ.
+        ToolbarItem(placement: .bottomBar) {
+            Button("Move", systemImage: "folder") {
+                folderPicker = FolderPickerRequest(threadIds: [threadId])
             }
         }
         ToolbarSpacer(.flexible, placement: .bottomBar)
         ToolbarItem(placement: .bottomBar) {
             actionsMenu
         }
-        if model?.canWrite == true {
+        if mail.mailbox(id: mailboxId)?.canWrite == true {
             ToolbarItem(placement: .bottomBar) {
                 Button("New Message", systemImage: "square.and.pencil") {
                     composeAction(ComposeContext(kind: .new, mailboxId: mailboxId))
@@ -299,11 +300,11 @@ struct ThreadDetailView: View {
     /// parts that would send.
     @ViewBuilder
     private var actionsMenu: some View {
-        let canWrite = model?.canWrite == true
+        let canChangeState = model?.canChangeState == true
         let target = model.flatMap { $0.latestInbound ?? $0.newest }
-        if canWrite, let target {
+        if canChangeState, let target {
             Menu {
-                menuItems(canWrite: true, target: target)
+                menuItems(canChangeState: true, target: target)
             } label: {
                 Label("Reply", systemImage: "arrowshape.turn.up.left")
             } primaryAction: {
@@ -312,7 +313,7 @@ struct ThreadDetailView: View {
             .disabled(model?.messages.isEmpty ?? true)
         } else {
             Menu {
-                menuItems(canWrite: false, target: nil)
+                menuItems(canChangeState: false, target: nil)
             } label: {
                 Label("More", systemImage: "ellipsis.circle")
             }
@@ -321,8 +322,8 @@ struct ThreadDetailView: View {
     }
 
     @ViewBuilder
-    private func menuItems(canWrite: Bool, target: Message?) -> some View {
-        if canWrite, let target {
+    private func menuItems(canChangeState: Bool, target: Message?) -> some View {
+        if canChangeState, let target {
             Button("Reply", systemImage: "arrowshape.turn.up.left") {
                 reply(to: target, kind: .reply, replyAll: false)
             }
@@ -334,19 +335,17 @@ struct ThreadDetailView: View {
             }
             Divider()
         }
-        if let model, !model.messages.isEmpty {
+        if canChangeState, let model, !model.messages.isEmpty {
             Button(model.isStarred ? "Unstar" : "Star", systemImage: model.isStarred ? "star.slash" : "star") {
                 Task { await model.toggleThreadStar() }
             }
-        }
-        if let model {
             Button("Mark as Unread", systemImage: "envelope.badge") {
                 leave { await model.markUnread() }
             }
             .disabled(leaving == threadId)
         }
         Button("Remind Me…", systemImage: "bell") { showingRemind = true }
-        if canWrite, !(mail.labelsByMailbox[mailboxId] ?? []).isEmpty {
+        if canChangeState, !(mail.labelsByMailbox[mailboxId] ?? []).isEmpty {
             Button("Labels…", systemImage: "tag") { showingLabels = true }
         }
         if model?.hasAI == true {
@@ -354,14 +353,14 @@ struct ThreadDetailView: View {
             Button("Summarize", systemImage: "sparkles") {
                 Task { await model?.summarize() }
             }
-            if canWrite {
+            if canChangeState {
                 Button("Suggest Replies", systemImage: "text.bubble") {
                     Task { await model?.draftReplies() }
                 }
             }
         }
         Divider()
-        if canWrite, let thread = model?.thread {
+        if canChangeState, let thread = model?.thread {
             if thread.spam {
                 Button("Not Spam", systemImage: "hand.thumbsup") {
                     leave { await mail.markSpam(thread, spam: false) }

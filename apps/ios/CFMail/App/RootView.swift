@@ -75,9 +75,9 @@ private struct UnreachableView: View {
                 .controlSize(.large)
 
                 HStack {
-                    Button("Sign out") { Task { await app.signOut() } }
+                    Button("Sign out") { app.signOut() }
                     Spacer()
-                    Button("Change server") { Task { await app.forgetServer() } }
+                    Button("Change server") { app.forgetServer() }
                 }
                 .font(.footnote)
             }

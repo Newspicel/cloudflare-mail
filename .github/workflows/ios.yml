@@ -37,14 +37,14 @@ jobs:
         with:
           persist-credentials: false
       - run: xcodebuild -version
-      # VerificationCodeTests is the only test that needs no live server; MailFlowUITests signs in to one.
+      # The whole scheme: CFMailTests (contract fixtures and logic, no network) and
+      # CFMailUITests, whose every test needs a live server and skips without one.
       - name: Test
         run: |
           xcodebuild test \
             -project CFMail.xcodeproj -scheme CFMail \
             -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest' \
             -derivedDataPath "$RUNNER_TEMP/dd" \
-            -only-testing:CFMailUITests/VerificationCodeTests \
             CODE_SIGNING_ALLOWED=NO
 
   testflight:
@@ -82,19 +82,35 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
       # Export re-signs with the entitlements it finds in the archive's signatures; an
-      # unsigned archive would ship without the AutoFill and keychain-group entitlements.
+      # unsigned archive would ship without the AutoFill, push and keychain-group
+      # entitlements. Inside out: every appex before the app that embeds it.
       - name: Seal entitlements into the archive (ad-hoc)
         run: |
           TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :teamID' ExportOptions.plist)
           APP="$RUNNER_TEMP/CFMail.xcarchive/Products/Applications/CFMail.app"
-          for pair in "CFMailAutoFill.entitlements:$APP/PlugIns/CFMailAutoFill.appex" "CFMail.entitlements:$APP"; do
+          sealed=()
+          for pair in \
+            "CFMailAutoFill.entitlements:$APP/PlugIns/CFMailAutoFill.appex" \
+            "CFMailNotifications.entitlements:$APP/PlugIns/CFMailNotifications.appex" \
+            "CFMail.entitlements:$APP"; do
             src=${pair%%:*}; bundle=${pair#*:}
             out="$RUNNER_TEMP/${src%.entitlements}.xcent"
             sed "s/\$(AppIdentifierPrefix)/$TEAM_ID./g" "$src" > "$out"
             if grep -q '\$(' "$out"; then echo "unexpanded build variable in $src" >&2; exit 1; fi
+            # TestFlight and the App Store only accept production APNs.
+            if /usr/libexec/PlistBuddy -c 'Print :aps-environment' "$out" >/dev/null 2>&1; then
+              plutil -replace aps-environment -string production "$out"
+            fi
             codesign --force --sign - --entitlements "$out" "$bundle"
+            sealed+=("$bundle")
           done
-          codesign -d --entitlements - "$APP"
+          while IFS= read -r appex; do
+            if [[ ! " ${sealed[*]} " == *" $appex "* ]]; then echo "unsealed extension: $appex" >&2; exit 1; fi
+          done < <(find "$APP" -name '*.appex' -type d)
+          for bundle in "${sealed[@]}"; do
+            codesign --verify --strict "$bundle"
+            codesign -d --entitlements - --xml "$bundle" | plutil -p -
+          done
 
       - name: Write App Store Connect key
         env:

@@ -232,21 +232,26 @@ extension APIClient {
         }
     }
 
-    /// Fire and forget: the reader is signed out locally either way, and
-    /// offline this waits for a route. It carries its own copy of the session
-    /// cookies, so clearing the jar right after doesn't strip them, and ignores
-    /// the reply's, so a late one can't touch a newer session.
-    func signOut() {
-        var req = URLRequest(url: url("api/auth/sign-out"))
-        req.httpMethod = "POST"
+    /// The reader is signed out locally before this goes out, so it carries
+    /// the ended session's `cookies`.
+    func signOut(cookies: [HTTPCookie]) async throws {
+        var req = parting("POST", "api/auth/sign-out", cookies: cookies)
         req.httpBody = Data("{}".utf8)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        try await send(req)
+    }
+
+    /// A request for a session that has already ended on the device: it
+    /// carries that session's `cookies` itself and ignores the reply's, so a
+    /// late one can't touch a newer session.
+    func parting(_ method: String, _ path: String, cookies: [HTTPCookie]) -> URLRequest {
+        var req = URLRequest(url: url(path))
+        req.httpMethod = method
         req.httpShouldHandleCookies = false
-        let cookies = HTTPCookieStorage.shared.cookies(for: baseURL) ?? []
         for (field, value) in HTTPCookie.requestHeaderFields(with: cookies) {
             req.setValue(value, forHTTPHeaderField: field)
         }
-        Task { _ = try? await upload(req, as: OKResponse.self) }
+        return req
     }
 
     func me() async throws -> MeUser? {
@@ -330,9 +335,8 @@ extension APIClient {
 
     // Sharing a mailbox (group mailboxes; MANAGE only)
 
-    func mailboxMembers(_ id: String) async throws -> [MailboxMember] {
-        let res: MailboxMembersResponse = try await get("api/mailboxes/\(id)/members")
-        return res.members
+    func mailboxMembers(_ id: String) async throws -> MailboxMembersResponse {
+        try await get("api/mailboxes/\(id)/members")
     }
 
     func grantMember(
@@ -358,6 +362,23 @@ extension APIClient {
     func mailboxInvites(_ id: String) async throws -> [MailboxInvite] {
         let res: MailboxInvitesResponse = try await get("api/mailboxes/\(id)/invites")
         return res.invites
+    }
+
+    /// An address that already has an account becomes a member at once;
+    /// anyone else gets an invite that turns into membership on sign-up.
+    func inviteMember(
+        mailboxId: String, email: String, read: Bool, write: Bool, manage: Bool
+    ) async throws -> MailboxInviteCreated {
+        struct Body: Encodable {
+            var email: String
+            var read: Bool
+            var write: Bool
+            var manage: Bool
+        }
+        return try await post(
+            "api/mailboxes/\(mailboxId)/invites",
+            body: Body(email: email, read: read, write: write, manage: manage)
+        )
     }
 
     func revokeInvite(mailboxId: String, inviteId: String) async throws {

@@ -148,15 +148,17 @@ struct ThreadListView: View {
                     }
                 }
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                    Button {
-                        Task { await mail.setRead(thread, read: thread.isUnread) }
-                    } label: {
-                        Label(
-                            thread.isUnread ? "Read" : "Unread",
-                            systemImage: thread.isUnread ? "envelope.open.fill" : "envelope.badge.fill"
-                        )
+                    if canChangeState(thread) {
+                        Button {
+                            Task { await mail.setRead(thread, read: thread.isUnread) }
+                        } label: {
+                            Label(
+                                thread.isUnread ? "Read" : "Unread",
+                                systemImage: thread.isUnread ? "envelope.open.fill" : "envelope.badge.fill"
+                            )
+                        }
+                        .tint(.blue)
                     }
-                    .tint(.blue)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                     trailingSwipe(for: thread)
@@ -181,11 +183,8 @@ struct ThreadListView: View {
     /// then Flag, then a place to file it. Trash and Spam get their own.
     @ViewBuilder
     private func trailingSwipe(for thread: MailThread) -> some View {
-        if !canWrite(thread) {
-            Button { Task { await mail.toggleStar(thread) } } label: {
-                Label("Star", systemImage: "star.fill")
-            }
-            .tint(.orange)
+        if !canChangeState(thread) {
+            moveSwipe(for: thread)
         } else {
             writableTrailingSwipe(for: thread)
         }
@@ -224,13 +223,17 @@ struct ThreadListView: View {
                 Label("Star", systemImage: "star.fill")
             }
             .tint(.orange)
-            Button {
-                folderPicker = FolderPickerRequest(threadIds: [thread.id])
-            } label: {
-                Label("Move", systemImage: "folder.fill")
-            }
-            .tint(.indigo)
+            moveSwipe(for: thread)
         }
+    }
+
+    private func moveSwipe(for thread: MailThread) -> some View {
+        Button {
+            folderPicker = FolderPickerRequest(threadIds: [thread.id])
+        } label: {
+            Label("Move", systemImage: "folder.fill")
+        }
+        .tint(.indigo)
     }
 
     @ViewBuilder
@@ -374,11 +377,11 @@ struct ThreadListView: View {
                 .fontWeight(.semibold)
         }
         ToolbarItem(placement: .bottomBar) {
-            Menu("Mark") {
-                Button("Mark as Read", systemImage: "envelope.open") { Task { await mail.bulkRead(true) } }
-                Button("Mark as Unread", systemImage: "envelope.badge") { Task { await mail.bulkRead(false) } }
-                Button("Star", systemImage: "star") { Task { await mail.bulkStar() } }
-                if selectionWritable {
+            if selectionWritable {
+                Menu("Mark") {
+                    Button("Mark as Read", systemImage: "envelope.open") { Task { await mail.bulkRead(true) } }
+                    Button("Mark as Unread", systemImage: "envelope.badge") { Task { await mail.bulkRead(false) } }
+                    Button("Star", systemImage: "star") { Task { await mail.bulkStar() } }
                     Divider()
                     if mail.view == .spam {
                         Button("Not Spam", systemImage: "hand.thumbsup") { Task { await mail.bulkSpam(false) } }
@@ -386,15 +389,18 @@ struct ThreadListView: View {
                         Button("Report Spam", systemImage: "xmark.bin") { Task { await mail.bulkSpam(true) } }
                     }
                 }
+                .disabled(mail.selectedThreadIds.isEmpty)
             }
-            .disabled(mail.selectedThreadIds.isEmpty)
         }
         ToolbarSpacer(.flexible, placement: .bottomBar)
         ToolbarItem(placement: .bottomBar) {
-            if selectionWritable, mail.view == .trash {
-                Button("Restore") { Task { await mail.bulkRestore() } }
-                    .disabled(mail.selectedThreadIds.isEmpty)
-            } else if selectionWritable {
+            if mail.view == .trash {
+                if selectionWritable {
+                    Button("Restore") { Task { await mail.bulkRestore() } }
+                        .disabled(mail.selectedThreadIds.isEmpty)
+                }
+            } else {
+                // Folders are personal: filing needs only READ.
                 Button("Move") {
                     folderPicker = FolderPickerRequest(threadIds: Array(mail.selectedThreadIds))
                 }
@@ -500,7 +506,10 @@ struct ThreadListView: View {
             Button("Mark All as Read", systemImage: "envelope.open") {
                 Task { await mail.markAllRead() }
             }
-            .disabled(mail.scope.folderId != nil || mail.count(mail.view).unread == 0)
+            .disabled(
+                mail.scope.folderId != nil || mail.count(mail.view).unread == 0
+                    || mail.currentMailbox.map { !$0.canChangeState } == true
+            )
             if mail.view == .trash {
                 Button("Empty Trash", systemImage: "trash.slash", role: .destructive) {
                     confirmEmptyTrash = true
@@ -515,30 +524,32 @@ struct ThreadListView: View {
 
     @ViewBuilder
     private func contextMenu(for thread: MailThread) -> some View {
-        Button {
-            Task { await mail.setRead(thread, read: thread.isUnread) }
-        } label: {
-            Label(thread.isUnread ? "Mark as Read" : "Mark as Unread",
-                  systemImage: thread.isUnread ? "envelope.open" : "envelope.badge")
+        if canChangeState(thread) {
+            Button {
+                Task { await mail.setRead(thread, read: thread.isUnread) }
+            } label: {
+                Label(thread.isUnread ? "Mark as Read" : "Mark as Unread",
+                      systemImage: thread.isUnread ? "envelope.open" : "envelope.badge")
+            }
+            Button("Star", systemImage: "star") { Task { await mail.toggleStar(thread) } }
         }
-        Button("Star", systemImage: "star") { Task { await mail.toggleStar(thread) } }
-        if canWrite(thread) {
+        Button("Move to Folder…", systemImage: "folder") {
+            folderPicker = FolderPickerRequest(threadIds: [thread.id])
+        }
+        if let folder = mail.currentFolder {
+            Button("Remove from \(folder.name)", systemImage: "folder.badge.minus") {
+                Task { await mail.unfile(thread, from: folder) }
+            }
+        }
+        if canChangeState(thread) {
             writableContextMenu(for: thread)
         }
     }
 
     @ViewBuilder
     private func writableContextMenu(for thread: MailThread) -> some View {
-        Button("Move to Folder…", systemImage: "folder") {
-            folderPicker = FolderPickerRequest(threadIds: [thread.id])
-        }
         if !mail.activeLabels.isEmpty {
             Button("Labels…", systemImage: "tag") { labelPicker = thread }
-        }
-        if let folder = mail.currentFolder {
-            Button("Remove from \(folder.name)", systemImage: "folder.badge.minus") {
-                Task { await mail.unfile(thread, from: folder) }
-            }
         }
         Divider()
         if thread.spam {
@@ -566,13 +577,14 @@ struct ThreadListView: View {
 
     // ─── Helpers ────────────────────────────────────────────────────────────
 
-    /// READ may only mark and star; everything else needs WRITE.
-    private func canWrite(_ thread: MailThread) -> Bool {
-        mail.mailbox(id: thread.mailboxId)?.canWrite == true
+    /// READ may look and file into the reader's own folders; everything the
+    /// mailbox's other members would see changing needs WRITE.
+    private func canChangeState(_ thread: MailThread) -> Bool {
+        mail.canChangeState(thread.mailboxId)
     }
 
     private var selectionWritable: Bool {
-        mail.selectedThreads.allSatisfy(canWrite)
+        mail.selectedThreads.allSatisfy(canChangeState)
     }
 
     private var allSelected: Bool {

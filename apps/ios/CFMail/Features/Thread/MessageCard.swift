@@ -71,7 +71,7 @@ struct MessageCard: View {
     /// full address list. No card, no chrome — the message is the page.
     private var expandedHeader: some View {
         HStack(alignment: .top, spacing: 12) {
-            Avatar(address: message.sender, size: 40)
+            Avatar(address: message.sender, size: 40, allowsBrandLogo: message.dmarcPass == true)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -117,7 +117,7 @@ struct MessageCard: View {
     private var collapsedHeader: some View {
         Button(action: onToggle) {
             HStack(alignment: .center, spacing: 12) {
-                Avatar(address: message.sender, size: 30)
+                Avatar(address: message.sender, size: 30, allowsBrandLogo: message.dmarcPass == true)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(message.sender.displayName)
@@ -198,7 +198,7 @@ struct MessageCard: View {
     /// A read-only mailbox gets the rest under an ellipsis instead.
     @ViewBuilder
     private var messageMenu: some View {
-        if model.canWrite {
+        if model.canChangeState {
             Menu {
                 messageMenuItems
             } label: {
@@ -229,15 +229,17 @@ struct MessageCard: View {
 
     @ViewBuilder
     private var messageMenuItems: some View {
-        if model.canWrite {
+        if model.canChangeState {
             Button("Reply", systemImage: "arrowshape.turn.up.left") { onReply(.reply, false) }
             Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { onReply(.reply, true) }
             Button("Forward", systemImage: "arrowshape.turn.up.right") { onReply(.forward, false) }
             Divider()
         }
         Group {
-            Button(message.isStarred ? "Unstar" : "Star", systemImage: message.isStarred ? "star.slash" : "star") {
-                Task { await model.toggleStar(message) }
+            if model.canChangeState {
+                Button(message.isStarred ? "Unstar" : "Star", systemImage: message.isStarred ? "star.slash" : "star") {
+                    Task { await model.toggleStar(message) }
+                }
             }
             Button("Copy Address", systemImage: "doc.on.doc") {
                 UIPasteboard.general.string = message.fromAddr
@@ -256,16 +258,23 @@ struct MessageCard: View {
             if message.isInbound {
                 Button("Report Sender…", systemImage: "hand.raised") { showingBlockPrompt = true }
             }
-            Divider()
-            // As the web reader: only what is already in Trash can be purged.
-            if message.isTrashed || model.thread?.trashed == true {
-                Button("Delete Permanently…", systemImage: "trash.fill", role: .destructive) {
-                    confirmingDelete = true
-                }
-            } else {
-                Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                    Task { if await model.trashMessage(message) { navigator.closeThread(model.threadId) } }
-                }
+            if model.canChangeState {
+                Divider()
+                trashItem
+            }
+        }
+    }
+
+    /// As the web reader: only what is already in Trash can be purged.
+    @ViewBuilder
+    private var trashItem: some View {
+        if message.isTrashed || model.thread?.trashed == true {
+            Button("Delete Permanently…", systemImage: "trash.fill", role: .destructive) {
+                confirmingDelete = true
+            }
+        } else {
+            Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                Task { if await model.trashMessage(message) { navigator.closeThread(model.threadId) } }
             }
         }
     }
@@ -309,7 +318,7 @@ struct MessageCard: View {
             CalendarBanner(event: calendar)
         }
 
-        if message.isNewsletter && message.isInbound && model.canWrite {
+        if message.isNewsletter && message.isInbound && model.canChangeState {
             NoticeBanner(
                 symbol: "envelope.open",
                 title: "Mailing list",

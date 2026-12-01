@@ -55,10 +55,21 @@ nonisolated struct MailboxSummary: Codable, Sendable, Hashable, Identifiable {
     var excludeFromAll: Bool
 
     var isOwner: Bool { role == "owner" }
+    /// WRITE: sending.
     var canWrite: Bool { hasBit(perms, Perm.write) }
+    /// READ and WRITE, the shared `canChangeState`: every change other members
+    /// see (read, star, labels, trash, spam). Filing into one's own folders
+    /// needs only READ.
+    var canChangeState: Bool { hasBit(perms, Perm.read) && hasBit(perms, Perm.write) }
     var canManage: Bool { hasBit(perms, Perm.manage) }
     var title: String { displayName?.nilIfBlank ?? address }
     var localPart: String { String(address.prefix(while: { $0 != "@" })) }
+}
+
+extension [MailboxSummary] {
+    /// The badge: unread mail in every mailbox All Mail counts, as the
+    /// server's push preview counts it.
+    nonisolated var unreadTotal: Int { filter { !$0.excludeFromAll }.reduce(0) { $0 + $1.unread } }
 }
 
 nonisolated struct MailboxListResponse: Codable, Sendable {
@@ -82,14 +93,20 @@ nonisolated struct MailThread: Codable, Sendable, Hashable, Identifiable {
     /// The thread's human subject (wire `subject`). Empty for a thread only
     /// auto-replies have reached, absent in snapshots from older builds.
     var rawSubject: String?
+    /// Lowercased senders whose every inbound message here passed DMARC: the
+    /// only ones a brand logo may stand beside. Absent from older servers.
+    var bimiSenders: [String]?
 
     private enum CodingKeys: String, CodingKey {
         case id, mailboxId, subjectNorm, lastMsgAt, msgCount, participants, unreadCount
-        case aiSummary, aiCategory, aiPriority, trashed, trashedAt, spam
+        case aiSummary, aiCategory, aiPriority, trashed, trashedAt, spam, bimiSenders
         case rawSubject = "subject"
     }
 
     var isUnread: Bool { unreadCount > 0 }
+    func allowsBrandLogo(for address: String) -> Bool {
+        bimiSenders?.contains(address.lowercased()) == true
+    }
     /// What people see: the subject without "Re:"/"Fwd:" (shared `displaySubject`),
     /// falling back to the lowercased matching key.
     var subject: String {
@@ -164,6 +181,8 @@ nonisolated struct Message: Codable, Sendable, Hashable, Identifiable {
     var plainR2Key: String?
     var createdAt: Date
     var pgpKey: MessagePgpKey?
+    /// The stored DMARC result was "pass" — the only mail a brand logo may sit beside.
+    var dmarcPass: Bool?
 
     var isSeen: Bool { hasBit(flags, Flag.seen) }
     var isStarred: Bool { hasBit(flags, Flag.starred) }
@@ -284,6 +303,8 @@ nonisolated struct DraftAttachment: Codable, Sendable, Hashable, Identifiable {
 nonisolated struct MessageQuoteRef: Codable, Sendable, Hashable {
     var messageId: String
     var kind: QuoteKind
+    /// A forward's attachments the sender took off; absent carries them all.
+    var omitAttachmentIds: [String]?
 }
 
 nonisolated struct Draft: Codable, Sendable, Hashable, Identifiable {
@@ -295,6 +316,7 @@ nonisolated struct Draft: Codable, Sendable, Hashable, Identifiable {
     var fromAddress: String?
     var quoteMessageId: String?
     var quoteKind: QuoteKind?
+    var quoteOmitAttachmentIds: [String]?
     var toAddrs: [AddressObject]
     var ccAddrs: [AddressObject]?
     var bccAddrs: [AddressObject]?
@@ -311,7 +333,10 @@ nonisolated struct Draft: Codable, Sendable, Hashable, Identifiable {
     var displaySubject: String { subject.nilIfBlank ?? "(no subject)" }
     var quote: MessageQuoteRef? {
         guard let quoteMessageId, let quoteKind else { return nil }
-        return MessageQuoteRef(messageId: quoteMessageId, kind: quoteKind)
+        return MessageQuoteRef(
+            messageId: quoteMessageId, kind: quoteKind,
+            omitAttachmentIds: quoteOmitAttachmentIds?.isEmpty == false ? quoteOmitAttachmentIds : nil
+        )
     }
 }
 
@@ -501,6 +526,8 @@ nonisolated struct SearchResult: Codable, Sendable, Hashable, Identifiable {
     var hasAttachments: Bool
     var receivedAt: Date?
     var sentAt: Date?
+    var dmarcPass: Bool?
+    var toAddrs: [AddressObject]?
 
     var id: String { messageId }
     var date: Date? { receivedAt ?? sentAt }
@@ -562,17 +589,13 @@ nonisolated struct MailboxMember: Codable, Sendable, Hashable, Identifiable {
     var canWrite: Bool { hasBit(perms, Perm.write) }
     var canManage: Bool { hasBit(perms, Perm.manage) }
 
-    var summary: String {
-        var parts: [String] = []
-        if canRead { parts.append("read") }
-        if canWrite { parts.append("write") }
-        if canManage { parts.append("manage") }
-        return parts.isEmpty ? "no access" : parts.joined(separator: " · ")
-    }
+    var summary: String { Perm.summary(perms) }
 }
 
 nonisolated struct MailboxMembersResponse: Codable, Sendable {
     var members: [MailboxMember]
+    /// Never among `members`, and never someone to add.
+    var ownerUserId: String
 }
 
 nonisolated struct MailboxInvite: Codable, Sendable, Hashable, Identifiable {
@@ -580,6 +603,16 @@ nonisolated struct MailboxInvite: Codable, Sendable, Hashable, Identifiable {
     var email: String
     var perms: Int
     var createdAt: Date
+
+    var summary: String { Perm.summary(perms) }
+}
+
+/// What inviting an address did: an existing account became a member at once
+/// (`member`), anyone else got a pending invite (`invite`).
+nonisolated struct MailboxInviteCreated: Codable, Sendable {
+    var status: String
+    var member: MailboxMember?
+    var invite: MailboxInvite?
 }
 
 nonisolated struct MailboxInvitesResponse: Codable, Sendable {
@@ -652,8 +685,17 @@ nonisolated struct NotifyConfig: Codable, Sendable, Hashable, Identifiable {
 
     /// What iOS does for a mailbox with no saved config: alert, as builds did
     /// before tiers were stored — the notification permission prompt is the
-    /// opt-in. The server only pushes to users holding a row.
+    /// opt-in. The server's APNs fan-out uses the same tiers
+    /// (`APNS_DEFAULT_TIERS`); Web Push only goes to users holding a row.
     static let unsaved = NotifyConfig(mailboxId: "", high: .important, normal: .normal, low: .none)
+
+    func level(for priority: AiPriority?) -> NotifyLevel {
+        switch priority ?? .normal {
+        case .high: high
+        case .normal: normal
+        case .low: low
+        }
+    }
 }
 
 nonisolated struct NotifyConfigsResponse: Codable, Sendable {

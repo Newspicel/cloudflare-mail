@@ -31,6 +31,13 @@ struct MailboxFocusFilter: SetFocusFilterIntent {
         )
     }
 
+    /// The other mailboxes' alerts are held back by the system, pushed or
+    /// local, each carrying its mailbox as `filterCriteria`.
+    var appContext: FocusFilterAppContext {
+        guard silenceOthers, let id = mailbox?.id else { return FocusFilterAppContext(notificationFilterPredicate: nil) }
+        return FocusFilterAppContext(notificationFilterPredicate: NSPredicate(format: "SELF == %@", id))
+    }
+
     func perform() async throws -> some IntentResult {
         FocusFilterState.current = FocusFilterState(
             mailboxId: mailbox?.id,

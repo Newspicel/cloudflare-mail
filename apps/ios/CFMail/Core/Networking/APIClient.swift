@@ -45,9 +45,11 @@ nonisolated final class APIClient: Sendable {
     /// is idle by design between events.
     private let streamSession: URLSession
 
-    init(baseURL: URL) {
+    /// `protocolClasses` lets the unit tests answer requests in-process.
+    init(baseURL: URL, protocolClasses: [AnyClass] = []) {
         self.baseURL = baseURL
         let config = URLSessionConfiguration.default
+        config.protocolClasses = protocolClasses + (config.protocolClasses ?? [])
         config.httpCookieStorage = HTTPCookieStorage.shared
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
@@ -62,6 +64,7 @@ nonisolated final class APIClient: Sendable {
         self.session = URLSession(configuration: config)
 
         let streamConfig = URLSessionConfiguration.default
+        streamConfig.protocolClasses = config.protocolClasses
         streamConfig.httpCookieStorage = HTTPCookieStorage.shared
         streamConfig.httpCookieAcceptPolicy = .always
         streamConfig.httpShouldSetCookies = true
@@ -108,13 +111,7 @@ nonisolated final class APIClient: Sendable {
     /// sign-out, password change — would fail without this.
     var originHeaderValue: String { origin }
 
-    private var origin: String {
-        var comps = URLComponents()
-        comps.scheme = baseURL.scheme
-        comps.host = baseURL.host()
-        comps.port = baseURL.port
-        return comps.url?.absoluteString ?? baseURL.absoluteString
-    }
+    private var origin: String { SharedSession.origin(of: baseURL) }
 
     /// Headers every request carries, whatever its body type.
     private func applyDefaults(to req: inout URLRequest, accept: String) {
@@ -221,6 +218,13 @@ nonisolated final class APIClient: Sendable {
         var req = request
         applyDefaults(to: &req, accept: "application/json")
         return try decode(try await perform(req))
+    }
+
+    /// A prepared request whose reply has nothing to decode.
+    func send(_ request: URLRequest) async throws {
+        var req = request
+        applyDefaults(to: &req, accept: "application/json")
+        try await perform(req)
     }
 
     private func encodeBody(_ body: (any Encodable)?) throws -> Data? {

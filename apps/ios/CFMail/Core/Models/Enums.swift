@@ -261,6 +261,22 @@ nonisolated enum Perm {
     static let write = 1 << 1
     static let manage = 1 << 2
     static let all = read | write | manage
+
+    static func summary(_ perms: Int) -> String {
+        var parts: [String] = []
+        if hasBit(perms, read) { parts.append("read") }
+        if hasBit(perms, write) { parts.append("write") }
+        if hasBit(perms, manage) { parts.append("manage") }
+        return parts.isEmpty ? "no access" : parts.joined(separator: " · ")
+    }
+}
+
+/// What one sent message may carry: packages/shared/src/limits.ts
+/// `ATTACHMENT_LIMITS`. A forward's carried-over attachments don't count.
+nonisolated enum AttachmentLimits {
+    static let maxCount = 20
+    static let maxFileBytes = 18 * 1024 * 1024
+    static let maxTotalBytes = 18 * 1024 * 1024
 }
 
 nonisolated func hasBit(_ value: Int, _ bit: Int) -> Bool { value & bit == bit }

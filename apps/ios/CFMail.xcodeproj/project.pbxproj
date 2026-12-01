@@ -27,6 +27,16 @@
 			path = Shared;
 			sourceTree = "<group>";
 		};
+		AA0000000000000000000205 /* CFMailNotifications */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = CFMailNotifications;
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000206 /* CFMailTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = CFMailTests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -51,6 +61,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA0000000000000000000304 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA0000000000000000000305 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -59,7 +83,9 @@
 			children = (
 				AA0000000000000000000201 /* CFMail */,
 				AA0000000000000000000203 /* CFMailAutoFill */,
+				AA0000000000000000000205 /* CFMailNotifications */,
 				AA0000000000000000000204 /* Shared */,
+				AA0000000000000000000206 /* CFMailTests */,
 				AA0000000000000000000202 /* CFMailUITests */,
 				AA0000000000000000000102 /* Products */,
 			);
@@ -71,6 +97,8 @@
 				AA0000000000000000000601 /* CFMail.app */,
 				AA0000000000000000000602 /* CFMailUITests.xctest */,
 				AA0000000000000000000603 /* CFMailAutoFill.appex */,
+				AA0000000000000000000604 /* CFMailNotifications.appex */,
+				AA0000000000000000000605 /* CFMailTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -91,6 +119,7 @@
 			);
 			dependencies = (
 				AA0000000000000000000903 /* PBXTargetDependency */,
+				AA0000000000000000000905 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				AA0000000000000000000201 /* CFMail */,
@@ -150,6 +179,52 @@
 			productReference = AA0000000000000000000603 /* CFMailAutoFill.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		AA0000000000000000000504 /* CFMailNotifications */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000705 /* Build configuration list for PBXNativeTarget "CFMailNotifications" */;
+			buildPhases = (
+				AA0000000000000000000408 /* Sources */,
+				AA0000000000000000000304 /* Frameworks */,
+				AA0000000000000000000409 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				AA0000000000000000000205 /* CFMailNotifications */,
+				AA0000000000000000000204 /* Shared */,
+			);
+			name = CFMailNotifications;
+			packageProductDependencies = (
+			);
+			productName = CFMailNotifications;
+			productReference = AA0000000000000000000604 /* CFMailNotifications.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		AA0000000000000000000505 /* CFMailTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000706 /* Build configuration list for PBXNativeTarget "CFMailTests" */;
+			buildPhases = (
+				AA000000000000000000040A /* Sources */,
+				AA0000000000000000000305 /* Frameworks */,
+				AA000000000000000000040B /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AA0000000000000000000907 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				AA0000000000000000000206 /* CFMailTests */,
+			);
+			name = CFMailTests;
+			packageProductDependencies = (
+			);
+			productName = CFMailTests;
+			productReference = AA0000000000000000000605 /* CFMailTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -170,6 +245,13 @@
 					AA0000000000000000000503 = {
 						CreatedOnToolsVersion = 26.6;
 					};
+					AA0000000000000000000504 = {
+						CreatedOnToolsVersion = 27.2;
+					};
+					AA0000000000000000000505 = {
+						CreatedOnToolsVersion = 27.2;
+						TestTargetID = AA0000000000000000000501;
+					};
 				};
 			};
 			buildConfigurationList = AA0000000000000000000701 /* Build configuration list for PBXProject "CFMail" */;
@@ -189,6 +271,8 @@
 				AA0000000000000000000501 /* CFMail */,
 				AA0000000000000000000502 /* CFMailUITests */,
 				AA0000000000000000000503 /* CFMailAutoFill */,
+				AA0000000000000000000504 /* CFMailNotifications */,
+				AA0000000000000000000505 /* CFMailTests */,
 			);
 		};
 /* End PBXProject section */
@@ -215,6 +299,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA0000000000000000000409 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA000000000000000000040B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -225,6 +323,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				AA0000000000000000000A01 /* CFMailAutoFill.appex in Embed Foundation Extensions */,
+				AA0000000000000000000A02 /* CFMailNotifications.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -235,6 +334,15 @@
 		AA0000000000000000000A01 /* CFMailAutoFill.appex in Embed Foundation Extensions */ = {
 			isa = PBXBuildFile;
 			fileRef = AA0000000000000000000603 /* CFMailAutoFill.appex */;
+			settings = {
+				ATTRIBUTES = (
+					RemoveHeadersOnCopy,
+				);
+			};
+		};
+		AA0000000000000000000A02 /* CFMailNotifications.appex in Embed Foundation Extensions */ = {
+			isa = PBXBuildFile;
+			fileRef = AA0000000000000000000604 /* CFMailNotifications.appex */;
 			settings = {
 				ATTRIBUTES = (
 					RemoveHeadersOnCopy,
@@ -265,6 +373,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA0000000000000000000408 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA000000000000000000040A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXFileReference section */
@@ -289,6 +411,20 @@
 			path = CFMailUITests.xctest;
 			sourceTree = BUILT_PRODUCTS_DIR;
 		};
+		AA0000000000000000000604 /* CFMailNotifications.appex */ = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.app-extension";
+			includeInIndex = 0;
+			path = CFMailNotifications.appex;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		AA0000000000000000000605 /* CFMailTests.xctest */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			includeInIndex = 0;
+			path = CFMailTests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
 /* End PBXFileReference section */
 
 /* Begin PBXTargetDependency section */
@@ -301,6 +437,16 @@
 			isa = PBXTargetDependency;
 			target = AA0000000000000000000503 /* CFMailAutoFill */;
 			targetProxy = AA0000000000000000000904 /* PBXContainerItemProxy */;
+		};
+		AA0000000000000000000905 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0000000000000000000504 /* CFMailNotifications */;
+			targetProxy = AA0000000000000000000906 /* PBXContainerItemProxy */;
+		};
+		AA0000000000000000000907 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0000000000000000000501 /* CFMail */;
+			targetProxy = AA0000000000000000000908 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -318,6 +464,20 @@
 			proxyType = 1;
 			remoteGlobalIDString = AA0000000000000000000503;
 			remoteInfo = CFMailAutoFill;
+		};
+		AA0000000000000000000906 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0000000000000000000504;
+			remoteInfo = CFMailNotifications;
+		};
+		AA0000000000000000000908 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0000000000000000000501;
+			remoteInfo = CFMail;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -519,6 +679,90 @@
 			};
 			name = Release;
 		};
+		AA0000000000000000000809 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CFMailNotifications.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				INFOPLIST_FILE = "CFMailNotifications-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.newspicel.cfmail.notifications;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA0000000000000000000810 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CFMailNotifications.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				INFOPLIST_FILE = "CFMailNotifications-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.newspicel.cfmail.notifications;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		AA0000000000000000000811 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.newspicel.cfmail.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CFMail.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CFMail";
+			};
+			name = Debug;
+		};
+		AA0000000000000000000812 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.newspicel.cfmail.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CFMail.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CFMail";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -554,6 +798,24 @@
 			buildConfigurations = (
 				AA0000000000000000000807 /* Debug */,
 				AA0000000000000000000808 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0000000000000000000705 /* Build configuration list for PBXNativeTarget "CFMailNotifications" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000809 /* Debug */,
+				AA0000000000000000000810 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0000000000000000000706 /* Build configuration list for PBXNativeTarget "CFMailTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000811 /* Debug */,
+				AA0000000000000000000812 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

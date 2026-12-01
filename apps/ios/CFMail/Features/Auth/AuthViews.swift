@@ -125,7 +125,7 @@ struct SignInView: View {
                 HStack {
                     Button("Forgot password?") { showingReset = true }
                     Spacer()
-                    Button("Change server") { Task { await app.forgetServer() } }
+                    Button("Change server") { app.forgetServer() }
                 }
                 .font(.footnote)
 

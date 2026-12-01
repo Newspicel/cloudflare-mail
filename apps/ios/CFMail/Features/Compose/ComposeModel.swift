@@ -52,6 +52,9 @@ final class ComposeModel {
     /// Reply/forward context. The server re-quotes the original from its stored
     /// `.eml` at send time, so the app only carries the reference.
     private(set) var quote: MessageQuoteRef?
+    /// A forward's own attachments, which go along unless taken off one by one.
+    private(set) var forwardedAttachments: [Attachment] = []
+    private(set) var omittedAttachmentIds: [String] = []
     private(set) var inReplyTo: String?
     private(set) var references: [String] = []
 
@@ -178,6 +181,7 @@ final class ComposeModel {
                 app.show("Formatting from the web editor isn't kept here; this draft continues as plain text.", kind: .info)
             }
             quote = draft.quote
+            omittedAttachmentIds = draft.quote?.omitAttachmentIds ?? []
             inReplyTo = draft.inReplyTo
             references = draft.references ?? []
             showsCcBcc = !(draft.ccAddrs ?? []).isEmpty || !(draft.bccAddrs ?? []).isEmpty
@@ -242,7 +246,13 @@ final class ComposeModel {
 
     var canSend: Bool {
         (!to.isEmpty || !pendingTo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            && !mailboxId.isEmpty && !isSending && !isUploading
+            && !hasInvalidRecipient && !mailboxId.isEmpty && !isSending && !isUploading
+    }
+
+    /// A recipient, chip or still typed, the server's `emailAddress` refuses.
+    var hasInvalidRecipient: Bool {
+        (to + cc + bcc).contains { !Fmt.isEmailAddress($0.address) }
+            || [pendingTo, pendingCc, pendingBcc].contains { !RecipientField.parseList($0).rest.isEmpty }
     }
 
     var fromMailbox: MailboxSummary? { mail.mailbox(id: mailboxId) }
@@ -298,7 +308,29 @@ final class ComposeModel {
 
     // ─── Attachments ────────────────────────────────────────────────────────
 
+    var canAttachMore: Bool { attachments.count < AttachmentLimits.maxCount }
+
+    /// Why a file of `size` bytes can't go along (shared `ATTACHMENT_LIMITS`).
+    private func attachmentProblem(_ filename: String, size: Int) -> String? {
+        let megabytes = { (bytes: Int) in "\(bytes / (1024 * 1024)) MB" }
+        if !canAttachMore {
+            return "A message can carry at most \(AttachmentLimits.maxCount) attachments."
+        }
+        if size > AttachmentLimits.maxFileBytes {
+            return "“\(filename)” is too large: a file can be at most \(megabytes(AttachmentLimits.maxFileBytes))."
+        }
+        let left = AttachmentLimits.maxTotalBytes - attachmentsTotal
+        if size > left {
+            return "“\(filename)” doesn't fit: attachments can total at most \(megabytes(AttachmentLimits.maxTotalBytes)) per message (\(Fmt.bytes(max(0, left))) left)."
+        }
+        return nil
+    }
+
     func attach(data: Data, filename: String, contentType: String) async {
+        if let problem = attachmentProblem(filename, size: data.count) {
+            app.show(problem, kind: .failure)
+            return
+        }
         isUploading = true
         defer { isUploading = false }
         do {
@@ -322,6 +354,11 @@ final class ComposeModel {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
+            if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               let problem = attachmentProblem(url.lastPathComponent, size: size) {
+                app.show(problem, kind: .failure)
+                return
+            }
             let data = try Data(contentsOf: url)
             let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
                 ?? "application/octet-stream"
@@ -337,6 +374,26 @@ final class ComposeModel {
     }
 
     var attachmentsTotal: Int { attachments.reduce(0) { $0 + $1.sizeBytes } }
+
+    var carriedAttachments: [Attachment] {
+        forwardedAttachments.filter { !omittedAttachmentIds.contains($0.id) }
+    }
+
+    func loadForwardedAttachments() async {
+        guard let quote, quote.kind == .forward else { return }
+        do {
+            forwardedAttachments = try await client.messageBody(quote.messageId).visibleAttachments
+        } catch {
+            Self.log.debug("forwarded attachments failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    func removeForwarded(_ attachment: Attachment) {
+        guard quote?.kind == .forward, !omittedAttachmentIds.contains(attachment.id) else { return }
+        omittedAttachmentIds.append(attachment.id)
+        quote?.omitAttachmentIds = omittedAttachmentIds
+        scheduleDraftSave()
+    }
 
     // ─── Drafts ─────────────────────────────────────────────────────────────
 

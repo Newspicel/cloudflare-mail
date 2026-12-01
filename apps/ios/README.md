@@ -20,8 +20,9 @@ a device. `PRODUCT_BUNDLE_IDENTIFIER` is `dev.newspicel.cfmail`.
 Every push to `main` that touches `apps/ios` is built, tested in the simulator
 and uploaded to TestFlight by `.github/workflows/ios.yml`; the internal testing
 group gets it automatically once App Store Connect has processed it. Nothing is
-signed on the runner: the archive is built unsigned, the two `.entitlements`
-files are sealed into it ad hoc, and `xcodebuild -exportArchive` cloud-signs and
+signed on the runner: the archive is built unsigned, the three `.entitlements`
+files are sealed into it ad hoc (each extension before the app, `aps-environment`
+set to production; an extension left unsealed fails the job), and `xcodebuild -exportArchive` cloud-signs and
 uploads with an App Store Connect API key (the `testflight` environment's
 `ASC_KEY_P8`, `ASC_KEY_ID` and `ASC_ISSUER_ID` secrets; the key needs the Admin
 role). The build number is the UTC time of the run (`YYYY.MMDD.HHMM`); bump
@@ -132,19 +133,49 @@ Two things have to be true for it to work:
 
 ## Notifications
 
-The Worker's push path is Web Push (VAPID), which iOS only delivers to a web app
-added to the Home Screen — a native build can't subscribe to it. So alerts are
-raised on-device instead:
+New mail is pushed over APNs once an admin has stored the APNs key in the web
+Admin page. After the reader allows notifications the app registers its device
+token (`PUT /api/push/devices`, again on every launch). Signing out
+unregisters the device from APNs at once and asks the server to drop the
+token; if that request can't get through, the next sign-in, whoever's, takes
+the token over and removes it.
+Apple only ever carries ids and a generic "New mail" alert: `CFMailNotifications`,
+a Notification Service Extension, asks the instance for the sender, subject and
+preview (`GET /api/push/preview/:id`) with the session the app keeps in the
+shared Keychain group, and shows the generic alert when that fails. A thread
+read elsewhere arrives as a background push that clears its alert.
+
+While the server pushes to this device, the app raises no new-mail alerts of its
+own, so each message alerts once. Without a key (`GET /api/push/config` says
+`apnsTopic: null`) alerts are raised on-device as before:
 
 - while the app is running, from the SSE stream;
 - otherwise from a `BGAppRefreshTask` that compares unread threads against what
   it has already announced.
 
-Both honour the per-mailbox, per-priority tiers stored on the server
-(`/api/push/mailboxes`), so a mailbox set to "silent" stays silent. Background
-refresh is opportunistic — iOS decides when it runs. Real push would need an
-APNs sender in the Worker (a device-token table, a token-signed JWT, and a fan-out
-alongside `mail/push.ts`); that isn't built.
+Every path honours the per-mailbox, per-priority tiers stored on the server
+(`/api/push/mailboxes`); a mailbox with none saved alerts important and normal
+mail. Reminders and failed scheduled sends are always local. Background refresh
+is opportunistic — iOS decides when it runs. Push needs the Push Notifications
+capability on `dev.newspicel.cfmail` and the `dev.newspicel.cfmail.notifications`
+App ID; a development build registers with the APNs sandbox.
+
+## Unit tests
+
+`CFMailTests` runs with no server:
+
+```sh
+xcodebuild test -project apps/ios/CFMail.xcodeproj -scheme CFMail \
+  -destination 'platform=iOS Simulator,name=iPhone 17' -only-testing:CFMailTests
+```
+
+`Fixtures/*.json` are real API responses written by
+`apps/worker/test/contract.test.ts` (`pnpm fixtures` there rewrites them). Each is
+served to the app's own endpoint call through a `URLProtocol` stub and decoded
+into the app's model; a fixture nothing reads fails the suite. The rest covers
+the SSE parser, error envelopes, the preferences merge patch, address
+validation, read-only gating, notification tiers, the APNs environment and the
+list store.
 
 ## Running the UI tests
 
@@ -177,6 +208,10 @@ local email handler, and the account's own mailbox is made to classify through
 the local D1 (AI features on, budget spent, so delivery never calls the model).
 The account also needs a second mailbox it can write to.
 
+`SharingUITests` also signs in as a second account,
+`TEST_RUNNER_CFMAIL_TEST_READER_EMAIL` / `_PASSWORD`, which holds READ without
+WRITE on a group mailbox the main account manages; without it that test skips.
+
 ## Layout
 
 ```
@@ -190,9 +225,11 @@ CFMail/
   Features/      Auth, Mail, Thread, Compose, Intents, Settings, Shared
                  (Shared/Navigation.swift is how any screen opens another)
   Resources/     asset catalog
-Shared/          code the app and the AutoFill extension both compile
+Shared/          code the app and its extensions all compile
 CFMailAutoFill/  the AutoFill Credential Provider extension
-CFMailUITests/   end-to-end flow + verification-code detector tests
+CFMailNotifications/  the Notification Service Extension (push wording)
+CFMailTests/     unit tests: API contract fixtures, logic
+CFMailUITests/   end-to-end flows against a live instance
 ```
 
 `Core/Models` is the contract with the server: every type there matches a DTO in

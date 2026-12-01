@@ -169,10 +169,12 @@ struct SidebarView: View {
                     composeAction(ComposeContext(kind: .new, mailboxId: mailbox.id))
                 }
             }
-            Button("Mark All as Read", systemImage: "envelope.open") {
-                Task { await mail.markAllRead(mailboxId: mailbox.id) }
+            if mailbox.canChangeState {
+                Button("Mark All as Read", systemImage: "envelope.open") {
+                    Task { await mail.markAllRead(mailboxId: mailbox.id) }
+                }
+                .disabled(mailbox.unread == 0)
             }
-            .disabled(mailbox.unread == 0)
             if mailbox.type == .temp, mailbox.isOwner {
                 Divider()
                 Button("Delete Address", systemImage: "trash", role: .destructive) {

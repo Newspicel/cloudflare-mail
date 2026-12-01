@@ -143,7 +143,7 @@ struct RecipientField: View {
                             add(contact.asAddress)
                         } label: {
                             HStack(spacing: 9) {
-                                Avatar(address: contact.asAddress, size: 26)
+                                Avatar(address: contact.asAddress, size: 26, allowsBrandLogo: false)
                                 VStack(alignment: .leading, spacing: 0) {
                                     if let name = contact.name?.nilIfBlank {
                                         Text(name).font(.subheadline).lineLimit(1)
@@ -173,7 +173,8 @@ struct RecipientField: View {
     /// A recipient token. Tapping it shows the full address and offers to
     /// remove it, rather than removing on the first touch.
     private func chip(_ person: AddressObject) -> some View {
-        let isBlocked = blocked.contains(person.address.lowercased())
+        let isInvalid = !Fmt.isEmailAddress(person.address)
+        let isBlocked = isInvalid || blocked.contains(person.address.lowercased())
         return Menu {
             Section(person.formatted) {
                 Button("Copy Address", systemImage: "doc.on.doc") {
@@ -186,10 +187,12 @@ struct RecipientField: View {
             }
         } label: {
             HStack(spacing: 4) {
-                if isBlocked {
+                if isInvalid {
+                    Image(systemName: "exclamationmark.circle.fill").font(.caption2)
+                } else if isBlocked {
                     Image(systemName: "hand.raised.fill").font(.caption2)
                 }
-                Text(person.displayName)
+                Text(isInvalid ? person.address : person.displayName)
                     .font(.subheadline)
                     .lineLimit(1)
             }
@@ -203,7 +206,7 @@ struct RecipientField: View {
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(person.formatted)
+        .accessibilityLabel(isInvalid ? "Not an email address: \(person.address)" : person.formatted)
     }
 
     /// Turns every address in what was typed (or pasted) into a chip and keeps
@@ -277,17 +280,7 @@ struct RecipientField: View {
                 .nilIfBlank
                 .map { String($0.prefix(200)) }
         }
-        guard isAddress(address) else { return nil }
+        guard Fmt.isEmailAddress(address) else { return nil }
         return AddressObject(name: name, address: address)
-    }
-
-    /// The server's check (shared `emailAddress`): an ASCII dot-atom local part
-    /// at a dotted domain with a TLD of two or more. A Unicode domain passes
-    /// here; the server converts it to punycode.
-    static func isAddress(_ address: String) -> Bool {
-        let atext = #"[A-Za-z0-9_!#$%&'*+/=?^`{|}~-]+"#
-        let label = #"[\p{L}\p{N}][\p{L}\p{N}-]*"#
-        let pattern = "^\(atext)(\\.\(atext))*@(\(label)\\.)+[\\p{L}\\p{N}-]{2,63}$"
-        return address.count <= 320 && address.range(of: pattern, options: .regularExpression) != nil
     }
 }

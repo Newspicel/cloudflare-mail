@@ -87,9 +87,13 @@ final class BimiStore {
                 images[domain] = cached
                 return
             }
-            guard let svg = await fetchSvg(domain: domain, client: client) else {
+            let svg: String
+            switch await fetchSvg(domain: domain, client: client) {
+            case .logo(let markup): svg = markup
+            case .none:
                 missing.insert(domain)
                 return
+            case .failed: return
             }
             guard let image = await render(svg: svg) else {
                 missing.insert(domain)
@@ -100,17 +104,29 @@ final class BimiStore {
         }
     }
 
-    private func fetchSvg(domain: String, client: APIClient) async -> String? {
+    private enum Fetched {
+        case logo(String)
+        /// The domain publishes nothing: kept as a miss for the launch.
+        case none
+        /// Worth asking again later.
+        case failed
+    }
+
+    /// The server answers a domain without a logo with 204 (older ones 404).
+    private func fetchSvg(domain: String, client: APIClient) async -> Fetched {
         var request = URLRequest(url: client.url("api/avatar/domain/\(domain)"))
         request.setValue("image/svg+xml", forHTTPHeaderField: "Accept")
         request.setValue(client.originHeaderValue, forHTTPHeaderField: "Origin")
         do {
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-            return String(data: data, encoding: .utf8)
+            switch (response as? HTTPURLResponse)?.statusCode {
+            case 200: return String(data: data, encoding: .utf8).map(Fetched.logo) ?? .none
+            case 204, 404: return .none
+            default: return .failed
+            }
         } catch {
             Self.log.debug("bimi fetch failed: \(error.localizedDescription, privacy: .public)")
-            return nil
+            return .failed
         }
     }
 

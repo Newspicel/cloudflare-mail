@@ -49,7 +49,7 @@ struct ThreadRow: View {
                 // The check takes the avatar's own footprint rather than a
                 // column of its own, so entering selection never shifts the text.
                 ZStack {
-                    Avatar(address: lead, size: avatarSize)
+                    Avatar(address: lead, size: avatarSize, allowsBrandLogo: thread.allowsBrandLogo(for: lead.address))
                         .opacity(isSelecting ? 0 : 1)
                     if isSelecting {
                         SelectionMark(isSelected: isSelected, size: avatarSize)
@@ -271,13 +271,27 @@ struct SearchResultRow: View {
     let result: SearchResult
     var onTap: () -> Void
 
+    /// Sent mail is about who it went to, as in the thread list.
+    private var party: AddressObject {
+        if result.direction == .outgoing, let first = result.toAddrs?.first { return first }
+        return AddressObject(name: result.fromName, address: result.fromAddr)
+    }
+
+    private var partyLine: String {
+        guard result.direction == .outgoing, let to = result.toAddrs, !to.isEmpty else { return party.displayName }
+        return "To " + to.map(\.displayName).joined(separator: ", ")
+    }
+
     var body: some View {
         Button(action: onTap) {
             HStack(alignment: .top, spacing: 10) {
-                Avatar(address: AddressObject(name: result.fromName, address: result.fromAddr), size: 40)
+                Avatar(
+                    address: party, size: 40,
+                    allowsBrandLogo: result.direction != .outgoing && result.dmarcPass == true
+                )
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(AddressObject(name: result.fromName, address: result.fromAddr).displayName)
+                        Text(partyLine)
                             .font(.headline)
                             .lineLimit(1)
                         Spacer(minLength: 4)

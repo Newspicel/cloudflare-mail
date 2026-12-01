@@ -84,7 +84,7 @@ struct VerificationCodesView: View {
                 Section {
                     Button("Forget all codes", role: .destructive) {
                         Task {
-                            await CodeVault.clear()
+                            await CodeVault.clear().value
                             await reload()
                         }
                     }

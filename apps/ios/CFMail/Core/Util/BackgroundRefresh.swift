@@ -8,7 +8,9 @@ import OSLog
 /// not a delivery guarantee — the same bar the Worker holds push to. It asks
 /// for unread inbox threads across every mailbox, and notifies about the ones
 /// with mail newer than what an earlier run announced, or than the last time
-/// the signed-in app went to the background.
+/// the signed-in app went to the background. When the server pushes over APNs
+/// those alerts are its job (`Notifications.newMail` raises nothing), and this
+/// keeps the badge and the AutoFill codes current.
 nonisolated enum BackgroundRefresh {
     static let taskIdentifier = "dev.newspicel.cfmail.refresh"
     private static let log = Logger(subsystem: "dev.newspicel.cfmail", category: "refresh")
@@ -45,6 +47,7 @@ nonisolated enum BackgroundRefresh {
         guard CookieJar.hasSession(for: config.baseURL) else { return }
         submit()
         let client = APIClient(baseURL: config.baseURL)
+        await PushRegistration.shared.checkServer(client)
 
         do {
             let mailboxes = try await client.mailboxes()
@@ -52,9 +55,7 @@ nonisolated enum BackgroundRefresh {
             let list = try await client.threads(
                 mailboxId: APIClient.allMailboxes, view: .inbox, limit: 20, unreadOnly: true
             )
-            await Notifications.shared.setBadge(
-                mailboxes.filter { !$0.excludeFromAll }.reduce(0) { $0 + $1.unread }
-            )
+            await Notifications.shared.setBadge(mailboxes.unreadTotal)
 
             let current = list.threads.filter { $0.lastMsgAt <= horizon }
             if let mark = since, mark > horizon { since = .now }
@@ -74,7 +75,7 @@ nonisolated enum BackgroundRefresh {
                     codeLookups += 1
                     await captureCode(from: thread, using: client)
                 }
-                let level = level(for: thread, config: levels[thread.mailboxId])
+                let level = (levels[thread.mailboxId] ?? .unsaved).level(for: thread.aiPriority)
                 guard level != .none, !FocusFilterState.silences(mailboxId: thread.mailboxId) else { continue }
                 await Notifications.shared.newMail(
                     threadId: thread.id,
@@ -90,6 +91,19 @@ nonisolated enum BackgroundRefresh {
             log.debug("refresh announced \(announced, privacy: .public) of \(list.threads.count, privacy: .public)")
         } catch {
             log.debug("refresh failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// After a push said something was read elsewhere.
+    static func refreshBadge() async {
+        guard let config = ServerConfig.load() else { return }
+        CookieJar.restore()
+        guard CookieJar.hasSession(for: config.baseURL) else { return }
+        do {
+            let mailboxes = try await APIClient(baseURL: config.baseURL).mailboxes()
+            await Notifications.shared.setBadge(mailboxes.unreadTotal)
+        } catch {
+            log.debug("badge refresh failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -123,15 +137,6 @@ nonisolated enum BackgroundRefresh {
     /// Per-mailbox, per-priority notification style, as configured on the server
     /// (`GET /api/push/mailboxes`). Cached locally because a refresh task should
     /// spend its seconds on mail, not settings.
-    private static func level(for thread: MailThread, config: NotifyConfig?) -> NotifyLevel {
-        let config = config ?? .unsaved
-        return switch thread.aiPriority ?? .normal {
-        case .high: config.high
-        case .normal: config.normal
-        case .low: config.low
-        }
-    }
-
     static func cache(notifyConfigs: [NotifyConfig]) {
         guard let data = try? JSONEncoder().encode(notifyConfigs) else { return }
         UserDefaults.standard.set(data, forKey: configKey)

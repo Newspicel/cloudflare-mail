@@ -5,8 +5,9 @@ import SwiftUI
 struct Avatar: View {
     let address: AddressObject
     var size: CGFloat = 40
-    /// Brand logos are for correspondents; turn them off where the bubble
-    /// stands for the signed-in account rather than a sender.
+    /// A brand logo stands only beside mail that passed DMARC (ThreadDto
+    /// `bimiSenders`, MessageDto/SearchResultDto `dmarcPass`); everywhere
+    /// else the bubble falls back to a contact photo or initials.
     var allowsBrandLogo = true
 
     @State private var bimi = BimiStore.shared
@@ -37,7 +38,7 @@ struct Avatar: View {
             }
             .frame(width: size, height: size)
             .animation(.easeIn(duration: 0.15), value: picture != nil)
-            .task(id: address.address) {
+            .task(id: "\(allowsBrandLogo) \(address.address)") {
                 contacts.prefetch(address.address)
                 guard allowsBrandLogo else { return }
                 bimi.prefetch(for: address.address)

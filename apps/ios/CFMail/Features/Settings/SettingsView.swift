@@ -140,10 +140,9 @@ struct SettingsView: View {
                 Section {
                     Button("Sign out", role: .destructive) { showingSignOut = true }
                     Button("Change server…", role: .destructive) {
-                        Task {
-                            await app.forgetServer()
-                            dismiss()
-                        }
+                        let app = app
+                        dismiss()
+                        app.forgetServer()
                     }
                 } footer: {
                     Text("cfmail is a single Cloudflare Worker: the web app, this API, inbound mail and IMAP all run in one place.")
@@ -156,11 +155,11 @@ struct SettingsView: View {
             }
             .onAppear { displayName = app.user?.name ?? "" }
             .confirmationDialog("Sign out?", isPresented: $showingSignOut, titleVisibility: .visible) {
+                // Closed first: the screen that presents it goes with the session.
                 Button("Sign out", role: .destructive) {
-                    Task {
-                        await app.signOut()
-                        dismiss()
-                    }
+                    let app = app
+                    dismiss()
+                    app.signOut()
                 }
             }
             .sheet(isPresented: $showingPasswordChange) {

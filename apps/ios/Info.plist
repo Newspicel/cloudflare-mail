@@ -53,12 +53,14 @@
 	<array>
 		<string>dev.newspicel.cfmail.thread</string>
 	</array>
+	<!-- remote-notification: the server's "read elsewhere" push clears stale
+	     alerts. fetch: the background poll that raises new-mail alerts itself
+	     when the server has no APNs key. -->
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
+		<string>remote-notification</string>
 	</array>
-	<!-- Opportunistic background poll: the app has no APNs backend, so new-mail
-	     alerts come from a refresh task comparing unread counts. -->
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>dev.newspicel.cfmail.refresh</string>

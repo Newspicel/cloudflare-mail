@@ -12,9 +12,11 @@ struct MailboxSharingView: View {
     let mailbox: MailboxSummary
 
     @State private var members: [MailboxMember] = []
+    @State private var ownerUserId: String?
     @State private var invites: [MailboxInvite] = []
     @State private var isLoading = true
     @State private var showingAdd = false
+    @State private var showingInvite = false
     @State private var editing: MailboxMember?
 
     var body: some View {
@@ -28,7 +30,7 @@ struct MailboxSharingView: View {
                 ForEach(members) { member in
                     Button { editing = member } label: {
                         HStack(spacing: 11) {
-                            Avatar(address: AddressObject(name: member.name, address: member.email), size: 32)
+                            Avatar(address: AddressObject(name: member.name, address: member.email), size: 32, allowsBrandLogo: false)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(member.name).font(.subheadline).foregroundStyle(.primary)
                                 Text(member.email).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -49,6 +51,7 @@ struct MailboxSharingView: View {
                         }
                     }
                 }
+                Button("Invite by Email…", systemImage: "envelope.badge.person.crop") { showingInvite = true }
             } header: {
                 Text("People")
             } footer: {
@@ -56,13 +59,19 @@ struct MailboxSharingView: View {
             }
 
             if !invites.isEmpty {
-                Section("Pending invites") {
+                Section {
                     ForEach(invites) { invite in
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(invite.email).font(.subheadline)
-                            Text("Invited \(Fmt.relative(invite.createdAt))")
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(invite.email).font(.subheadline)
+                                Text("Invited \(Fmt.relative(invite.createdAt))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(invite.summary)
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.tertiary)
                         }
                         .swipeActions {
                             Button(role: .destructive) {
@@ -72,6 +81,10 @@ struct MailboxSharingView: View {
                             }
                         }
                     }
+                } header: {
+                    Text("Pending invites")
+                } footer: {
+                    Text("An invite turns into access when that person's account is created.")
                 }
             }
         }
@@ -85,11 +98,16 @@ struct MailboxSharingView: View {
         .task { await load() }
         .refreshable { await load() }
         .sheet(isPresented: $showingAdd) {
-            GrantAccessSheet(mailbox: mailbox, existing: Set(members.map(\.userId))) {
+            GrantAccessSheet(mailbox: mailbox, existing: Set(members.map(\.userId) + [ownerUserId].compactMap(\.self))) {
                 await load()
             }
             .environment(app)
             .environment(mail)
+        }
+        .sheet(isPresented: $showingInvite) {
+            InviteByEmailSheet(mailbox: mailbox) { await load() }
+                .environment(app)
+                .environment(mail)
         }
         .sheet(item: $editing) { member in
             GrantAccessSheet(mailbox: mailbox, member: member) { await load() }
@@ -103,7 +121,9 @@ struct MailboxSharingView: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            members = try await mail.client.mailboxMembers(mailbox.id)
+            let res = try await mail.client.mailboxMembers(mailbox.id)
+            members = res.members
+            ownerUserId = res.ownerUserId
             invites = try await mail.client.mailboxInvites(mailbox.id)
         } catch {
             app.handle(error)
@@ -205,29 +225,10 @@ struct GrantAccessSheet: View {
                     }
                 }
 
-                Section {
-                    Toggle("Read", isOn: $canRead)
-                        .onChange(of: canRead) { _, value in
-                            // Write and manage are meaningless without read.
-                            if !value {
-                                canWrite = false
-                                canManage = false
-                            }
-                        }
-                    Toggle("Write", isOn: $canWrite)
-                        .onChange(of: canWrite) { _, value in if value { canRead = true } }
-                    Toggle("Manage", isOn: $canManage)
-                        .onChange(of: canManage) { _, value in
-                            if value {
-                                canRead = true
-                                canWrite = true
-                            }
-                        }
-                } header: {
-                    Text("Access")
-                } footer: {
-                    Text("Turning everything off removes their access entirely.")
-                }
+                AccessToggles(
+                    read: $canRead, write: $canWrite, manage: $canManage,
+                    footer: "Turning everything off removes their access entirely."
+                )
             }
             .navigationTitle(member == nil ? "Add person" : "Access")
             .navigationBarTitleDisplayMode(.inline)
@@ -266,6 +267,115 @@ struct GrantAccessSheet: View {
                     mailboxId: mailbox.id, userId: userId,
                     read: canRead, write: canWrite, manage: canManage
                 )
+            }
+            await onSave()
+            dismiss()
+        } catch {
+            app.handle(error)
+        }
+    }
+}
+
+/// The three permission bits, kept consistent: write and manage imply read,
+/// manage implies write.
+struct AccessToggles: View {
+    @Binding var read: Bool
+    @Binding var write: Bool
+    @Binding var manage: Bool
+    var footer: String
+
+    var body: some View {
+        Section {
+            Toggle("Read", isOn: $read)
+                .onChange(of: read) { _, value in
+                    if !value {
+                        write = false
+                        manage = false
+                    }
+                }
+            Toggle("Write", isOn: $write)
+                .onChange(of: write) { _, value in if value { read = true } }
+            Toggle("Manage", isOn: $manage)
+                .onChange(of: manage) { _, value in
+                    if value {
+                        read = true
+                        write = true
+                    }
+                }
+        } header: {
+            Text("Access")
+        } footer: {
+            Text(footer)
+        }
+    }
+}
+
+/// Share by address. Someone with an account gets access straight away;
+/// anyone else gets a pending invite. No account is created and no mail sent.
+struct InviteByEmailSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(MailStore.self) private var mail
+    @Environment(\.dismiss) private var dismiss
+
+    let mailbox: MailboxSummary
+    var onSave: () async -> Void
+
+    @State private var email = ""
+    @State private var canRead = true
+    @State private var canWrite = false
+    @State private var canManage = false
+    @State private var busy = false
+
+    private var address: String { email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    private var isValid: Bool { Fmt.isEmailAddress(address) && (canRead || canWrite || canManage) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("name@example.com", text: $email)
+                        .textContentType(.emailAddress)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("invite.email")
+                } header: {
+                    Text("Email")
+                } footer: {
+                    if !address.isEmpty && !Fmt.isEmailAddress(address) {
+                        Text("That isn't an email address.").foregroundStyle(.red)
+                    }
+                }
+                AccessToggles(
+                    read: $canRead, write: $canWrite, manage: $canManage,
+                    footer: "Read opens the mailbox. Write also sends and moves mail. Manage also changes settings and sharing."
+                )
+            }
+            .navigationTitle("Invite by Email")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Invite") { Task { await invite() } }
+                        .disabled(busy || !isValid)
+                }
+            }
+        }
+        .bannerHost()
+    }
+
+    private func invite() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await mail.client.inviteMember(
+                mailboxId: mailbox.id, email: address,
+                read: canRead, write: canWrite, manage: canManage
+            )
+            if result.status == "member" {
+                app.show("\(result.member?.email ?? address) already has an account and now has access.", kind: .success)
+            } else {
+                app.show("Invited \(address). Access starts when their account is created.", kind: .success)
             }
             await onSave()
             dismiss()

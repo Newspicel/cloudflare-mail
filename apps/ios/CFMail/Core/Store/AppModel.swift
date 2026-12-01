@@ -80,6 +80,8 @@ final class AppModel {
             return
         }
         server = config
+        // Installs from before the notification extension have no shared copy.
+        config.save()
         CookieJar.restore()
         let client = APIClient(baseURL: config.baseURL)
         self.client = client
@@ -138,6 +140,7 @@ final class AppModel {
         let store = MailStore(client: client, app: self)
         mail = store
         phase = .ready
+        Task { await PushRegistration.shared.start(client: client) }
         await store.start()
     }
 
@@ -160,8 +163,8 @@ final class AppModel {
         await resumeSession(with: candidate)
     }
 
-    func forgetServer() async {
-        await signOut()
+    func forgetServer() {
+        signOut()
         ServerConfig.clear()
         server = nil
         client = nil
@@ -194,15 +197,21 @@ final class AppModel {
         phase = .signedOut
     }
 
-    func signOut() async {
+    /// Final the moment it returns: the session, everything shared with the
+    /// extensions and the caches are gone, and the device takes no pushes.
+    /// What the server and the system still need to hear follows, bounded and
+    /// best-effort, with the ended session's cookies.
+    func signOut() {
+        let client = client
+        let cookies = client.flatMap { HTTPCookieStorage.shared.cookies(for: $0.baseURL) } ?? []
+        let push = PushRegistration.shared.signOut(client: client)
         mail?.stop()
-        client?.signOut()
         CookieJar.clear(for: server?.baseURL)
         BackgroundRefresh.reset()
         MailboxSnapshot.clear()
         SpotlightIndex.clear()
         BimiStore.shared.reset()
-        await CodeVault.clear()
+        CodeVault.clear()
         Notifications.shared.setBadge(0)
         let center = UNUserNotificationCenter.current()
         center.removeAllDeliveredNotifications()
@@ -212,12 +221,21 @@ final class AppModel {
         user = nil
         prefs = .empty
         phase = server == nil ? .needsServer : .signedOut
+        guard let client, !cookies.isEmpty else { return }
+        Task {
+            // The token goes first: removing it needs no session, but a
+            // registration still in flight does.
+            await push.value
+            _ = await withDeadline(.seconds(15), or: false) {
+                (try? await client.signOut(cookies: cookies)) != nil
+            }
+        }
     }
 
     /// Any request can come back 401 if the session was revoked server-side.
     func handle(_ error: any Error) {
         if let apiError = error as? APIError, apiError.isAuthFailure {
-            Task { await signOut() }
+            signOut()
             show("Your session expired. Sign in again.", kind: .failure)
             return
         }

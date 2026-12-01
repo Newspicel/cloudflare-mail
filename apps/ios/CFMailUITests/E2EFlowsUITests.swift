@@ -23,6 +23,38 @@ final class E2EFlowsUITests: LiveServerUITestCase {
         attach("cold-start")
     }
 
+    /// Sign-out is local first: the form is there at once, and a kill right
+    /// after it can't bring the session back.
+    func testSignOutIsImmediateAndFinal() throws {
+        launchSignedIn()
+        signOutInApp(within: 5)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.textFields["signin.email"].waitForExistence(timeout: 20), "relaunch after sign-out isn't signed out")
+        XCTAssertFalse(app.descendants(matching: .any)["mail.list"].exists, "relaunch after sign-out shows mail")
+    }
+
+    /// With the server out of reach nothing tells it, and the device is signed
+    /// out all the same: a relaunch asks for a password, not for the server.
+    func testSignOutOfflineIsFinal() throws {
+        let relay = try Relay(to: URL(string: api.server)!)
+        addTeardownBlock { relay.stop() }
+        launchSignedIn()
+        openSidebar()
+        tap(app.buttons["Settings"].firstMatch)
+        let change = app.buttons["Change server…"]
+        scrollTo(change)
+        tap(change)
+        signIn(server: relay.url)
+        relay.stop()
+        signOutInApp(within: 5)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.textFields["signin.email"].waitForExistence(timeout: 20), "relaunch after an offline sign-out isn't signed out")
+        XCTAssertFalse(app.buttons["unreachable.retry"].exists, "relaunch after an offline sign-out still holds the session")
+        tap(app.buttons["Change server"])
+    }
+
     // ─── Realtime ───────────────────────────────────────────────────────────
 
     func testInboundMailAppearsLiveWithoutRefresh() throws {
@@ -77,19 +109,23 @@ final class E2EFlowsUITests: LiveServerUITestCase {
     // ─── Organising ─────────────────────────────────────────────────────────
 
     func testCreateLabelFolderAndRule() throws {
+        let labelName = "L-\(token)", folderName = "F-\(token)", ruleName = "R-\(token)"
+        let api = self.api!
+        addTeardownBlock { api.remove(label: labelName, folder: folderName, rule: ruleName) }
         launchSignedIn()
         openSidebar()
 
         // Label, from the sidebar's Labels screen, below the folders.
         scrollTo(app.buttons["Labels"])
         tap(app.buttons["Labels"])
-        let mailboxPicker = app.buttons["Mailbox"]
+        // The picker's label carries its value: "Mailbox, <address>".
+        let mailboxPicker = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Mailbox, '")).firstMatch
         if mailboxPicker.waitForExistence(timeout: 5) {
             mailboxPicker.tap()
-            tap(app.buttons[api.email].firstMatch)
+            tap(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", api.email)).firstMatch)
         }
-        let labelName = "L-\(token)"
         let labelField = app.textFields["Name"].firstMatch
+        scrollTo(labelField)
         tap(labelField)
         labelField.typeText(labelName)
         tap(app.buttons["Create"].firstMatch)
@@ -99,7 +135,6 @@ final class E2EFlowsUITests: LiveServerUITestCase {
         goBack()
 
         // Folder, from the sidebar's plus.
-        let folderName = "F-\(token)"
         tap(app.buttons["New Folder"].firstMatch)
         let folderField = app.alerts.textFields.firstMatch
         tap(folderField)
@@ -115,7 +150,6 @@ final class E2EFlowsUITests: LiveServerUITestCase {
         scrollTo(app.buttons["Rules"])
         tap(app.buttons["Rules"])
         tap(app.buttons["New rule"])
-        let ruleName = "R-\(token)"
         let nameField = app.textFields["What does this rule do?"]
         tap(nameField)
         nameField.typeText(ruleName)
@@ -494,7 +528,8 @@ final class TestAPI: @unchecked Sendable {
     @discardableResult
     func inject(subject: String, body: String? = nil, contentType: String = "text/plain; charset=utf-8",
                 multipartCalendar ics: String? = nil, from: String = "sender@example.com",
-                fromName: String = "Test Sender", inReplyTo: String? = nil, to: String? = nil) throws -> String {
+                fromName: String = "Test Sender", inReplyTo: String? = nil, to: String? = nil,
+                attachments: [String] = []) throws -> String {
         let to = to ?? email
         let id = "<\(UUID().uuidString)@example.com>"
         var headers = [
@@ -511,6 +546,18 @@ final class TestAPI: @unchecked Sendable {
                 "--\(boundary)", "Content-Type: text/calendar; charset=utf-8; method=REQUEST", "", ics, "",
                 "--\(boundary)--", "",
             ].joined(separator: "\r\n")
+        } else if !attachments.isEmpty {
+            let boundary = "b-\(UUID().uuidString)"
+            headers.append("Content-Type: multipart/mixed; boundary=\"\(boundary)\"")
+            var parts = ["--\(boundary)", "Content-Type: \(contentType)", "", body ?? "Body of \(subject)", ""]
+            for name in attachments {
+                parts += [
+                    "--\(boundary)", "Content-Type: text/plain; name=\"\(name)\"",
+                    "Content-Disposition: attachment; filename=\"\(name)\"", "Content-Transfer-Encoding: base64", "",
+                    Data("Contents of \(name)\n".utf8).base64EncodedString(), "",
+                ]
+            }
+            content = (parts + ["--\(boundary)--", ""]).joined(separator: "\r\n")
         } else {
             headers.append("Content-Type: \(contentType)")
             content = (body ?? "Body of \(subject)") + "\r\n"
@@ -523,6 +570,17 @@ final class TestAPI: @unchecked Sendable {
             throw XCTSkip("no local email handler (needs wrangler dev)")
         }
         return id
+    }
+
+    /// Removes, by name, what a test created; whatever isn't there is skipped.
+    func remove(label: String, folder: String, rule: String) {
+        func id(_ path: String, _ key: String, _ name: String) -> String? {
+            ((try? json("GET", path)[key] as? [[String: Any]]) ?? nil)?
+                .first { $0["name"] as? String == name }?["id"] as? String
+        }
+        if let id = id("/api/labels?mailboxId=\(mailboxId)", "labels", label) { _ = try? request("DELETE", "/api/labels/\(id)") }
+        if let id = id("/api/folders", "folders", folder) { _ = try? request("DELETE", "/api/folders/\(id)") }
+        if let id = id("/api/rules?mailboxId=\(mailboxId)", "rules", rule) { _ = try? request("DELETE", "/api/rules/\(id)") }
     }
 
     func labels() throws -> [String] {
