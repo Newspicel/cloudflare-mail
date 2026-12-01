@@ -13,7 +13,7 @@ A self-hostable, Gmail-style mail client that runs entirely on Cloudflare — on
 - **Organization** — labels, folders, reminders, and per-mailbox automation rules
 - **Inbound pipeline** — threading, spam scoring (auth + heuristics + optional Spamhaus and Workers AI), gateway PGP decrypt, one-click unsubscribe, calendar (`.ics`) parsing, blocklist
 - **IMAP4rev1 server** — read your mail in Apple Mail, Thunderbird or Outlook, with `IDLE` push, per-mailbox app passwords, and the same RBAC as the web app
-- **MCP server** — point Claude or any MCP client at your mailbox to search, read, label and send, authenticated with the same per-mailbox app password as IMAP
+- **MCP server** — point Claude or any MCP client at your mailbox to search, read, label and send, signed in as you over OAuth, with the same RBAC as the web app
 - **Push notifications** and a tracking-pixel image proxy
 - **Sender brand logos** — BIMI lookups, sanitized and cached, shown in the web app and on iOS
 - **Native iOS app** — SwiftUI client on the same API and SSE stream (`apps/ios`)

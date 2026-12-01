@@ -19,7 +19,7 @@ Thanks for considering a contribution. The codebase is small and opinionated —
 Run before opening the PR:
 
 ```bash
-pnpm typecheck    # tsgo across all packages
+pnpm typecheck    # tsc (TypeScript 7) across all packages
 pnpm lint         # oxlint + biome
 pnpm build        # Vite + wrangler deploy --dry-run
 pnpm test         # vitest (worker)
@@ -46,7 +46,7 @@ Squash-merge is fine; the PR title becomes the commit on `main`.
 
 ### One-time setup
 
-Follow [`docs/DEPLOY.md`](./docs/DEPLOY.md) against a **personal / staging zone** you control. You'll end up with:
+Follow the [Quick start](./README.md#quick-start) against a **personal / staging zone** you control. You'll end up with:
 
 - Wrangler logged in (`wrangler login`)
 - A real D1 database and R2 bucket
@@ -66,7 +66,7 @@ Two important flags when developing against real bindings:
 
 - **D1**: `wrangler dev` uses a local SQLite by default. To hit your real D1, run `pnpm --filter @cfmail/worker exec wrangler dev --remote` instead. Same for R2.
 - **Email Sending**: the `EMAIL` binding is already `"remote": true` in `wrangler.jsonc`, so `env.EMAIL.send()` reaches Cloudflare Email Sending even under local `wrangler dev`. Use a test sending domain so you don't spam real users.
-- **Inbound (`email()`)**: cannot be triggered by `wrangler dev`. Either deploy to a staging Worker and use Email Routing for real inbound, or write a `.eml` fixture and feed it through the integration test suite (`apps/worker/test/inbound.test.ts` shows the shape).
+- **Inbound (`email()`)**: POST a raw `.eml` to the local handler — `curl -X POST --data-binary @msg.eml 'http://localhost:8787/cdn-cgi/handler/email?from=sender@example.com&to=you@your-domain'`. Real Email Routing needs a deployed Worker; `apps/worker/test/receive.test.ts` shows the same path under test.
 - **Cron (`scheduled()`)**: doesn't fire under `wrangler dev` automatically. Run `wrangler dev --test-scheduled` and POST to `/__scheduled` to trigger it.
 
 ### Testing your changes
@@ -78,7 +78,7 @@ Two important flags when developing against real bindings:
 
 - Follow the existing patterns. When in doubt, grep for similar code rather than introducing a new abstraction.
 - No comments that restate the code; only comments that explain *why* a non-obvious decision was made.
-- No backwards-compat shims or feature flags for code that doesn't exist yet. There's no production deployment to migrate from.
+- No backwards-compat shims or feature flags for code that doesn't exist yet. Data is another matter: instances hold real mail, so migrations must be additive and safe for the previously deployed code.
 - Don't reintroduce `composite: true` project references — the workspace resolves via `paths`, not `tsc --build`.
 - New runtime dependencies must work on the Workers runtime (no `fs`, no native modules, no Node-only APIs unless `nodejs_compat` covers them).
 

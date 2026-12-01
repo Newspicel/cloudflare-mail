@@ -16,9 +16,18 @@
 
 14. **MCP is a transport, not a second API.** `api/mcp.ts` owns the JSON-RPC edge and is the only file in the feature allowed `HTTPException`; `mcp/` throws `AppError` like everything else below `api/`, and neither reaches into a route handler. A client connects as the *user*, through OAuth (Better Auth `mcp` + `cimd`: CIMD registration only, never open DCR) and a JWT audience-bound to `/api/mcp` — never with an app password, which stays IMAP's and one mailbox's. One connection reaches every mailbox the user can, and no further: every tool declares the permission bit it needs plus the mailbox(es) it targets, and the dispatcher resolves that target against perms re-resolved through `permissions.ts` on *that* request. A token caches authentication, never authorization — each call also re-reads the user (deleted/banned) and their consent for that client, so revoking it in Connected apps or a share stops the next call. Logic two transports both need (the FTS query builder) moves to a shared module rather than being restated in `mcp/`.
 
+## Conventions (how the invariants are kept)
+
+- **Thread and message state changes go through `mail/thread-ops.ts`.** HTTP, MCP and IMAP parse input and render output; none of them writes flags, recounts unread or broadcasts on its own. Every mutation reaches the whole `mailboxAudience`, not just whoever made it.
+- **One error envelope: `{ error, code, issues? }`.** `error` is a sentence a person can read, clients branch on `code` and never on the text, and routes validate through `validate()` in `api/util.ts`.
+- **Preferences are patched, not replaced.** Clients send the keys they changed to `PATCH /api/me/preferences`; nobody writes the whole blob, and it stays out of the session cookie.
+- **`trashedAt` is set wherever `Flag.TRASH` is** — retention purges by it.
+- **A contract change lands on both clients.** A DTO or schema change in `packages/shared` changes the web app and `apps/ios/CFMail/Core/Models` together, and stays readable by the iOS build already installed: add, don't repurpose.
+- **iOS ships from CI.** A push to `main` that touches `apps/ios` goes to TestFlight (`.github/workflows/ios.yml`). A new entitlement needs its capability on the App ID before that export can sign it.
+
 ## Migrations (the one workflow you can't infer)
 
-Edit `schema.ts`, then `pnpm --filter @cfmail/db generate` to emit the `drizzle/NNNN_*.sql` + snapshot + journal entry; apply with `pnpm --filter @cfmail/db migrate` (runs in deploy). Keep the snapshot/journal chain intact and contiguous or `generate` silently diffs an old snapshot. Hand-writing a migration is fine for what `generate` can't express (FTS triggers), but keep snapshot + journal consistent. Production data exists — never drop/recreate tables.
+Edit `schema.ts`, then `pnpm --filter @cfmail/db generate` to emit the `drizzle/NNNN_*.sql` + snapshot + journal entry; apply with `pnpm --filter @cfmail/db migrate` (runs in deploy). Keep the snapshot/journal chain intact and contiguous or `generate` silently diffs an old snapshot. Hand-writing a migration is fine for what `generate` can't express (FTS triggers), but keep snapshot + journal consistent. Production data exists — never drop/recreate tables. Migrations run before the code that needs them (deploy is migrate, then deploy), so each one must be additive, valid for the worker version still serving, and never proportional to stored mail (no re-tokenizing, no rebuilds).
 
 ## Tooling
 

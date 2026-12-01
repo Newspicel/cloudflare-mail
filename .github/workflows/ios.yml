@@ -1,0 +1,124 @@
+name: iOS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/ios/**
+      - .github/workflows/ios.yml
+  pull_request:
+    paths:
+      - apps/ios/**
+      - .github/workflows/ios.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # xcode-27 image: 27.0, 27.1 (default) and 27.2 are installed; pin the one the project is developed with.
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+    working-directory: apps/ios
+
+jobs:
+  test:
+    name: Build and test (simulator)
+    runs-on: xcode-27
+    timeout-minutes: 30
+    concurrency:
+      group: ios-test-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: xcodebuild -version
+      # VerificationCodeTests is the only test that needs no live server; MailFlowUITests signs in to one.
+      - name: Test
+        run: |
+          xcodebuild test \
+            -project CFMail.xcodeproj -scheme CFMail \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -only-testing:CFMailUITests/VerificationCodeTests \
+            CODE_SIGNING_ALLOWED=NO
+
+  testflight:
+    name: Archive and upload to TestFlight
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !github.event.repository.fork
+    runs-on: xcode-27
+    timeout-minutes: 45
+    environment: testflight
+    concurrency:
+      group: ios-testflight
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same YYYY.MMDD.HHMM shape as the builds already uploaded by hand, in UTC.
+      - name: Build number
+        id: build
+        run: echo "number=$(date -u +%Y.%m%d.%H%M)" >> "$GITHUB_OUTPUT"
+
+      # Unsigned: signing here would make automatic signing mint an "Apple Development"
+      # certificate on every run and need a development profile with a registered device.
+      - name: Archive
+        env:
+          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+        run: |
+          xcodebuild archive \
+            -project CFMail.xcodeproj -scheme CFMail -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/CFMail.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO
+
+      # Export re-signs with the entitlements it finds in the archive's signatures; an
+      # unsigned archive would ship without the AutoFill and keychain-group entitlements.
+      - name: Seal entitlements into the archive (ad-hoc)
+        run: |
+          TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :teamID' ExportOptions.plist)
+          APP="$RUNNER_TEMP/CFMail.xcarchive/Products/Applications/CFMail.app"
+          for pair in "CFMailAutoFill.entitlements:$APP/PlugIns/CFMailAutoFill.appex" "CFMail.entitlements:$APP"; do
+            src=${pair%%:*}; bundle=${pair#*:}
+            out="$RUNNER_TEMP/${src%.entitlements}.xcent"
+            sed "s/\$(AppIdentifierPrefix)/$TEAM_ID./g" "$src" > "$out"
+            if grep -q '\$(' "$out"; then echo "unexpanded build variable in $src" >&2; exit 1; fi
+            codesign --force --sign - --entitlements "$out" "$bundle"
+          done
+          codesign -d --entitlements - "$APP"
+
+      - name: Write App Store Connect key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          umask 077
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc_key.p8"
+
+      - name: Cloud-sign and upload
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cp ExportOptions.plist "$RUNNER_TEMP/ExportOptions.plist"
+          plutil -replace testFlightInternalTestingOnly -bool YES "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/CFMail.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc_key.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Remove App Store Connect key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/asc_key.p8"
