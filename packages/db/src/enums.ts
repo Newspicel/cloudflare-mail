@@ -54,6 +54,11 @@ export type AiPriority = (typeof AI_PRIORITIES)[number];
 export const NOTIFY_LEVELS = ["none", "normal", "important"] as const;
 export type NotifyLevel = (typeof NOTIFY_LEVELS)[number];
 
+// The APNs host a device token belongs to: a TestFlight/App Store build gets
+// production tokens, a development-signed build sandbox ones.
+export const PUSH_ENVIRONMENTS = ["production", "development"] as const;
+export type PushEnvironment = (typeof PUSH_ENVIRONMENTS)[number];
+
 export const EDITOR_FORMATS = ["text", "markdown", "html"] as const;
 export type EditorFormat = (typeof EDITOR_FORMATS)[number];
 

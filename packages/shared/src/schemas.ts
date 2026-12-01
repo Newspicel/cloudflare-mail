@@ -5,6 +5,7 @@ import {
   MAILBOX_TYPES,
   MESSAGE_DIRECTIONS,
   PGP_MODES,
+  PUSH_ENVIRONMENTS,
   QUOTE_KINDS,
   RULE_CONDITION_MODES,
   RULE_FIELDS,
@@ -14,6 +15,7 @@ import {
   USER_ROLES,
 } from "@cfmail/db/enums";
 import { z } from "zod";
+import { ATTACHMENT_LIMITS } from "./limits.ts";
 import { isTimeZone } from "./tz.ts";
 
 // Enum validators derive from the shared tuples in @cfmail/db/enums, so the
@@ -277,9 +279,12 @@ const draftAttachment = z.object({
 
 // Reference to an original message to quote in a reply/forward. The server
 // resolves the quoted body from the raw `.eml` at send time (mail/quote.ts).
+// `omitAttachmentIds` names attachments of the original (AttachmentDto.id) the
+// user removed from a forward; the send leaves them out.
 export const messageQuoteRef = z.object({
   messageId: z.string().min(1),
   kind: z.enum(QUOTE_KINDS),
+  omitAttachmentIds: z.array(z.string().min(1).max(64)).max(100).optional(),
 });
 
 // A draft is work in progress: keep whatever the user typed, a half-finished
@@ -307,7 +312,7 @@ export const createDraft = z.object({
   inReplyTo,
   references: referencesList,
   quote: messageQuoteRef.nullish(),
-  attachments: z.array(draftAttachment).max(20).default([]),
+  attachments: z.array(draftAttachment).max(ATTACHMENT_LIMITS.maxCount).default([]),
 });
 export type CreateDraftInput = z.infer<typeof createDraft>;
 
@@ -325,7 +330,7 @@ export const updateDraft = z.object({
   inReplyTo,
   references: referencesList,
   quote: messageQuoteRef.nullish(),
-  attachments: z.array(draftAttachment).max(20).optional(),
+  attachments: z.array(draftAttachment).max(ATTACHMENT_LIMITS.maxCount).optional(),
 });
 export type UpdateDraftInput = z.infer<typeof updateDraft>;
 
@@ -441,10 +446,11 @@ export const cloneRule = z.object({
   name: z.string().min(1).max(100).optional(),
 });
 
-export const inviteMember = z.object({
-  mailboxId: z.string().min(1),
-  email: emailAddress,
-  read: z.boolean().default(true),
+// Invite someone to a group mailbox by email (POST /api/mailboxes/:id/invites).
+// Same permission shape as grantMember; an existing account is granted at once.
+export const createMailboxInvite = z.object({
+  email: emailAddress.transform((s) => s.toLowerCase()),
+  read: z.boolean().default(false),
   write: z.boolean().default(false),
   manage: z.boolean().default(false),
 });
@@ -562,6 +568,33 @@ export const setDqsKey = z.object({
   ]),
 });
 
+const bundleId = z
+  .string()
+  .trim()
+  .max(155)
+  .regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/, "invalid bundle id");
+
+// Admin: the APNs token-signing key (.p8 PEM), its Key ID, the Team ID and the
+// app's bundle id (the apns-topic). The key is write-only.
+export const setApnsConfig = z.object({
+  keyP8: z
+    .string()
+    .trim()
+    .max(4096)
+    .regex(/^-----BEGIN PRIVATE KEY-----[\s\S]+-----END PRIVATE KEY-----$/, "expected a .p8 key"),
+  keyId: z
+    .string()
+    .trim()
+    .regex(/^[A-Z0-9]{10}$/i)
+    .transform((s) => s.toUpperCase()),
+  teamId: z
+    .string()
+    .trim()
+    .regex(/^[A-Z0-9]{10}$/i)
+    .transform((s) => s.toUpperCase()),
+  bundleId,
+});
+
 // Any reader: check which of a set of recipient addresses are blocked, to warn
 // before composing/sending. Loose strings so partial/odd input never 400s.
 export const checkBlockRecipients = z.object({
@@ -619,6 +652,18 @@ export const grantMember = z.object({
   manage: z.boolean().default(false),
 });
 
+// An iOS install's APNs device token (hex, as the app gets it from
+// didRegisterForRemoteNotificationsWithDeviceToken), the APNs environment its
+// signing gives it, and its bundle id.
+export const registerPushDevice = z.object({
+  token: z
+    .string()
+    .regex(/^[0-9a-f]{64,200}$/i, "invalid device token")
+    .transform((s) => s.toLowerCase()),
+  environment: z.enum(PUSH_ENVIRONMENTS),
+  bundleId,
+});
+
 export const sendMessage = z.object({
   mailboxId: z.string().min(1),
   // Optional sender override. Must be the mailbox's own address or a plus-alias
@@ -646,7 +691,7 @@ export const sendMessage = z.object({
         contentId: contentId.optional(),
       }),
     )
-    .max(20)
+    .max(ATTACHMENT_LIMITS.maxCount)
     .optional(),
   // Follow-up reminder: when set, a "remind me if no reply" reminder is created
   // for the sender, due `followUpDays` from now, auto-cancelled if a reply lands.

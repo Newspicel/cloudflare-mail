@@ -10,8 +10,15 @@ export type PermBit = (typeof Perm)[keyof typeof Perm];
 
 export const ALL_PERMS = Perm.READ | Perm.WRITE | Perm.MANAGE;
 
-export function has(perms: number, bit: PermBit): boolean {
-  return (perms & bit) === bit;
+export function has(perms: number, bits: number): boolean {
+  return (perms & bits) === bits;
+}
+
+/** Seen, starred, labels, trash, spam, deletes: changing what members share takes WRITE, and READ to see what is changed. */
+export const CHANGE_STATE = Perm.READ | Perm.WRITE;
+
+export function canChangeState(perms: number): boolean {
+  return has(perms, CHANGE_STATE);
 }
 
 export function grant(perms: number, ...bits: PermBit[]): number {

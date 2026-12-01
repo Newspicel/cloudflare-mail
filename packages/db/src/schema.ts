@@ -21,6 +21,7 @@ import {
   PGP_KEY_EVENTS,
   PGP_MODES,
   PGP_VERIFY,
+  PUSH_ENVIRONMENTS,
   QUOTE_KINDS,
   REMINDER_KINDS,
   REMINDER_STATUSES,
@@ -981,6 +982,9 @@ export const draft = sqliteTable(
     // draft restore the quote it would otherwise lose.
     quoteMessageId: text("quote_message_id"),
     quoteKind: text("quote_kind", { enum: QUOTE_KINDS }),
+    // Attachment ids of the quoted original the user removed from a forward;
+    // the send leaves them out. Null = carry every one.
+    quoteOmitAttachmentIds: text("quote_omit_attachment_ids", { mode: "json" }).$type<string[]>(),
     toAddrs: text("to_addrs", { mode: "json" })
       .$type<{ name?: string; address: string }[]>()
       .notNull()
@@ -1041,7 +1045,11 @@ export type ScheduledSendPayload = {
   html?: string;
   inReplyTo?: string;
   references?: string[];
-  quote?: { messageId: string; kind: (typeof QUOTE_KINDS)[number] };
+  quote?: {
+    messageId: string;
+    kind: (typeof QUOTE_KINDS)[number];
+    omitAttachmentIds?: string[];
+  };
   attachments?: {
     r2Key: string;
     filename: string;
@@ -1070,6 +1078,28 @@ export const pushSubscription = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [index("push_subscription_user_idx").on(t.userId)],
+);
+
+// One row per iOS install that registered for remote notifications (APNs).
+// A token belongs to one app install, so it is unique; registering it again
+// re-binds it to whoever is signed in now. `environment` picks the APNs host,
+// `bundleId` must equal the configured topic for a push to be sent.
+export const pushDevice = sqliteTable(
+  "push_device",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    token: text("token").notNull(),
+    environment: text("environment", { enum: PUSH_ENVIRONMENTS }).notNull(),
+    bundleId: text("bundle_id").notNull(),
+    ...timestamps(),
+  },
+  (t) => [
+    uniqueIndex("push_device_token_uq").on(t.token),
+    index("push_device_user_idx").on(t.userId),
+  ],
 );
 
 // Per-user notification config for a mailbox. Presence of a row means

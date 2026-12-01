@@ -73,3 +73,7 @@ export const hubEvent = z.discriminatedUnion("type", [
   }),
 ]);
 export type HubEvent = z.infer<typeof hubEvent>;
+
+// Not a hub event: the Worker's last word on a stream whose hub went away (a
+// deploy reset it). The client reopens at once instead of meeting a broken stream.
+export const STREAM_RECONNECT = "reconnect";

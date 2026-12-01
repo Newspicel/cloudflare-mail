@@ -40,7 +40,14 @@ export type Serialized<T> = {
 
 // ─── Raw-row DTOs ───────────────────────────────────────────────────────────
 
-export type ThreadDto = Serialized<typeof thread.$inferSelect>;
+/**
+ * `bimiSenders`: lowercased From addresses of the thread whose every inbound
+ * message passed DMARC. A list row shows a brand logo for a participant only
+ * when its lowercased address is in here.
+ */
+export type ThreadDto = Serialized<typeof thread.$inferSelect> & {
+  bimiSenders: string[];
+};
 // The stored correspondent key matching a message's sender, attached by the
 // thread-detail route so the reader can show which key verified a signature and
 // whether the owner has confirmed it out-of-band.
@@ -49,8 +56,10 @@ export interface MessagePgpKeyDto {
   source: ContactKeySource;
   verified: boolean;
 }
+/** `dmarcPass`: the stored DMARC result is "pass", the only case a brand logo is shown. */
 export type MessageDto = Serialized<typeof message.$inferSelect> & {
   pgpKey?: MessagePgpKeyDto | null;
+  dmarcPass: boolean;
 };
 // The resolved outbound payload + attempt counter stay server-side — drafts only
 // expose `scheduledFor` (pending) and `scheduledError` (terminal failure) so the
@@ -99,6 +108,7 @@ export interface SearchResultDto {
   snippet: string;
   fromName: string | null;
   fromAddr: string;
+  toAddrs: (typeof message.$inferSelect)["toAddrs"];
   direction: MessageDirection;
   flags: number;
   hasAttachments: boolean;
@@ -107,6 +117,8 @@ export interface SearchResultDto {
   /** The thread's state (`flags` only carries a per-message TRASH). */
   trashed: boolean;
   spam: boolean;
+  /** The message's DMARC result is "pass"; a brand logo is shown only then. */
+  dmarcPass: boolean;
 }
 
 export interface ContactDto {
@@ -357,6 +369,8 @@ export interface MailboxMemberDto {
   name: string;
 }
 export interface MailboxMembersDto {
+  /** Never a member: the add-member list leaves them out. */
+  ownerUserId: string | null;
   members: MailboxMemberDto[];
 }
 export interface MailboxInviteDto {
@@ -368,6 +382,10 @@ export interface MailboxInviteDto {
 export interface MailboxInvitesDto {
   invites: MailboxInviteDto[];
 }
+/** POST /api/mailboxes/:id/invites: an existing account became a member at once, or an invite is pending. */
+export type MailboxInviteCreatedDto =
+  | { status: "member"; member: MailboxMemberDto }
+  | { status: "invited"; invite: MailboxInviteDto };
 export interface DraftListDto {
   drafts: DraftDto[];
   /** Keyset cursor for the next (older) page, or null when the list is exhausted. */
@@ -413,6 +431,35 @@ export interface ContactsDto {
 }
 export interface MeDto {
   user: MeUserDto | null;
+}
+
+// ─── Push (APNs) ────────────────────────────────────────────────────────────
+
+/** GET /api/push/config. `apnsTopic` is the bundle id APNs pushes go to, null while unconfigured. */
+export interface PushConfigDto {
+  apnsTopic: string | null;
+}
+
+/** PUT /api/push/devices. `active`: the server will deliver APNs alerts to this device. */
+export interface PushDeviceDto {
+  active: boolean;
+}
+
+/** GET /api/push/preview/:messageId, what the Notification Service Extension shows. */
+export interface PushPreviewDto {
+  title: string;
+  subtitle: string;
+  body: string;
+  /** The app badge: unread across the user's mailboxes that count toward All Mail. */
+  unreadTotal: number;
+}
+
+/** GET/PUT /api/admin/apns. The signing key itself is never returned. */
+export interface ApnsConfigDto {
+  configured: boolean;
+  keyId: string | null;
+  teamId: string | null;
+  bundleId: string | null;
 }
 
 // ─── IMAP / app passwords ───────────────────────────────────────────────────
