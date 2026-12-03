@@ -83,6 +83,9 @@ function buildDoc(bodyHtml: string, c: Colors): { doc: string; gen: string } {
     // The frame takes the content's height, so the page must not take the
     // frame's: beats the mail's own `html,body{height:100%}`.
     `:root,:root>body{height:auto!important;min-height:0!important}` +
+    // The padding below is ours, so a mail's `body{width:100%}` must not
+    // overflow by it.
+    `:root>body{box-sizing:border-box!important}` +
     `body{padding:12px 16px;font:13px/1.5 "Inter var",ui-sans-serif,system-ui,-apple-system,` +
     `"Segoe UI",Roboto,sans-serif;color:${c.fg};background:${c.bg};` +
     `overflow-wrap:anywhere;word-break:break-word}` +
@@ -95,6 +98,36 @@ function buildDoc(bodyHtml: string, c: Colors): { doc: string; gen: string } {
     `blockquote{margin:0;padding-left:12px;border-left:2px solid currentColor;opacity:.7}` +
     `</style></head><body data-gen="${gen}">${bodyHtml}</body></html>`;
   return { doc, gen };
+}
+
+// Measures the frame's document at its full content size. Height is read with
+// the frame collapsed: the root's scroll height never drops below the viewport
+// (the frame would never shrink), and `vh` content resolves against the frame
+// (it would grow with every resize, forever). The wrapper holds its height
+// meanwhile, so the pane's layout and scroll position don't move. Width is
+// read with the frame at the pane's width for the same reason: a scaled frame
+// is laid out at the content width, and a body that's always a bit wider than
+// its viewport (`width:100%` plus padding) would widen it on every pass,
+// shrinking the scale toward nothing.
+export function measureFrame(
+  frame: HTMLIFrameElement,
+  wrap: HTMLElement,
+  d: Document,
+): { height: number; contentWidth: number } {
+  const root = d.documentElement;
+  const body = d.body;
+  const pinned = wrap.style.height;
+  const shown = frame.style.height;
+  const laidOut = frame.style.width;
+  wrap.style.height = `${wrap.offsetHeight}px`;
+  frame.style.height = "0";
+  frame.style.width = `${wrap.clientWidth}px`;
+  const height = Math.max(root.scrollHeight, body.scrollHeight);
+  const contentWidth = Math.max(root.scrollWidth, body.scrollWidth);
+  frame.style.width = laidOut;
+  frame.style.height = shown;
+  wrap.style.height = pinned;
+  return { height, contentWidth };
 }
 
 // Renders sanitized email HTML in an isolated iframe and auto-sizes it to the
@@ -147,25 +180,13 @@ export function EmailFrame({ html, className }: { html: string; className?: stri
       // body scrolling inside it. `documentElement.scrollHeight` can under-report
       // by a few px (margin collapse), leaving a sliver scrollbar — take the max
       // with the body and observe both so late reflow (image loads) stays exact.
-      // Measure with the frame collapsed: the root's scroll height never drops
-      // below the viewport (the frame would never shrink), and `vh` content
-      // resolves against the frame (it would grow with every resize, forever).
-      // The wrapper holds its height meanwhile, so the pane's layout and scroll
-      // position don't move.
       // Width is measured too: content the stylesheet can't shrink below the pane
       // (hard inline widths) gets scaled down to fit instead of side-scrolling.
       const update = () => {
         const frame = ref.current;
         const wrap = wrapRef.current;
         if (!frame || !wrap) return;
-        const pinned = wrap.style.height;
-        const shown = frame.style.height;
-        wrap.style.height = `${wrap.offsetHeight}px`;
-        frame.style.height = "0";
-        const height = Math.max(root.scrollHeight, body.scrollHeight);
-        const contentWidth = Math.max(root.scrollWidth, body.scrollWidth);
-        frame.style.height = shown;
-        wrap.style.height = pinned;
+        const { height, contentWidth } = measureFrame(frame, wrap, d);
         setSize((prev) =>
           prev.height === height && prev.contentWidth === contentWidth
             ? prev
