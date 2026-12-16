@@ -384,8 +384,7 @@ export interface MailboxInvitesDto {
 }
 /** POST /api/mailboxes/:id/invites: an existing account became a member at once, or an invite is pending. */
 export type MailboxInviteCreatedDto =
-  | { status: "member"; member: MailboxMemberDto }
-  | { status: "invited"; invite: MailboxInviteDto };
+  { status: "member"; member: MailboxMemberDto } | { status: "invited"; invite: MailboxInviteDto };
 export interface DraftListDto {
   drafts: DraftDto[];
   /** Keyset cursor for the next (older) page, or null when the list is exhausted. */

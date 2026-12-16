@@ -39,12 +39,11 @@ beforeEach(async () => {
 // Records each raw per-recipient send; addresses in `fail` are rejected.
 function recorder(fail: string[] = []) {
   const raws = new Map<string, string>();
-  // A raw EmailMessage keeps its body under this key; a structured send has none.
-  const send = vi.fn(async (m: Record<string, string>) => {
-    const raw = m["EmailMessage::raw"];
-    if (raw === undefined) return { messageId: "platform-mid" };
-    if (fail.includes(m.to!)) throw new Error("suppressed");
-    raws.set(m.to!, raw);
+  // A raw EmailMessage carries its body as a stream; a structured send has none.
+  const send = vi.fn(async (m: { to: string; raw?: ReadableStream }) => {
+    if (m.raw === undefined) return { messageId: "platform-mid" };
+    if (fail.includes(m.to)) throw new Error("suppressed");
+    raws.set(m.to, await new Response(m.raw).text());
     return undefined;
   });
   return { send, raws };

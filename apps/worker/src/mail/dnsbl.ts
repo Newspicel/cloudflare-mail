@@ -54,11 +54,7 @@ export interface DomainListing {
 // about the message. Each context has its own normalisation before hashing.
 export type HblContext = "email" | "file" | "cw" | "url";
 export type HblKind =
-  | "spam-email"
-  | "malware-file"
-  | "suspicious-file"
-  | "spam-wallet"
-  | "spam-url";
+  "spam-email" | "malware-file" | "suspicious-file" | "spam-wallet" | "spam-url";
 
 export interface HblListing {
   kind: HblKind;

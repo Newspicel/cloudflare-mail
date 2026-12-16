@@ -94,14 +94,7 @@ export function canMarkAllRead(
 }
 
 export type BulkAction =
-  | "read"
-  | "labels"
-  | "move"
-  | "spam"
-  | "notSpam"
-  | "trash"
-  | "restore"
-  | "purge";
+  "read" | "labels" | "move" | "spam" | "notSpam" | "trash" | "restore" | "purge";
 
 /**
  * What the bulk bar offers for a selection. Read-only members only file

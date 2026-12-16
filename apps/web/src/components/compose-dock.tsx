@@ -420,8 +420,10 @@ export function ComposeForm({
       attached: attachments.length + forwardedFiles.length + uploading,
       blocked: blockedRecipients,
     });
-    for (const w of warnings)
+    for (const w of warnings) {
+      // eslint-disable-next-line no-await-in-loop -- one confirmation dialog at a time
       if (!(await confirm({ ...w, confirmLabel: "Send anyway" }))) return false;
+    }
     return true;
   }
 

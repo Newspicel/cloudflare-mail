@@ -120,6 +120,7 @@ export function sanitizeEmailHtml(html: string): string {
     FORBID_ATTR: ["ping", "formaction", "srcdoc"],
     RETURN_DOM_FRAGMENT: true,
   });
+  if (!frag) return "";
   linkifyFragment(frag);
   const holder = document.createElement("div");
   holder.append(frag);
