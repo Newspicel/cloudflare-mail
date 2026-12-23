@@ -157,6 +157,14 @@ final class E2EFlowsUITests: LiveServerUITestCase {
         tap(value)
         value.typeText("nobody-\(token)@example.com")
         tap(app.navigationBars["New rule"].buttons["Save"])
+        // A new rule is offered for the mail already there; nothing matches this one.
+        let offer = app.navigationBars["Run on existing mail"]
+        XCTAssertTrue(offer.waitForExistence(timeout: 10), "new rule not offered for existing mail")
+        let count = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'None of '")).firstMatch
+        XCTAssertTrue(count.waitForExistence(timeout: 20), "existing mail never counted")
+        XCTAssertFalse(offer.buttons["Run"].isEnabled, "nothing to run on")
+        attach("rule-offer")
+        tap(offer.buttons["Cancel"])
         XCTAssertTrue(app.navigationBars["Rules"].waitForExistence(timeout: 10), "rule editor didn't close")
         assertNoErrorBanner("creating a rule")
         XCTAssertTrue(app.staticTexts[ruleName].waitForExistence(timeout: 10), "new rule not listed")

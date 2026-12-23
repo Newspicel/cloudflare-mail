@@ -69,7 +69,7 @@ export function MailboxSettingsForm({
   return (
     <section className={cardClass}>
       <CardHeader
-        title={address}
+        title={admin ? address : "General"}
         action={
           <Badge variant="outline" className="uppercase tracking-wider">
             {type}

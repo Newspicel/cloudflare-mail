@@ -433,7 +433,13 @@ describe("client contract fixtures", () => {
         }),
       ),
     );
-    await matchFixture("rules", await ok(api("GET", `/api/rules?mailboxId=${MAILBOX_ID}`)));
+    const list = await ok(api("GET", `/api/rules?mailboxId=${MAILBOX_ID}`));
+    await matchFixture("rules", list);
+    const { rules } = list as { rules: { id: string }[] };
+    await matchFixture(
+      "rule-run",
+      await ok(api("POST", `/api/rules/${rules[0]!.id}/run`, { dryRun: true })),
+    );
   });
 
   it("reminders", async () => {

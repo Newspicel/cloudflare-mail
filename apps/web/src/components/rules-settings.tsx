@@ -1,11 +1,13 @@
+import { canChangeState, runsOnExistingMail } from "@cfmail/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Copy, Pencil, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Copy, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { rpc, unwrap } from "@/lib/api.ts";
 import { type MailboxSummary, type RuleRow, rulesQuery } from "@/lib/queries.ts";
 import { keys } from "@/lib/query-keys.ts";
 import { ACTION_LABELS, copyName, RuleEditor } from "./rule-editor.tsx";
+import { RuleRunDialog, type RunnableRule } from "./rule-run-dialog.tsx";
 import { Section } from "./settings-ui.tsx";
 import { Button } from "./ui/button.tsx";
 import { useConfirmHelpers } from "./ui/confirm.tsx";
@@ -17,47 +19,22 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu.tsx";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select.tsx";
+import { IconButton } from "./ui/icon-button.tsx";
 import { Switch } from "./ui/switch.tsx";
 
-export function RulesSection({ mailboxes }: { mailboxes: MailboxSummary[] }) {
-  const [mailboxId, setMailboxId] = useState(mailboxes[0]?.id ?? "");
-  const selected = mailboxes.find((m) => m.id === mailboxId) ?? mailboxes[0];
-
+export function RulesSection({
+  mailbox,
+  cloneTargets,
+}: {
+  mailbox: MailboxSummary;
+  cloneTargets: MailboxSummary[];
+}) {
   return (
     <Section
-      id="rules"
       title="Rules"
-      description="Automatically label, file, mark, or block incoming mail. Rules run top to bottom."
-      action={
-        mailboxes.length > 1 ? (
-          <div className="w-48">
-            <Select value={mailboxId} onValueChange={(v) => setMailboxId(v as string)}>
-              <SelectTrigger aria-label="Mailbox">
-                <SelectValue>
-                  {(value) => {
-                    const m = mailboxes.find((mb) => mb.id === value);
-                    return m?.displayName ?? m?.address ?? "";
-                  }}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {mailboxes.map((m) => (
-                  <SelectItem key={m.id} value={m.id}>
-                    {m.displayName ?? m.address}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        ) : undefined
-      }
+      description="Automatically label, file, mark, or block incoming mail. Rules run top to bottom; run one on existing mail to catch up on what already arrived."
     >
-      {mailboxes.length === 0 ? (
-        <div className="text-[13px] text-muted-foreground">No editable mailboxes yet.</div>
-      ) : selected ? (
-        <RulesList mailbox={selected} mailboxes={mailboxes} />
-      ) : null}
+      <RulesList mailbox={mailbox} mailboxes={cloneTargets} />
     </Section>
   );
 }
@@ -76,6 +53,9 @@ function RulesList({
   const rules = data?.rules ?? [];
   const [editing, setEditing] = useState<RuleRow | null>(null);
   const [creating, setCreating] = useState(false);
+  const [running, setRunning] = useState<RunnableRule | null>(null);
+  const canRun = (r: RunnableRule) =>
+    canChangeState(mailbox.perms) && r.actions.some(runsOnExistingMail);
 
   const invalidate = (id: string) => qc.invalidateQueries({ queryKey: keys.rules(id) });
 
@@ -180,6 +160,14 @@ function RulesList({
                   <div className="truncate text-[12px] text-muted-foreground">{summarize(r)}</div>
                 </div>
                 <div className="flex shrink-0 items-center gap-0.5">
+                  {canRun(r) && (
+                    <IconButton
+                      label="Run on existing mail"
+                      icon={Play}
+                      size="icon-sm"
+                      onClick={() => setRunning(r)}
+                    />
+                  )}
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -261,8 +249,14 @@ function RulesList({
             setCreating(false);
             setEditing(null);
           }}
-          onSaved={() => invalidate(mailboxId)}
+          onSaved={(created) => {
+            invalidate(mailboxId);
+            if (created && canRun(created)) setRunning(created);
+          }}
         />
+      )}
+      {running && (
+        <RuleRunDialog mailboxId={mailboxId} rule={running} onClose={() => setRunning(null)} />
       )}
     </>
   );

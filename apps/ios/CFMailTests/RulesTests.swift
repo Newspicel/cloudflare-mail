@@ -68,6 +68,51 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(mailbox.canChangeState)
     }
 
+    // ─── Running a rule on existing mail (shared `runsOnExistingMail`) ──────
+
+    func testOnlyWhatStillMakesSenseRunsOnExistingMail() {
+        let all: [RuleAction] = [
+            .applyLabel(labelId: "l"), .moveFolder(folderId: "f"), .markRead, .markSpam,
+            .forward(to: "a@example.com"), .autoReply(subject: nil, body: "Away"), .hardBlock, .stopProcessing,
+        ]
+        XCTAssertEqual(all.filter(\.runsOnExistingMail).map(\.typeName), ["applyLabel", "moveFolder", "markRead", "markSpam"])
+    }
+
+    @MainActor
+    func testARunFollowsTheCursorAndAddsUp() async throws {
+        var batches = [
+            RuleRunBatch(scanned: 200, matched: 3, cursor: "a"),
+            RuleRunBatch(scanned: 40, matched: 2, cursor: nil),
+        ]
+        var asked: [String?] = []
+        var seen: [Int] = []
+        let total = try await RuleRunTotal.walk(
+            step: { asked.append($0); return batches.removeFirst() },
+            onProgress: { seen.append($0.scanned) }
+        )
+        XCTAssertEqual(asked, [nil, "a"])
+        XCTAssertEqual(seen, [200, 240])
+        XCTAssertEqual(total, RuleRunTotal(scanned: 240, matched: 5))
+    }
+
+    @MainActor
+    func testACancelledRunAsksForNoFurtherBatch() async {
+        var asked = 0
+        let run = Task { @MainActor in
+            try await RuleRunTotal.walk(
+                step: { _ in
+                    asked += 1
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return RuleRunBatch(scanned: 1, matched: 1, cursor: "more")
+                },
+                onProgress: { _ in }
+            )
+        }
+        let result = await run.result
+        XCTAssertThrowsError(try result.get())
+        XCTAssertEqual(asked, 1)
+    }
+
     // ─── Deadlines ──────────────────────────────────────────────────────────
 
     /// The credential identity store on the iOS 27 simulator never answers;

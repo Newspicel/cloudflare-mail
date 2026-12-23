@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { GroupLabel, optimisticOn, Section } from "@/components/settings-ui.tsx";
+import { optimisticOn, Row, Section } from "@/components/settings-ui.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import {
   Select,
@@ -87,30 +87,11 @@ export function NotificationsSection({ mailboxes }: { mailboxes: MailboxSummary[
     }
   };
 
-  const { data: configsData } = useQuery({
-    queryKey: ["push-mailboxes"],
-    queryFn: () => unwrap(rpc.push.mailboxes.$get()),
-  });
-  const configById = new Map((configsData?.configs ?? []).map((c) => [c.mailboxId, c]));
-
-  const saveConfig = useMutation({
-    mutationFn: ({ id, cfg }: { id: string; cfg: NotifyTiers }) =>
-      unwrap(rpc.push.mailboxes[":id"].$put({ param: { id }, json: cfg })),
-    ...optimisticOn(
-      qc,
-      ["push-mailboxes"],
-      (old: { configs: NotifyConfig[] }, { id, cfg }: { id: string; cfg: NotifyTiers }) => {
-        const rest = old.configs.filter((c) => c.mailboxId !== id);
-        return { ...old, configs: [...rest, { ...cfg, mailboxId: id }] };
-      },
-    ),
-  });
-
   return (
     <Section
       id="notifications"
       title="Notifications"
-      description="Get a push notification when new mail arrives. Enable this device, then choose how each mailbox notifies you — AI tags every email's priority so important mail can stand out."
+      description="Get a push notification on this device when new mail arrives. What each mailbox notifies you about is set on that mailbox."
     >
       <div className="flex items-center justify-between gap-4">
         <div className="text-[13px]">
@@ -129,63 +110,71 @@ export function NotificationsSection({ mailboxes }: { mailboxes: MailboxSummary[
           {deviceOn ? "Disable" : "Enable"}
         </Button>
       </div>
+    </Section>
+  );
+}
 
-      {receivable.length > 0 && (
-        <div className="mt-4 border-t pt-4">
-          <GroupLabel className="mb-1.5">Per mailbox</GroupLabel>
-          <ul className="divide-y">
-            {receivable.map((m) => {
-              const cfg = configById.get(m.id);
-              const on =
-                !!cfg && (cfg.high !== "none" || cfg.normal !== "none" || cfg.low !== "none");
-              return (
-                <li key={m.id} className="py-2.5 text-[13px]">
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="min-w-0 truncate">{m.displayName ?? m.address}</span>
-                    <Switch
-                      checked={on}
-                      onCheckedChange={(checked) =>
-                        saveConfig.mutate({
-                          id: m.id,
-                          cfg: checked ? DEFAULT_TIERS : OFF_TIERS,
-                        })
-                      }
-                    />
-                  </div>
-                  {on && (
-                    <div className="mt-2 grid gap-2 pl-0.5 sm:grid-cols-3">
-                      {NOTIFY_TIERS.map((tier) => (
-                        <div key={tier.key} className="flex flex-col gap-1">
-                          <span className="text-[12px] text-muted-foreground">{tier.label}</span>
-                          <Select
-                            items={LEVEL_OPTS}
-                            value={cfg[tier.key]}
-                            onValueChange={(v) =>
-                              saveConfig.mutate({
-                                id: m.id,
-                                cfg: { ...stripId(cfg), [tier.key]: v as NotifyLevel },
-                              })
-                            }
-                          >
-                            <SelectTrigger aria-label={`${tier.label} notification`}>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {LEVEL_OPTS.map((o) => (
-                                <SelectItem key={o.value} value={o.value}>
-                                  {o.label}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+/** How one mailbox notifies the user, on every device they enabled. */
+export function MailboxNotificationsSection({ mailboxId }: { mailboxId: string }) {
+  const qc = useQueryClient();
+  const { data: configsData } = useQuery({
+    queryKey: ["push-mailboxes"],
+    queryFn: () => unwrap(rpc.push.mailboxes.$get()),
+  });
+  const cfg = configsData?.configs.find((c) => c.mailboxId === mailboxId);
+  const on = !!cfg && (cfg.high !== "none" || cfg.normal !== "none" || cfg.low !== "none");
+
+  const saveConfig = useMutation({
+    mutationFn: (next: NotifyTiers) =>
+      unwrap(rpc.push.mailboxes[":id"].$put({ param: { id: mailboxId }, json: next })),
+    ...optimisticOn(
+      qc,
+      ["push-mailboxes"],
+      (old: { configs: NotifyConfig[] }, next: NotifyTiers) => {
+        const rest = old.configs.filter((c) => c.mailboxId !== mailboxId);
+        return { ...old, configs: [...rest, { ...next, mailboxId }] };
+      },
+    ),
+  });
+
+  return (
+    <Section
+      title="Notifications"
+      description="AI tags every email's priority, so important mail can stand out. Turn on notifications for a device under Preferences → Notifications."
+    >
+      <Row label="Notify me about new mail">
+        <Switch
+          checked={on}
+          disabled={!configsData}
+          onCheckedChange={(checked) => saveConfig.mutate(checked ? DEFAULT_TIERS : OFF_TIERS)}
+          aria-label="Notify me about new mail"
+        />
+      </Row>
+      {on && (
+        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+          {NOTIFY_TIERS.map((tier) => (
+            <div key={tier.key} className="flex flex-col gap-1">
+              <span className="text-[12px] text-muted-foreground">{tier.label}</span>
+              <Select
+                items={LEVEL_OPTS}
+                value={cfg[tier.key]}
+                onValueChange={(v) =>
+                  saveConfig.mutate({ ...stripId(cfg), [tier.key]: v as NotifyLevel })
+                }
+              >
+                <SelectTrigger aria-label={`${tier.label} notification`}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {LEVEL_OPTS.map((o) => (
+                    <SelectItem key={o.value} value={o.value}>
+                      {o.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ))}
         </div>
       )}
     </Section>

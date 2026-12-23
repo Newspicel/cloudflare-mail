@@ -635,6 +635,49 @@ export async function setLabel(
   ]);
 }
 
+// Attach labels of the actor's mailbox to many of its messages at once. READ and
+// WRITE. Labels and messages outside the mailbox are skipped. thread_updated to
+// the audience for each thread that gained a label.
+export async function labelMessages(
+  ctx: OpsCtx,
+  actor: Actor,
+  labelIds: string[],
+  messageIds: string[],
+): Promise<void> {
+  need(actor, CHANGE_STATE);
+  const { db } = ctx;
+  const labels = await db
+    .select({ id: label.id })
+    .from(label)
+    .where(and(eq(label.mailboxId, actor.mailboxId), inArray(label.id, uniq(labelIds))));
+  const touched = new Set<string>();
+  for (const part of chunk(uniq(messageIds), 45)) {
+    const rows = await db
+      .select({ id: message.id, threadId: message.threadId })
+      .from(message)
+      .where(and(inArray(message.id, part), eq(message.mailboxId, actor.mailboxId)));
+    if (rows.length === 0) continue;
+    const threadOf = new Map(rows.map((r) => [r.id, r.threadId]));
+    for (const { id: labelId } of labels) {
+      const added = await db
+        .insert(messageLabel)
+        .values(rows.map((r) => ({ messageId: r.id, labelId })))
+        .onConflictDoNothing()
+        .returning({ messageId: messageLabel.messageId });
+      for (const a of added) touched.add(threadOf.get(a.messageId)!);
+    }
+  }
+  await emitShared(
+    ctx,
+    actor.mailboxId,
+    [...touched].map((threadId) => ({
+      type: "thread_updated",
+      mailboxId: actor.mailboxId,
+      threadId,
+    })),
+  );
+}
+
 // ─── Personal filing ────────────────────────────────────────────────────────
 
 // File threads into one of the user's folders (a move: replaces any earlier

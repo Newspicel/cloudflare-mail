@@ -6,7 +6,7 @@ import { and, asc, eq } from "drizzle-orm";
 // Caps that keep matching on the inbound hot path bounded — the Workers runtime
 // has no RE2, so a pathological user regex could otherwise hang receive. Pattern
 // length is already capped at 512 by the zod schema; we also truncate haystacks.
-const MAX_HAYSTACK = 16_000;
+export const MAX_HAYSTACK = 16_000;
 
 export interface RuleContext {
   fromAddr: string;
@@ -60,10 +60,7 @@ export async function evaluateRules(
 
   const labelIds = new Set<string>();
   for (const r of rows) {
-    const conditions = r.conditions ?? [];
-    // A rule with no conditions never matches — guards against accidental match-all.
-    if (conditions.length === 0) continue;
-    if (!ruleMatches(conditions, r.conditionMode, ctx)) continue;
+    if (!ruleMatches(r, ctx)) continue;
 
     let stop = false;
     for (const action of r.actions ?? []) {
@@ -101,8 +98,14 @@ export async function evaluateRules(
   return outcome;
 }
 
-function ruleMatches(conditions: RuleCondition[], mode: "all" | "any", ctx: RuleContext): boolean {
-  if (mode === "any") return conditions.some((c) => conditionMatches(c, ctx));
+export function ruleMatches(
+  r: Pick<typeof rule.$inferSelect, "conditions" | "conditionMode">,
+  ctx: RuleContext,
+): boolean {
+  const conditions = r.conditions ?? [];
+  // A rule with no conditions never matches — guards against accidental match-all.
+  if (conditions.length === 0) return false;
+  if (r.conditionMode === "any") return conditions.some((c) => conditionMatches(c, ctx));
   return conditions.every((c) => conditionMatches(c, ctx));
 }
 

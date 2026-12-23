@@ -440,6 +440,27 @@ export const updateRule = z.object({
   enabled: z.boolean().optional(),
 });
 
+// What a rule can still do to mail that already arrived. Forwarding, replying and
+// rejecting only make sense at delivery. Mirrored by iOS (RuleAction.runsOnExistingMail).
+const RETROACTIVE_RULE_ACTIONS = ["applyLabel", "moveFolder", "markRead", "markSpam"] as const;
+export type RetroactiveRuleAction = Extract<
+  z.infer<typeof ruleAction>,
+  { type: (typeof RETROACTIVE_RULE_ACTIONS)[number] }
+>;
+
+export function runsOnExistingMail(
+  action: z.infer<typeof ruleAction>,
+): action is RetroactiveRuleAction {
+  return (RETROACTIVE_RULE_ACTIONS as readonly string[]).includes(action.type);
+}
+
+// One batch of POST /api/rules/:id/run. `dryRun` only counts matches; `cursor` is
+// the previous batch's, absent for the first.
+export const runRule = z.object({
+  dryRun: z.boolean(),
+  cursor: z.string().min(1).max(200).optional(),
+});
+
 export const cloneRule = z.object({
   // Target mailbox for the copy; defaults to the source mailbox when omitted.
   mailboxId: z.string().min(1).optional(),

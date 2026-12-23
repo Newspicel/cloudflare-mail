@@ -165,6 +165,11 @@ final class ContractTests: XCTestCase {
         "rule-created": Reader(route: "POST /api/rules") { c, _ in
             _ = try await c.createRule(RuleInput(mailboxId: "mailbox-team", name: "Newsletters"))
         },
+        "rule-run": Reader(route: "POST /api/rules/rule-1/run") { c, _ in
+            let batch = try await c.runRule("rule-1", dryRun: true)
+            XCTAssertGreaterThan(batch.scanned, 0)
+            XCTAssertNil(batch.cursor)
+        },
         "rules": Reader(route: "GET /api/rules") { c, _ in
             let rules = try await c.rules(mailboxId: "mailbox-team")
             XCTAssertFalse(rules.isEmpty)

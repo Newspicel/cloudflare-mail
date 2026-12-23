@@ -102,7 +102,8 @@ export function RuleEditor({
   mailboxId: string;
   rule: RuleRow | null;
   onClose: () => void;
-  onSaved: () => void;
+  /** `created` is set when the save made a new rule. */
+  onSaved: (created?: Pick<RuleRow, "id" | "name" | "actions">) => void;
 }) {
   const { data: labelsData } = useQuery(labelsQuery(mailboxId));
   const { data: foldersData } = useQuery(foldersQuery);
@@ -175,12 +176,15 @@ export function RuleEditor({
         }),
         enabled,
       };
-      return rule
-        ? await unwrap(rpc.rules[":id"].$patch({ param: { id: rule.id }, json: body }))
-        : await unwrap(rpc.rules.$post({ json: { mailboxId, ...body } }));
+      if (rule) {
+        await unwrap(rpc.rules[":id"].$patch({ param: { id: rule.id }, json: body }));
+        return undefined;
+      }
+      const { id } = await unwrap(rpc.rules.$post({ json: { mailboxId, ...body } }));
+      return { id, name: body.name, actions: body.actions };
     },
-    onSuccess: () => {
-      onSaved();
+    onSuccess: (created) => {
+      onSaved(created);
       onClose();
       toast.success(rule ? "Rule updated" : "Rule created");
     },

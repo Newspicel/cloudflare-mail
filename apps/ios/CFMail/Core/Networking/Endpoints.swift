@@ -62,6 +62,11 @@ nonisolated struct RuleInput: Codable, Sendable {
     var enabled: Bool?
 }
 
+nonisolated struct RuleRunInput: Codable, Sendable {
+    var dryRun: Bool
+    var cursor: String?
+}
+
 nonisolated struct ReminderInput: Codable, Sendable {
     var mailboxId: String?
     var threadId: String?
@@ -639,6 +644,11 @@ extension APIClient {
 
     func deleteRule(_ id: String) async throws {
         try await send("DELETE", "api/rules/\(id)")
+    }
+
+    /// One batch over mail that already arrived; a dry run only counts.
+    func runRule(_ id: String, dryRun: Bool, cursor: String? = nil) async throws -> RuleRunBatch {
+        try await post("api/rules/\(id)/run", body: RuleRunInput(dryRun: dryRun, cursor: cursor))
     }
 
     // Reminders

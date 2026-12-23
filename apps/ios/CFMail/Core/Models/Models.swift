@@ -457,6 +457,15 @@ nonisolated enum RuleAction: Codable, Sendable, Hashable {
         }
     }
 
+    /// Mirrors `runsOnExistingMail` (packages/shared/src/schemas.ts): forwarding,
+    /// replying and rejecting only make sense at delivery.
+    var runsOnExistingMail: Bool {
+        switch self {
+        case .applyLabel, .moveFolder, .markRead, .markSpam: true
+        case .forward, .autoReply, .hardBlock, .stopProcessing: false
+        }
+    }
+
     nonisolated init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         switch try c.decode(String.self, forKey: .type) {
@@ -510,6 +519,40 @@ nonisolated struct Rule: Codable, Sendable, Hashable, Identifiable {
 
 nonisolated struct RuleListResponse: Codable, Sendable {
     var rules: [Rule]
+}
+
+/// One batch of running a rule over stored mail; `cursor` starts the next one.
+nonisolated struct RuleRunBatch: Codable, Sendable, Hashable {
+    var scanned: Int
+    var matched: Int
+    var cursor: String?
+}
+
+/// What a run has looked at and matched so far.
+nonisolated struct RuleRunTotal: Sendable, Hashable {
+    var scanned = 0
+    var matched = 0
+
+    /// Batch by batch until the server hands out no further cursor. Cancelling the
+    /// task stops before the next batch; running again is safe. Mirrors `walkRule`
+    /// (apps/web/src/lib/rule-run.ts).
+    @MainActor
+    static func walk(
+        step: (String?) async throws -> RuleRunBatch,
+        onProgress: (RuleRunTotal) -> Void
+    ) async throws -> RuleRunTotal {
+        var total = RuleRunTotal()
+        var cursor: String?
+        repeat {
+            try Task.checkCancellation()
+            let batch = try await step(cursor)
+            total.scanned += batch.scanned
+            total.matched += batch.matched
+            cursor = batch.cursor
+            onProgress(total)
+        } while cursor != nil
+        return total
+    }
 }
 
 nonisolated struct SearchResult: Codable, Sendable, Hashable, Identifiable {

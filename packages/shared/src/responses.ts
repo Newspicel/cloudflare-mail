@@ -405,6 +405,13 @@ export interface RuleListDto {
 export interface ReminderListDto {
   reminders: ReminderDto[];
 }
+/** One batch of running a rule over stored mail: how many messages it looked at
+ * and matched, and where the next batch starts (null when there is none). */
+export interface RuleRunDto {
+  scanned: number;
+  matched: number;
+  cursor: string | null;
+}
 /** Result of cloning a rule; `strippedLabels` names applyLabel targets that had
  * no counterpart in the destination mailbox and were dropped (cross-mailbox).
  * `strippedFolder`: a moveFolder action was dropped because the folder isn't

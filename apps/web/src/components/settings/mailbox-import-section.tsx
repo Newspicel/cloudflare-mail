@@ -3,44 +3,25 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { fieldClass, Section } from "@/components/settings-ui.tsx";
 import { Button } from "@/components/ui/button.tsx";
-import { LabeledField as Field } from "@/components/ui/field.tsx";
 import { Progress } from "@/components/ui/progress.tsx";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select.tsx";
 import { cn } from "@/lib/cn.ts";
 import { type ImportProgress, runImport } from "@/lib/import.ts";
-import type { MailboxSummary } from "@/lib/queries.ts";
 import { keys } from "@/lib/query-keys.ts";
 
 /**
- * Bulk-import exported mail (.eml/.mbox/.zip, incl. a Proton Mail export) into a
- * chosen mailbox. Extraction runs in the browser; each message is POSTed
+ * Bulk-import exported mail (.eml/.mbox/.zip, incl. a Proton Mail export) into
+ * one mailbox. Extraction runs in the browser; each message is POSTed
  * individually so large archives never hit a Worker body/time limit. Mail is
  * deduped by Message-ID (re-running is safe) and marked read unless an export's
  * metadata says otherwise.
  */
-export function MailboxImportSection({
-  mailboxes,
-}: {
-  mailboxes: Pick<MailboxSummary, "id" | "address" | "displayName">[];
-}) {
+export function MailboxImportSection({ mailboxId }: { mailboxId: string }) {
   const qc = useQueryClient();
   const inputRef = useRef<HTMLInputElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
-  const [mailboxId, setMailboxId] = useState(mailboxes[0]?.id ?? "");
   const [files, setFiles] = useState<File[]>([]);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [running, setRunning] = useState(false);
-
-  // Keep the selection valid if the mailbox list changes underneath us.
-  const selectedId = mailboxes.some((m) => m.id === mailboxId)
-    ? mailboxId
-    : (mailboxes[0]?.id ?? "");
 
   // `webkitdirectory` has no JSX typing; set it on the DOM node directly. With it
   // the picker selects a whole folder, and the browser reads each message lazily
@@ -50,11 +31,11 @@ export function MailboxImportSection({
   }, []);
 
   async function start() {
-    if (!files.length || running || !selectedId) return;
+    if (!files.length || running) return;
     setRunning(true);
     setProgress(null);
     try {
-      const result = await runImport(selectedId, files, setProgress);
+      const result = await runImport(mailboxId, files, setProgress);
       const imported = result.done - result.duplicate - result.skipped - result.failed;
       const extra = [
         result.duplicate ? `${result.duplicate} duplicate` : "",
@@ -72,7 +53,7 @@ export function MailboxImportSection({
           `Imported ${imported} message${imported === 1 ? "" : "s"}${extra ? ` (${extra})` : ""}`,
         );
       }
-      qc.invalidateQueries({ queryKey: keys.threadsRoot(selectedId) });
+      qc.invalidateQueries({ queryKey: keys.threadsRoot(mailboxId) });
       qc.invalidateQueries({ queryKey: keys.mailboxes() });
       qc.invalidateQueries({ queryKey: keys.folders() });
       // Keep the selection on failures so the user can re-run to retry just the
@@ -96,11 +77,7 @@ export function MailboxImportSection({
       title="Import mail"
       description="Upload exported messages — .eml, .mbox, or a .zip. For a large export (e.g. Proton Mail), select its folder instead of zipping it."
       footer={
-        <Button
-          variant="primary"
-          disabled={!files.length || running || !selectedId}
-          onClick={start}
-        >
+        <Button variant="primary" disabled={!files.length || running} onClick={start}>
           {running
             ? "Importing…"
             : files.length
@@ -110,28 +87,6 @@ export function MailboxImportSection({
       }
       contentClassName="space-y-3"
     >
-      <Field label="Import into">
-        <Select
-          items={mailboxes.map((m) => ({
-            value: m.id,
-            label: m.displayName ? `${m.displayName} (${m.address})` : m.address,
-          }))}
-          value={selectedId}
-          disabled={running}
-          onValueChange={(v) => setMailboxId(v as string)}
-        >
-          <SelectTrigger aria-label="Import into">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {mailboxes.map((m) => (
-              <SelectItem key={m.id} value={m.id}>
-                {m.displayName ? `${m.displayName} (${m.address})` : m.address}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
       <input
         ref={inputRef}
         type="file"

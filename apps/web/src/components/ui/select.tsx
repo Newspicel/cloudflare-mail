@@ -5,6 +5,19 @@ import { cn } from "@/lib/cn";
 
 export const Select = BaseSelect.Root;
 export const SelectValue = BaseSelect.Value;
+export const SelectGroup = BaseSelect.Group;
+
+export function SelectGroupLabel({
+  className,
+  ...props
+}: React.ComponentProps<typeof BaseSelect.GroupLabel>) {
+  return (
+    <BaseSelect.GroupLabel
+      className={cn("px-2 pt-2 pb-1 font-medium text-[11px] text-muted-foreground", className)}
+      {...props}
+    />
+  );
+}
 
 export function SelectTrigger({
   className,

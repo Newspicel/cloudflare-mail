@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Per-mailbox inbound automation. Rules run in `priority` order at delivery
-/// time; `stopProcessing` and `hardBlock` short-circuit the rest.
+/// time; `stopProcessing` and `hardBlock` short-circuit the rest. One rule at a
+/// time can also be run over mail that already arrived (RuleRunSheet).
 struct RulesView: View {
     @Environment(AppModel.self) private var app
     @Environment(MailStore.self) private var mail
@@ -10,6 +11,14 @@ struct RulesView: View {
     @State private var rules: [Rule] = []
     @State private var isLoading = true
     @State private var editing: RuleDraft?
+    @State private var running: Rule?
+    /// A rule just created, offered for existing mail once its editor has closed.
+    @State private var createdId: String?
+
+    private func canRun(_ rule: Rule) -> Bool {
+        mailbox.canChangeState && (mailbox.isOwner || mailbox.canManage)
+            && rule.actions.contains(where: \.runsOnExistingMail)
+    }
 
     var body: some View {
         List {
@@ -28,29 +37,37 @@ struct RulesView: View {
             }
 
             ForEach(rules) { rule in
-                Button {
-                    editing = RuleDraft(rule: rule)
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(rule.name)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(rule.enabled ? .primary : .secondary)
-                            Spacer()
-                            if !rule.enabled {
-                                Text("Off")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Button {
+                        editing = RuleDraft(rule: rule)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(rule.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(rule.enabled ? .primary : .secondary)
+                                Spacer()
+                                if !rule.enabled {
+                                    Text("Off")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+                            Text(summary(rule))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
                         }
-                        Text(summary(rule))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
+                        .contentShape(.rect)
                     }
-                    .contentShape(.rect)
+                    .buttonStyle(.plain)
+                    if canRun(rule) {
+                        Button("Run on existing mail", systemImage: "play.circle") { running = rule }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Run \(rule.name) on existing mail")
+                    }
                 }
-                .buttonStyle(.plain)
                 .swipeActions {
                     Button(role: .destructive) {
                         Task { await delete(rule) }
@@ -77,11 +94,24 @@ struct RulesView: View {
         }
         .task { await load() }
         .refreshable { await load() }
-        .sheet(item: $editing) { draft in
-            RuleEditor(draft: draft, mailbox: mailbox) { await load() }
+        .sheet(item: $editing, onDismiss: offerCreated) { draft in
+            RuleEditor(draft: draft, mailbox: mailbox) { created in
+                createdId = created
+                await load()
+            }
+            .environment(app)
+            .environment(mail)
+        }
+        .sheet(item: $running) { rule in
+            RuleRunSheet(rule: rule, describe: describe)
                 .environment(app)
                 .environment(mail)
         }
+    }
+
+    private func offerCreated() {
+        defer { createdId = nil }
+        if let rule = rules.first(where: { $0.id == createdId }), canRun(rule) { running = rule }
     }
 
     private func summary(_ rule: Rule) -> String {
@@ -179,7 +209,8 @@ struct RuleEditor: View {
 
     @Bindable var draft: RuleDraft
     let mailbox: MailboxSummary
-    var onSave: () async -> Void
+    /// Handed the new rule's id, or nil after an edit.
+    var onSave: (String?) async -> Void
 
     @State private var busy = false
 
@@ -343,12 +374,13 @@ struct RuleEditor: View {
             enabled: draft.enabled
         )
         do {
+            var created: String?
             if let ruleId = draft.ruleId {
                 try await mail.client.updateRule(ruleId, input)
             } else {
-                _ = try await mail.client.createRule(input)
+                created = try await mail.client.createRule(input)
             }
-            await onSave()
+            await onSave(created)
             dismiss()
         } catch {
             app.handle(error)

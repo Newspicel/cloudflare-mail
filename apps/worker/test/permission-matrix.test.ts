@@ -109,7 +109,7 @@ async function seed(role: Role): Promise<void> {
     id: RULE,
     mailboxId: MAILBOX_ID,
     name: "Rule",
-    conditions: [{ field: "from", op: "contains", value: "x" }],
+    conditions: [{ field: "from", op: "contains", value: "sender@" }],
     actions: [{ type: "markRead" }],
     createdBy: OWNER_ID,
   });
@@ -252,6 +252,10 @@ const CASES: Record<string, Case> = {
   },
   "PATCH rule": { need: [MG], run: route("PATCH", `/api/rules/${RULE}`, { enabled: false }) },
   "DELETE rule": { need: [MG], run: route("DELETE", `/api/rules/${RULE}`) },
+  "POST rule run": {
+    need: [R, W, MG],
+    run: route("POST", `/api/rules/${RULE}/run`, { dryRun: false }),
+  },
   "PATCH mailbox settings": {
     need: [MG],
     run: route("PATCH", `/api/mailboxes/${MAILBOX_ID}/settings`, { signature: "Cheers" }),

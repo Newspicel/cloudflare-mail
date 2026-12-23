@@ -1,17 +1,24 @@
 import type { DB } from "@cfmail/db";
 import { folder, label, type RuleAction, rule } from "@cfmail/db/schema";
-import { Perm } from "@cfmail/shared/permissions";
-import type { RuleCloneResultDto, RuleDto, RuleListDto } from "@cfmail/shared/responses";
-import { cloneRule, createRule, updateRule } from "@cfmail/shared/schemas";
+import { CHANGE_STATE, Perm } from "@cfmail/shared/permissions";
+import type {
+  RuleCloneResultDto,
+  RuleDto,
+  RuleListDto,
+  RuleRunDto,
+} from "@cfmail/shared/responses";
+import { cloneRule, createRule, runRule, updateRule } from "@cfmail/shared/schemas";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { dbFromCtx } from "../db.ts";
 import type { AppBindings } from "../env.ts";
 import { wrapUnique } from "../errors.ts";
+import { runRuleBatch } from "../mail/rule-run.ts";
 import { requireUser } from "../middleware.ts";
-import { requireEntityAccess, requirePerm } from "../permissions.ts";
-import { buildPatch, validate } from "./util.ts";
+import { requireEntity, requireEntityAccess, requirePerm } from "../permissions.ts";
+import { decodeCursor } from "./pagination.ts";
+import { buildPatch, opsCtx, validate } from "./util.ts";
 
 function serializeRule(r: typeof rule.$inferSelect): RuleDto {
   return { ...r, createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString() };
@@ -119,6 +126,25 @@ export function rulesRoutes() {
       await requireEntityAccess(db, user.id, rule, id, Perm.MANAGE);
       await db.delete(rule).where(eq(rule.id, id));
       return c.body(null, 204);
+    })
+
+    // Run a rule over mail that already arrived, one batch per call: the client
+    // follows `cursor` until it is null. It counts what it reads and changes shared
+    // state, so MANAGE alone (enough to edit the rule) isn't enough here.
+    .post("/:id/run", validate("json", runRule), async (c) => {
+      const { dryRun, cursor: raw } = c.req.valid("json");
+      const cursor = decodeCursor(raw);
+      if (raw && !cursor) throw new HTTPException(400, { message: "That cursor isn't valid." });
+      const { row, access } = await requireEntity(
+        dbFromCtx(c),
+        c.get("user")!.id,
+        rule,
+        c.req.param("id"),
+        CHANGE_STATE | Perm.MANAGE,
+      );
+      return c.json(
+        (await runRuleBatch(opsCtx(c), access, row, { dryRun, cursor })) satisfies RuleRunDto,
+      );
     })
 
     // Copy a rule, optionally into another mailbox. Labels are per-mailbox, so on a

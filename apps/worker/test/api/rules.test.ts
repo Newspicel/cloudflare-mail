@@ -1,4 +1,14 @@
-import { folder, label, rule } from "@cfmail/db/schema";
+import {
+  folder,
+  label,
+  message,
+  messageLabel,
+  rule,
+  ruleSendLog,
+  thread,
+  threadFolder,
+} from "@cfmail/db/schema";
+import { Flag } from "@cfmail/shared/flags";
 import { Perm } from "@cfmail/shared/permissions";
 import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -14,6 +24,7 @@ import {
   outsider,
   owner,
   seedBase,
+  seedThread,
 } from "../support/seed.ts";
 
 const asOwner = () => mountApp(rulesRoutes, owner);
@@ -49,6 +60,15 @@ async function makeFolder(userId: string, name: string): Promise<string> {
   const id = `folder-${name}-${userId}`;
   await db().insert(folder).values({ id, userId, name });
   return id;
+}
+
+const flagsOf = async (id: string) =>
+  (await db().query.message.findFirst({ where: eq(message.id, id) }))!.flags;
+
+async function expectGone(ruleId: string): Promise<void> {
+  const res = await request(asOwner(), "POST", `/${ruleId}/run`, { dryRun: false });
+  expect(res.status).toBe(400);
+  expect(((await res.json()) as { error: string }).error).toMatch(/no longer exists/);
 }
 
 beforeAll(applyMigrationsOnce);
@@ -310,5 +330,169 @@ describe("rules", () => {
     expect(body.strippedFolder).toBe(true);
     const cloned = await db().query.rule.findFirst({ where: eq(rule.id, body.id) });
     expect(cloned?.actions).toEqual([{ type: "markRead" }]);
+  });
+
+  // ── run on existing mail ──────────────────────────────────────────────────
+  type Run = { scanned: number; matched: number; cursor: string | null };
+  const FROM_SENDER = [{ field: "from", op: "contains", value: "sender@elsewhere.test" }];
+
+  async function run(id: string, body: Record<string, unknown> = { dryRun: false }): Promise<Run> {
+    const res = await request(asOwner(), "POST", `/${id}/run`, body);
+    expect(res.status).toBe(200);
+    return (await res.json()) as Run;
+  }
+
+  it("labels, files and marks read mail that already arrived", async () => {
+    const { threadId, messageId } = await seedThread(db(), MAILBOX_ID, { unreadCount: 1 });
+    const labelId = await makeLabel(MAILBOX_ID, "Work");
+    const folderId = await makeFolder(OWNER_ID, "Clients");
+    const id = await makeRule({
+      conditions: FROM_SENDER,
+      actions: [
+        { type: "applyLabel", labelId },
+        { type: "moveFolder", folderId },
+        { type: "markRead" },
+      ],
+    });
+    expect(await run(id)).toEqual({ scanned: 1, matched: 1, cursor: null });
+    expect(await db().select().from(messageLabel)).toEqual([
+      expect.objectContaining({ messageId, labelId }),
+    ]);
+    expect(await db().select().from(threadFolder)).toEqual([
+      expect.objectContaining({ threadId, folderId, userId: OWNER_ID }),
+    ]);
+    expect((await flagsOf(messageId)) & Flag.SEEN).toBe(Flag.SEEN);
+    const th = await db().query.thread.findFirst({ where: eq(thread.id, threadId) });
+    expect(th?.unreadCount).toBe(0);
+    // Again: same matches, nothing doubled.
+    expect((await run(id)).matched).toBe(1);
+    expect(await db().select().from(messageLabel)).toHaveLength(1);
+  });
+
+  it("only counts on a dry run", async () => {
+    const { messageId } = await seedThread(db());
+    const id = await makeRule({ conditions: FROM_SENDER, actions: [{ type: "markRead" }] });
+    expect((await run(id, { dryRun: true })).matched).toBe(1);
+    expect(await flagsOf(messageId)).toBe(0);
+  });
+
+  it("runs a switched-off rule and leaves mail that doesn't match alone", async () => {
+    const { messageId } = await seedThread(db());
+    const off = await makeRule({ name: "Off", enabled: false, conditions: FROM_SENDER });
+    const miss = await makeRule({ name: "Miss", actions: [{ type: "markRead" }] });
+    expect(await run(miss)).toMatchObject({ scanned: 1, matched: 0 });
+    expect(await flagsOf(messageId)).toBe(0);
+    expect((await run(off)).matched).toBe(1);
+    expect((await db().query.thread.findFirst())?.spam).toBe(true);
+  });
+
+  it("matches on the stored body", async () => {
+    const { messageId } = await seedThread(db());
+    await db().update(message).set({ bodyText: "Your invoice" }).where(eq(message.id, messageId));
+    const id = await makeRule({
+      conditions: [{ field: "body", op: "contains", value: "INVOICE" }],
+    });
+    expect((await run(id, { dryRun: true })).matched).toBe(1);
+  });
+
+  it("skips sent mail, Spam, Trash and other mailboxes", async () => {
+    await seedThread(db(), MAILBOX_ID, { spam: true });
+    await seedThread(db(), MAILBOX_ID, { trashed: true });
+    await seedThread(db(), OTHER_MAILBOX_ID);
+    const sent = await seedThread(db());
+    await db().update(message).set({ direction: "out" }).where(eq(message.id, sent.messageId));
+    const binned = await seedThread(db());
+    await db().update(message).set({ flags: Flag.TRASH }).where(eq(message.id, binned.messageId));
+    const id = await makeRule({ conditions: FROM_SENDER });
+    expect(await run(id)).toEqual({ scanned: 0, matched: 0, cursor: null });
+  });
+
+  it("never forwards, replies or rejects, and refuses a rule that only does that", async () => {
+    await seedThread(db());
+    const sends = [
+      { type: "forward", to: "x@elsewhere.test" },
+      { type: "autoReply", body: "Away" },
+      { type: "hardBlock" },
+    ];
+    const mixed = await makeRule({
+      name: "Mixed",
+      conditions: FROM_SENDER,
+      actions: [...sends, { type: "markRead" }],
+    });
+    expect((await run(mixed)).matched).toBe(1);
+    expect(await db().select().from(ruleSendLog)).toHaveLength(0);
+    expect(await db().select().from(message)).toHaveLength(1);
+    const only = await makeRule({ name: "Only", conditions: FROM_SENDER, actions: sends });
+    const res = await request(asOwner(), "POST", `/${only}/run`, { dryRun: true });
+    expect(res.status).toBe(400);
+  });
+
+  it("pages through a mailbox by cursor, every message once, ties included", async () => {
+    const { threadId } = await seedThread(db());
+    const createdAt = new Date(1_700_000_000_000);
+    const rows = Array.from({ length: 250 }, (_, i) => ({
+      id: `bulk-${i}`,
+      mailboxId: MAILBOX_ID,
+      threadId,
+      direction: "in" as const,
+      fromAddr: "sender@elsewhere.test",
+      createdAt,
+    }));
+    // Five rows per statement stay under D1's bound-parameter cap.
+    const inserts = Array.from({ length: rows.length / 5 }, (_, i) =>
+      db()
+        .insert(message)
+        .values(rows.slice(i * 5, i * 5 + 5)),
+    );
+    await Promise.all(inserts);
+    const id = await makeRule({ conditions: FROM_SENDER, actions: [{ type: "markRead" }] });
+    const first = await run(id);
+    expect(first).toMatchObject({ scanned: 200, matched: 200 });
+    const second = await run(id, { dryRun: false, cursor: first.cursor });
+    expect(second).toEqual({ scanned: 51, matched: 51, cursor: null });
+    const all = await db().select({ flags: message.flags }).from(message);
+    expect(all.every((m) => m.flags & Flag.SEEN)).toBe(true);
+  });
+
+  it("400s a cursor it didn't hand out", async () => {
+    const id = await makeRule();
+    const res = await request(asOwner(), "POST", `/${id}/run`, { dryRun: true, cursor: "junk" });
+    expect(res.status).toBe(400);
+  });
+
+  it("says so when the folder or label is gone, before changing anything", async () => {
+    const { messageId } = await seedThread(db());
+    const folderId = await makeFolder(OWNER_ID, "Gone");
+    const labelId = await makeLabel(MAILBOX_ID, "Gone");
+    const files = await makeRule({
+      name: "Files",
+      conditions: FROM_SENDER,
+      actions: [{ type: "markRead" }, { type: "moveFolder", folderId }],
+    });
+    const labels = await makeRule({
+      name: "Labels",
+      conditions: FROM_SENDER,
+      actions: [{ type: "markRead" }, { type: "applyLabel", labelId }],
+    });
+    await db().delete(folder);
+    await db().delete(label);
+    await expectGone(files);
+    await expectGone(labels);
+    expect(await flagsOf(messageId)).toBe(0);
+  });
+
+  it("files into the creator's folder when another manager runs it", async () => {
+    const { threadId } = await seedThread(db());
+    await grantMember(db(), Perm.READ | Perm.WRITE | Perm.MANAGE);
+    const folderId = await makeFolder(OWNER_ID, "Clients");
+    const id = await makeRule({
+      conditions: FROM_SENDER,
+      actions: [{ type: "moveFolder", folderId }],
+    });
+    const res = await request(asMember(), "POST", `/${id}/run`, { dryRun: false });
+    expect(res.status).toBe(200);
+    expect(await db().select().from(threadFolder)).toEqual([
+      expect.objectContaining({ threadId, folderId, userId: OWNER_ID }),
+    ]);
   });
 });
